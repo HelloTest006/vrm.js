@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "notes": [
+    "The core writes one command stream per frame as 32-bit words in WASM memory.",
+    "Word 0 of each command is: opcode (low 16 bits) | total word count including the header (high 16 bits).",
+    "Fields named *Ptr are byte offsets into WASM memory, valid until the next frame call.",
+    "Fields marked f32 hold IEEE-754 bit patterns; read them through a Float32Array on the same bytes.",
+    "A command with 'repeat' is followed by `count` groups of the repeated fields."
+  ],
+  "commands": [
+    { "name": "CreateBuffer", "op": 1, "fields": ["id", "usage", "size", "dataPtr"] },
+    { "name": "WriteBuffer", "op": 2, "fields": ["id", "dstOffset", "srcPtr", "size"] },
+    { "name": "CreateShader", "op": 3, "fields": ["id", "srcPtr", "srcLen"] },
+    {
+      "name": "CreatePipeline",
+      "op": 4,
+      "fields": ["id", "shaderId", "topology", "cullMode", "flags", "stride", "attrCount"],
+      "repeat": ["location", "format", "offset"]
+    },
+    {
+      "name": "CreateBindGroup",
+      "op": 5,
+      "fields": ["id", "pipelineId", "groupIndex", "entryCount"],
+      "repeat": ["binding", "bufferId", "offset", "size"]
+    },
+    { "name": "BeginPass", "op": 6, "fields": ["target", "flags", "r:f32", "g:f32", "b:f32", "a:f32", "depth:f32"] },
+    { "name": "SetPipeline", "op": 7, "fields": ["id"] },
+    { "name": "SetBindGroup", "op": 8, "fields": ["index", "id"] },
+    { "name": "SetVertexBuffer", "op": 9, "fields": ["slot", "bufferId", "offset"] },
+    { "name": "SetIndexBuffer", "op": 10, "fields": ["bufferId", "format", "offset"] },
+    { "name": "Draw", "op": 11, "fields": ["vertexCount", "instanceCount", "firstVertex", "firstInstance"] },
+    {
+      "name": "DrawIndexed",
+      "op": 12,
+      "fields": ["indexCount", "instanceCount", "firstIndex", "baseVertex", "firstInstance"]
+    },
+    { "name": "EndPass", "op": 13, "fields": [] },
+    { "name": "Destroy", "op": 14, "fields": ["kind", "id"] }
+  ],
+  "enums": {
+    "BufferUsage": { "Vertex": 1, "Index": 2, "Uniform": 4, "Storage": 8 },
+    "VertexFormat": { "Float32x2": 1, "Float32x3": 2, "Float32x4": 3, "Unorm8x4": 4 },
+    "Topology": { "TriangleList": 1, "TriangleStrip": 2, "LineList": 3 },
+    "CullMode": { "None": 0, "Back": 1, "Front": 2 },
+    "PipelineFlags": { "DepthTest": 1, "DepthWrite": 2, "AlphaBlend": 4 },
+    "PassFlags": { "ClearColor": 1, "ClearDepth": 2 },
+    "IndexFormat": { "Uint16": 1, "Uint32": 2 },
+    "ResourceKind": { "Buffer": 1, "Shader": 2, "Pipeline": 3, "BindGroup": 4 },
+    "Target": { "Surface": 0 }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "recordedAt": "2026-12-04T17:58:03.126Z",
+  "environment": {
+    "browser": "chrome 158.0.8127.91",
+    "headless": true,
+    "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+    "cores": 4,
+    "os": "Windows_NT 10.0.22631",
+    "gpu": "ANGLE (Intel, Intel(R) UHD Graphics (0x00008A56) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+    "three": "0.187.0",
+    "threeVrm": "3.6.1"
+  },
+  "model": {
+    "file": "VRM1_Constraint_Twist_Sample.vrm",
+    "perAvatar": {
+      "springJoints": 57,
+      "colliders": 13,
+      "bones": 154,
+      "expressions": 18,
+      "constraints": 14
+    }
+  },
+  "runs": [
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true
+      },
+      "updateMs": {
+        "mean": 1.0531500000007994,
+        "median": 0.7125000000232831,
+        "p95": 2.2850000000034925,
+        "min": 0.27999999999883585,
+        "max": 4.1600000000034925
+      },
+      "renderCpuMs": {
+        "mean": 2.3851999999997013,
+        "median": 2.297500000000582,
+        "p95": 5.404999999998836,
+        "min": 0.375,
+        "max": 9.35999999998603
+      },
+      "drawCalls": 20,
+      "triangles": 70116,
+      "loadMs": 717.6149999999907,
+      "timerResolutionIsolated": true
+    }
+  ]
+}

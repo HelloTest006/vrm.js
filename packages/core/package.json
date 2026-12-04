@@ -1,0 +1,11 @@
+{
+  "name": "@vrmjs/core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./protocol": "./src/protocol.ts"
+  },
+  "files": ["src", "dist"]
+}

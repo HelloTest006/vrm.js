@@ -1,0 +1,26 @@
+{
+  "name": "vrmjs-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.31.0",
+  "scripts": {
+    "gen": "node scripts/gen-protocol.mjs",
+    "build:core": "node scripts/build-core.mjs",
+    "test:native": "node scripts/build-core.mjs --native",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json",
+    "dev": "vite examples",
+    "smoke": "node scripts/smoke-triangle.mjs",
+    "bench:fetch": "node scripts/fetch-models.mjs",
+    "bench:baseline": "node scripts/bench.mjs",
+    "bench:multi": "node scripts/bench.mjs --avatars 1,4,16"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@webgpu/types": "^0.1.74",
+    "playwright-core": "^1.65.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "@vrmjs/vrm",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@vrmjs/core": "workspace:*",
+    "@vrmjs/gpu": "workspace:*"
+  }
+}

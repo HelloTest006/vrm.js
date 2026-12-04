@@ -1,0 +1,9 @@
+{
+  "name": "@vrmjs/examples",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@vrmjs/vrm": "workspace:*"
+  }
+}

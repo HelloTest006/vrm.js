@@ -1,0 +1,7 @@
+node_modules/
+.toolchain/
+build/
+dist/
+bench/public/models/
+*.log
+.DS_Store
