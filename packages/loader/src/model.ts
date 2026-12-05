@@ -10,6 +10,10 @@ export interface ModelNode {
   parent: number;
   /** Translation (3), rotation quaternion xyzw (4), scale (3). */
   trs: Float32Array;
+  /** Default morph weights of the node's mesh (node.weights, else mesh.weights), or null. */
+  morphWeights: Float32Array | null;
+  /** Number of morph targets of the node's mesh (0 without a mesh). */
+  morphTargetCount: number;
 }
 
 export interface ModelSkin {
@@ -31,6 +35,11 @@ export interface ModelPrimitive {
   joints: Uint16Array | null;
   weights: Float32Array | null;
   indices: Uint16Array | Uint32Array | null;
+  morphTargetCount: number;
+  /** Dense position deltas, `[target][vertex]` x3, or null. */
+  morphPositions: Float32Array | null;
+  /** Dense normal deltas, `[target][vertex]` x3, or null. */
+  morphNormals: Float32Array | null;
 }
 
 export type FilterMode = 'nearest' | 'linear';
@@ -173,7 +182,7 @@ export function loadModel(data: ArrayBuffer | Uint8Array): ModelData {
   const unsupported = (gltf.extensionsRequired ?? []).filter((e) => !SUPPORTED_REQUIRED.has(e));
   if (unsupported.length > 0) throw new LoaderError(`file requires unsupported extensions: ${unsupported.join(', ')}`);
 
-  const vrm = readVrm(gltf);
+  const vrm = readVrm(gltf, warnings);
 
   const bufferCache = new Map<number, Uint8Array>();
   const buffers: BufferResolver = (index) => {
@@ -220,7 +229,15 @@ export function loadModel(data: ArrayBuffer | Uint8Array): ModelData {
       trs.set(node.rotation ?? [0, 0, 0, 1], 3);
       trs.set(node.scale ?? [1, 1, 1], 7);
     }
-    return { name: node.name ?? `node${index}`, parent: parents[index]!, trs };
+    const mesh = node.mesh === undefined ? undefined : gltf.meshes?.[node.mesh];
+    const morphTargetCount = mesh?.primitives[0]?.targets?.length ?? 0;
+    const defaults = node.weights ?? mesh?.weights;
+    let morphWeights: Float32Array | null = null;
+    if (morphTargetCount > 0 && defaults) {
+      morphWeights = new Float32Array(morphTargetCount);
+      morphWeights.set(defaults.slice(0, morphTargetCount));
+    }
+    return { name: node.name ?? `node${index}`, parent: parents[index]!, trs, morphWeights, morphTargetCount };
   });
 
   // ---- Skins ----
@@ -294,6 +311,29 @@ export function loadModel(data: ArrayBuffer | Uint8Array): ModelData {
       const material = primitive.material ?? -1;
       if (material >= (gltf.materials?.length ?? 0)) throw new LoaderError(`${label}: missing material ${material}`);
 
+      // Morph targets: glTF requires every primitive of a mesh to have the
+      // same number. Deltas are expanded to dense arrays here (sparse
+      // accessors included); the core keeps only the non-zero ones.
+      const targets = primitive.targets ?? [];
+      const expected = nodes[nodeIndex]!.morphTargetCount;
+      if (targets.length !== expected) throw new LoaderError(`${label}: morph target count differs between primitives`);
+      let morphPositions: Float32Array | null = null;
+      let morphNormals: Float32Array | null = null;
+      targets.forEach((target, t) => {
+        const readDelta = (name: string): Float32Array | null => {
+          const index = target[name];
+          if (index === undefined) return null;
+          if (accessorComponents(gltf, index) !== 3) throw new LoaderError(`${label}: target ${t} ${name} has the wrong type`);
+          const array = readAccessorFloat(gltf, buffers, index);
+          if (array.length !== vertexCount * 3) throw new LoaderError(`${label}: target ${t} ${name} count mismatch`);
+          return array;
+        };
+        const p = readDelta('POSITION');
+        const n = readDelta('NORMAL');
+        if (p) (morphPositions ??= new Float32Array(targets.length * vertexCount * 3)).set(p, t * vertexCount * 3);
+        if (n) (morphNormals ??= new Float32Array(targets.length * vertexCount * 3)).set(n, t * vertexCount * 3);
+      });
+
       const skinned = joints !== null;
       primitives.push({
         node: nodeIndex,
@@ -305,6 +345,9 @@ export function loadModel(data: ArrayBuffer | Uint8Array): ModelData {
         joints,
         weights,
         indices,
+        morphTargetCount: targets.length,
+        morphPositions,
+        morphNormals,
       });
     });
   });

@@ -23,7 +23,18 @@ interface CoreExports {
   vrm_world_add_texture(world: number, slot: number, data: number, w: number, h: number, format: number, flags: number): number;
   vrm_world_add_sampler(world: number, mag: number, min: number, mip: number, u: number, v: number): number;
   vrm_world_add_material(world: number, desc: number): number;
+  vrm_world_remove_texture(world: number, texture: number): void;
+  vrm_world_remove_sampler(world: number, sampler: number): void;
+  vrm_world_remove_material(world: number, material: number): void;
   vrm_avatar_create(world: number, nodeCount: number, parents: number, trs: number): number;
+  vrm_avatar_destroy(world: number, avatar: number): void;
+  vrm_avatar_node_trs(world: number, avatar: number): number;
+  vrm_avatar_set_morph_weight(world: number, avatar: number, node: number, index: number, weight: number): void;
+  vrm_avatar_set_humanoid(world: number, avatar: number, boneNodes: number): number;
+  vrm_avatar_pose(world: number, avatar: number): number;
+  vrm_avatar_set_humanoid_enabled(world: number, avatar: number, enabled: number): void;
+  vrm_avatar_add_expression(world: number, avatar: number, desc: number): number;
+  vrm_avatar_expression_weights(world: number, avatar: number): number;
   vrm_avatar_set_transform(world: number, avatar: number, matrix: number): void;
   vrm_avatar_add_skin(world: number, avatar: number, jointCount: number, joints: number, inverseBind: number): number;
   vrm_avatar_add_primitive(world: number, avatar: number, desc: number): number;
@@ -168,6 +179,40 @@ export interface PrimitiveDesc {
   joints?: Uint16Array | null;
   weights?: Float32Array | null;
   indices?: Uint16Array | Uint32Array | null;
+  /**
+   * Morph targets as dense deltas: `[target][vertex]` x3 floats. Zero deltas
+   * are dropped by the core, so dense input costs nothing at render time.
+   */
+  morphTargetCount?: number;
+  morphPositions?: Float32Array | null;
+  morphNormals?: Float32Array | null;
+}
+
+/** Number of VRM 1.0 humanoid bones shared by host and core (hips first). */
+export const HUMAN_BONE_COUNT = 55;
+/** Floats in a pose buffer: a quaternion per bone, then the hips position and padding. */
+export const POSE_FLOATS = HUMAN_BONE_COUNT * 4 + 4;
+
+export const ExpressionGroup = { Other: 0, Blink: 1, LookAt: 2, Mouth: 3 } as const;
+export type ExpressionGroup = (typeof ExpressionGroup)[keyof typeof ExpressionGroup];
+export const ExpressionOverride = { None: 0, Block: 1, Blend: 2 } as const;
+export type ExpressionOverride = (typeof ExpressionOverride)[keyof typeof ExpressionOverride];
+export const ColorBindType = { Color: 0, Emission: 1, Shade: 2, Matcap: 3, Rim: 4, Outline: 5 } as const;
+export type ColorBindType = (typeof ColorBindType)[keyof typeof ColorBindType];
+
+export interface ExpressionDesc {
+  group: ExpressionGroup;
+  isBinary: boolean;
+  overrideBlink: ExpressionOverride;
+  overrideLookAt: ExpressionOverride;
+  overrideMouth: ExpressionOverride;
+  morphBinds: ReadonlyArray<{ node: number; index: number; weight: number }>;
+  colorBinds: ReadonlyArray<{ material: number; type: ColorBindType; value: readonly [number, number, number, number] }>;
+  uvBinds: ReadonlyArray<{
+    material: number;
+    scale: readonly [number, number];
+    offset: readonly [number, number];
+  }>;
 }
 
 export interface CameraDesc {
@@ -189,6 +234,8 @@ export class World {
   #handle: number;
   /** Persistent 64-byte block for per-frame parameters, so frames never allocate. */
   #params = 0;
+  /** Sizes of each live avatar's zero-copy views. */
+  readonly #avatars = new Map<number, { nodes: number; expressions: number }>();
 
   /** @internal Use `Core.createWorld()`. */
   constructor(core: Core, exports: unknown, handle: number) {
@@ -286,7 +333,9 @@ export class World {
         this.#scratch.copy(parents),
         this.#scratch.copy(trs),
       );
-      return this.#check(handle, 'avatar (invalid node hierarchy)');
+      this.#check(handle, 'avatar (invalid node hierarchy)');
+      this.#avatars.set(handle, { nodes: parents.length, expressions: 0 });
+      return handle;
     } finally {
       this.#scratch.free();
     }
@@ -325,6 +374,9 @@ export class World {
     need('uvs', desc.uvs, 2);
     need('joints', desc.joints, 4);
     need('weights', desc.weights, 4);
+    const targets = desc.morphTargetCount ?? 0;
+    need('morphPositions', desc.morphPositions, 3 * targets);
+    need('morphNormals', desc.morphNormals, 3 * targets);
     try {
       const s = this.#scratch;
       const ptr = s.words([
@@ -340,11 +392,120 @@ export class World {
         ['u', desc.indices?.length ?? 0],
         ['u', s.copy(desc.indices)],
         ['u', desc.indices ? desc.indices.BYTES_PER_ELEMENT : 0],
+        ['u', targets],
+        ['u', targets ? s.copy(desc.morphPositions) : 0],
+        ['u', targets ? s.copy(desc.morphNormals) : 0],
       ]);
       return this.#check(this.#exports.vrm_avatar_add_primitive(this.#live(), avatar, ptr), 'primitive');
     } finally {
       this.#scratch.free();
     }
+  }
+
+  removeTexture(texture: number): void {
+    this.#exports.vrm_world_remove_texture(this.#live(), texture);
+  }
+
+  removeSampler(sampler: number): void {
+    this.#exports.vrm_world_remove_sampler(this.#live(), sampler);
+  }
+
+  /** The material must no longer be used by any live primitive. */
+  removeMaterial(material: number): void {
+    this.#exports.vrm_world_remove_material(this.#live(), material);
+  }
+
+  /** Releases an avatar and its GPU ranges. Its handle may be reused. */
+  destroyAvatar(avatar: number): void {
+    if (!this.#avatars.delete(avatar)) return;
+    this.#exports.vrm_avatar_destroy(this.#live(), avatar);
+  }
+
+  #info(avatar: number): { nodes: number; expressions: number } {
+    const info = this.#avatars.get(avatar);
+    if (!info) throw new Error(`VRM.js: no avatar ${avatar}`);
+    return info;
+  }
+
+  /**
+   * Zero-copy view of an avatar's local node transforms (10 floats per node).
+   * Re-derive it after any structural call or memory growth.
+   */
+  nodeTrs(avatar: number): Float32Array {
+    const { nodes } = this.#info(avatar);
+    const ptr = this.#exports.vrm_avatar_node_trs(this.#live(), avatar) >>> 0;
+    return new Float32Array(this.core.memory.buffer, ptr, nodes * 10);
+  }
+
+  setMorphWeight(avatar: number, node: number, index: number, weight: number): void {
+    this.#exports.vrm_avatar_set_morph_weight(this.#live(), avatar, node, index, weight);
+  }
+
+  /** Maps the HUMAN_BONE_COUNT humanoid bones to nodes (-1 for absent); the current pose is the rest pose. */
+  setHumanoid(avatar: number, boneNodes: Int32Array): void {
+    if (boneNodes.length !== HUMAN_BONE_COUNT) throw new Error(`VRM.js: humanoid needs ${HUMAN_BONE_COUNT} bones`);
+    this.#info(avatar);
+    try {
+      this.#check(this.#exports.vrm_avatar_set_humanoid(this.#live(), avatar, this.#scratch.copy(boneNodes)), 'humanoid');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Zero-copy view of the normalized pose (POSE_FLOATS floats). */
+  pose(avatar: number): Float32Array {
+    this.#info(avatar);
+    const ptr = this.#exports.vrm_avatar_pose(this.#live(), avatar) >>> 0;
+    if (ptr === 0) throw new Error('VRM.js: avatar has no humanoid');
+    return new Float32Array(this.core.memory.buffer, ptr, POSE_FLOATS);
+  }
+
+  setHumanoidEnabled(avatar: number, enabled: boolean): void {
+    this.#exports.vrm_avatar_set_humanoid_enabled(this.#live(), avatar, enabled ? 1 : 0);
+  }
+
+  addExpression(avatar: number, desc: ExpressionDesc): number {
+    const info = this.#info(avatar);
+    try {
+      const s = this.#scratch;
+      const morphTargets = new Uint32Array(desc.morphBinds.flatMap((b) => [b.node, b.index]));
+      const morphWeights = new Float32Array(desc.morphBinds.map((b) => b.weight));
+      const colorMaterials = new Uint32Array(desc.colorBinds.map((b) => b.material));
+      const colorTypes = new Uint32Array(desc.colorBinds.map((b) => b.type));
+      const colorValues = new Float32Array(desc.colorBinds.flatMap((b) => [...b.value]));
+      const uvMaterials = new Uint32Array(desc.uvBinds.map((b) => b.material));
+      const uvValues = new Float32Array(desc.uvBinds.flatMap((b) => [...b.scale, ...b.offset]));
+      const ptr = s.words([
+        ['u', desc.group],
+        ['u', desc.isBinary ? 1 : 0],
+        ['u', desc.overrideBlink],
+        ['u', desc.overrideLookAt],
+        ['u', desc.overrideMouth],
+        ['u', desc.morphBinds.length],
+        ['u', s.copy(morphTargets)],
+        ['u', s.copy(morphWeights)],
+        ['u', desc.colorBinds.length],
+        ['u', s.copy(colorMaterials)],
+        ['u', s.copy(colorTypes)],
+        ['u', s.copy(colorValues)],
+        ['u', desc.uvBinds.length],
+        ['u', s.copy(uvMaterials)],
+        ['u', s.copy(uvValues)],
+      ]);
+      const handle = this.#check(this.#exports.vrm_avatar_add_expression(this.#live(), avatar, ptr), 'expression');
+      info.expressions = handle;
+      return handle;
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Zero-copy view of an avatar's expression weights, in the order they were added. */
+  expressionWeights(avatar: number): Float32Array {
+    const { expressions } = this.#info(avatar);
+    if (expressions === 0) return new Float32Array(0);
+    const ptr = this.#exports.vrm_avatar_expression_weights(this.#live(), avatar) >>> 0;
+    return new Float32Array(this.core.memory.buffer, ptr, expressions);
   }
 
   /** Steps the world by `dt` seconds and rebuilds its command stream. */

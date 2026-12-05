@@ -1,12 +1,22 @@
 // VRM.js side of the benchmark scenario. Same driver interface as
 // three-vrm.ts: `window.__runBench(options)`.
 //
-// Until milestone M2 VRM.js cannot pose avatars, so only static runs are
-// supported; `renderCpuMs` is the whole per-frame CPU cost (core frame +
-// command execution + submit), which in a static scene is all there is.
+// Static and pose modes are supported (full mode needs spring bones,
+// constraints and look-at: milestone M3). `renderCpuMs` is the single
+// per-frame call (core frame: pose, expressions, palette, morphs, draw list;
+// then command execution and submit); `totalCpuMs` adds writing the pose.
 import { protocol } from '@vrmjs/core';
 import { Engine, VRM } from '@vrmjs/vrm';
-import { benchCamera, DT, gridPosition, summarize, type BenchOptions, type BenchResult } from './scenario.ts';
+import {
+  benchCamera,
+  DT,
+  emptyPose,
+  gridPosition,
+  poseAt,
+  summarize,
+  type BenchOptions,
+  type BenchResult,
+} from './scenario.ts';
 
 declare global {
   interface Window {
@@ -17,7 +27,7 @@ declare global {
 const log = document.querySelector<HTMLDivElement>('#log')!;
 
 async function runBench(options: BenchOptions): Promise<BenchResult> {
-  if (!options.static) throw new Error('VRM.js cannot pose avatars before milestone M2; run with --static');
+  if (options.mode === 'full') throw new Error('VRM.js full mode needs spring bones and constraints (milestone M3)');
   const canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
   const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
   const device = (engine.backend as unknown as { device: GPUDevice }).device;
@@ -28,10 +38,12 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
   const data = new Uint8Array(await response.arrayBuffer());
 
   const loadStart = performance.now();
+  const avatars: VRM[] = [];
   for (let i = 0; i < options.avatars; i++) {
     const vrm = await VRM.load(data, { engine });
     const [x, z] = gridPosition(i, options.avatars);
     vrm.setPosition(x, 0, z);
+    avatars.push(vrm);
     log.textContent = `loading ${i + 1}/${options.avatars}`;
   }
   // Include the first frame (GPU resource creation) in load time.
@@ -48,19 +60,48 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
 
+  // The same motion as three-vrm.ts (minus look-at, which arrives in M3).
+  const pose = emptyPose();
+  const applyPose = (frame: number): void => {
+    for (let i = 0; i < avatars.length; i++) {
+      const vrm = avatars[i]!;
+      const humanoid = vrm.humanoid!;
+      const [x, z] = gridPosition(i, avatars.length);
+      poseAt(frame, i, pose);
+      humanoid.setEuler('hips', 0, pose.hipsY, 0);
+      vrm.setPosition(x + pose.hipsSwayX, 0, z);
+      humanoid.setEuler('spine', 0, 0, pose.spineZ);
+      humanoid.setEuler('chest', pose.chestX, 0, 0);
+      humanoid.setEuler('head', pose.headX, pose.headY, 0);
+      humanoid.setEuler('leftUpperArm', 0, 0, pose.leftUpperArmZ);
+      humanoid.setEuler('rightUpperArm', 0, 0, pose.rightUpperArmZ);
+      vrm.expressions.set('aa', pose.mouth);
+      vrm.expressions.set('blink', pose.blink);
+    }
+  };
+
+  const step = (frame: number, renderOut: Float64Array | null, totalOut: Float64Array | null, slot: number): void => {
+    const start = performance.now();
+    if (options.mode === 'pose') applyPose(frame);
+    const t0 = performance.now();
+    engine.renderFrame(DT);
+    const end = performance.now();
+    if (renderOut) renderOut[slot] = end - t0;
+    if (totalOut) totalOut[slot] = end - start;
+  };
+
   log.textContent = 'warming up';
   for (let f = 0; f < options.warmup; f++) {
-    engine.renderFrame(DT);
+    step(f, null, null, 0);
     if (f % 30 === 29) await yieldToBrowser();
   }
 
   log.textContent = 'measuring';
   await yieldToBrowser();
   const samples = new Float64Array(options.frames);
+  const totals = new Float64Array(options.frames);
   for (let f = 0; f < options.frames; f++) {
-    const t0 = performance.now();
-    engine.renderFrame(DT);
-    samples[f] = performance.now() - t0;
+    step(options.warmup + f, samples, totals, f);
     if (f % 30 === 29) await yieldToBrowser();
   }
 
@@ -80,9 +121,16 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
   const result: BenchResult = {
     implementation: `VRM.js (${engine.backend.kind})`,
     options,
-    model: { springJoints: 0, colliders: 0, bones: 0, expressions: 0, constraints: 0 },
+    model: {
+      springJoints: 0,
+      colliders: 0,
+      bones: Object.keys(avatars[0]?.humanoid?.bones ?? {}).length,
+      expressions: avatars[0]?.expressions.names.length ?? 0,
+      constraints: 0,
+    },
     updateMs: null,
     renderCpuMs: summarize(samples),
+    totalCpuMs: summarize(totals),
     drawCalls,
     triangles,
     loadMs,

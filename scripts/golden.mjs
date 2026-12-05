@@ -19,6 +19,35 @@ const VIEWS = {
   back: { width: 480, height: 640, camera: { position: [-1.2, 1.3, -3.0], target: [0, 0.8, 0], fov: 30 } },
 };
 
+// Posed and emoting comparisons against three-vrm (normalized pose,
+// expressions with their overrides and binary snapping).
+const POSE = {
+  bones: {
+    spine: [0.1, 0.3, 0],
+    chest: [0, 0.15, 0.05],
+    neck: [0.15, 0, 0],
+    head: [0.1, -0.4, 0.2],
+    leftUpperArm: [0, 0, -1.2],
+    leftLowerArm: [0, -1.0, 0],
+    leftHand: [0.4, 0, 0.3],
+    rightUpperArm: [0.3, 0.2, 1.1],
+    rightLowerArm: [0, 1.4, 0],
+    leftUpperLeg: [-0.6, 0, 0.1],
+    leftLowerLeg: [1.0, 0, 0],
+    rightUpperLeg: [0.3, 0, -0.1],
+    leftIndexProximal: [0, 0, 0.8],
+    rightThumbProximal: [0, 0.5, 0],
+  },
+  hipsOffset: [0.05, -0.1, 0.1],
+};
+const EXPRESSIONS = { happy: 0.7, aa: 0.8, blink: 0.4, blinkLeft: 0.6, surprised: 0.3 };
+const POSED_VIEWS = {
+  posed: { ...VIEWS.full, pose: POSE },
+  'posed-back': { ...VIEWS.back, pose: POSE },
+  emote: { ...VIEWS.face, pose: { expressions: EXPRESSIONS } },
+  'emote-posed': { ...VIEWS.face, pose: { ...POSE, expressions: EXPRESSIONS } },
+};
+
 // On the reference machine both renderers agree to the pixel (IoU >= 0.9999,
 // mean colour diff < 0.01). The margins allow for rasterization and
 // filtering differences between GPU vendors, not for real regressions.
@@ -43,8 +72,8 @@ console.log(`browser: ${channel} ${browser.version()}${headed ? '' : ' (headless
 let failed = false;
 try {
   for (const model of MODELS) {
-    for (const [view, setup] of Object.entries(VIEWS)) {
-      // A fresh page per comparison: the world cannot remove avatars yet.
+    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS })) {
+      // A fresh page per comparison, so each starts from a clean GPU device.
       const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
       const errors = watchErrors(page);
       await page.goto(`http://localhost:${port}/compare.html`);

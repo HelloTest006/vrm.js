@@ -1,8 +1,19 @@
-import { AlphaMode, protocol, type World } from '@vrmjs/core';
+import {
+  AlphaMode,
+  ColorBindType,
+  ExpressionGroup,
+  ExpressionOverride,
+  HUMAN_BONE_COUNT,
+  protocol,
+  type World,
+} from '@vrmjs/core';
 import type { GpuBackend } from '@vrmjs/gpu';
 import {
+  HUMAN_BONES,
   loadModel,
+  type ExpressionOverrideMode,
   type HumanBoneName,
+  type MaterialColorType,
   type ModelData,
   type ModelSampler,
   type VrmMeta,
@@ -24,6 +35,53 @@ const ADDRESS = {
   'mirror-repeat': protocol.AddressMode.MirrorRepeat,
 } as const;
 const ALPHA = { OPAQUE: AlphaMode.Opaque, MASK: AlphaMode.Mask, BLEND: AlphaMode.Blend } as const;
+const GROUP = {
+  other: ExpressionGroup.Other,
+  blink: ExpressionGroup.Blink,
+  lookAt: ExpressionGroup.LookAt,
+  mouth: ExpressionGroup.Mouth,
+} as const;
+const OVERRIDE: Record<ExpressionOverrideMode, ExpressionOverride> = {
+  none: ExpressionOverride.None,
+  block: ExpressionOverride.Block,
+  blend: ExpressionOverride.Blend,
+};
+const COLOR_TYPE: Record<MaterialColorType, ColorBindType> = {
+  color: ColorBindType.Color,
+  emissionColor: ColorBindType.Emission,
+  shadeColor: ColorBindType.Shade,
+  matcapColor: ColorBindType.Matcap,
+  rimColor: ColorBindType.Rim,
+  outlineColor: ColorBindType.Outline,
+};
+const BONE_INDEX = new Map<string, number>(HUMAN_BONES.map((name, i) => [name, i]));
+const HIPS_POSITION = HUMAN_BONE_COUNT * 4;
+
+/**
+ * Caches a zero-copy view into core memory, re-deriving it when the memory
+ * grows (growth detaches the old buffer).
+ */
+class CoreView {
+  #view: Float32Array | null = null;
+  readonly #memory: WebAssembly.Memory;
+  readonly #derive: () => Float32Array;
+
+  constructor(memory: WebAssembly.Memory, derive: () => Float32Array) {
+    this.#memory = memory;
+    this.#derive = derive;
+  }
+
+  get(): Float32Array {
+    if (this.#view === null || this.#view.buffer !== this.#memory.buffer) this.#view = this.#derive();
+    return this.#view;
+  }
+}
+
+function boneIndex(bone: HumanBoneName): number {
+  const index = BONE_INDEX.get(bone);
+  if (index === undefined) throw new Error(`VRM.js: unknown humanoid bone "${bone}"`);
+  return index;
+}
 
 async function readSource(source: VRMSource, signal?: AbortSignal): Promise<Uint8Array> {
   if (source instanceof Uint8Array) return source;
@@ -34,14 +92,25 @@ async function readSource(source: VRMSource, signal?: AbortSignal): Promise<Uint
   return new Uint8Array(await response.arrayBuffer());
 }
 
-/** Humanoid bone lookup. Bones map to node indices in the source file. */
+/**
+ * The humanoid rig. Poses are set in normalized space, as in three-vrm's
+ * normalized bones: every bone's rest orientation is the identity and axes
+ * are the avatar's (+Y up, +Z forward for VRM 1.0), whatever the model's own
+ * bone orientations. Rotations are applied by the core each frame.
+ */
 export class VRMHumanoid {
   readonly #bones: Partial<Record<HumanBoneName, number>>;
   readonly #names: readonly string[];
+  readonly #pose: CoreView;
+  readonly #restHips: [number, number, number];
 
-  constructor(bones: Partial<Record<HumanBoneName, number>>, nodeNames: readonly string[]) {
+  /** @internal */
+  constructor(bones: Partial<Record<HumanBoneName, number>>, nodeNames: readonly string[], pose: CoreView) {
     this.#bones = bones;
     this.#names = nodeNames;
+    this.#pose = pose;
+    const view = pose.get();
+    this.#restHips = [view[HIPS_POSITION]!, view[HIPS_POSITION + 1]!, view[HIPS_POSITION + 2]!];
   }
 
   /** Node index of a humanoid bone, or undefined if the model does not map it. */
@@ -58,6 +127,109 @@ export class VRMHumanoid {
   get bones(): Readonly<Partial<Record<HumanBoneName, number>>> {
     return this.#bones;
   }
+
+  /**
+   * The raw pose buffer: a quaternion (xyzw) per bone in HUMAN_BONES order,
+   * then the hips position. Writes take effect on the next frame. Do not keep
+   * the view across loads: memory growth replaces it.
+   */
+  get pose(): Float32Array {
+    return this.#pose.get();
+  }
+
+  /** Sets a bone's normalized rotation from a quaternion (normalized by the core). */
+  setRotation(bone: HumanBoneName, x: number, y: number, z: number, w: number): void {
+    const o = boneIndex(bone) * 4;
+    const pose = this.#pose.get();
+    pose[o] = x;
+    pose[o + 1] = y;
+    pose[o + 2] = z;
+    pose[o + 3] = w;
+  }
+
+  /** Sets a bone's normalized rotation from Euler angles in radians, applied X then Y then Z (three.js 'XYZ'). */
+  setEuler(bone: HumanBoneName, x: number, y: number, z: number): void {
+    const c1 = Math.cos(x / 2);
+    const c2 = Math.cos(y / 2);
+    const c3 = Math.cos(z / 2);
+    const s1 = Math.sin(x / 2);
+    const s2 = Math.sin(y / 2);
+    const s3 = Math.sin(z / 2);
+    this.setRotation(
+      bone,
+      s1 * c2 * c3 + c1 * s2 * s3,
+      c1 * s2 * c3 - s1 * c2 * s3,
+      c1 * c2 * s3 + s1 * s2 * c3,
+      c1 * c2 * c3 - s1 * s2 * s3,
+    );
+  }
+
+  /** A bone's normalized rotation quaternion (xyzw). */
+  getRotation(bone: HumanBoneName, out: number[] = [0, 0, 0, 1]): number[] {
+    const o = boneIndex(bone) * 4;
+    const pose = this.#pose.get();
+    for (let i = 0; i < 4; i++) out[i] = pose[o + i]!;
+    return out;
+  }
+
+  /** Sets the hips position in avatar space. The rest position is `restHipsPosition`. */
+  setHipsPosition(x: number, y: number, z: number): void {
+    const pose = this.#pose.get();
+    pose[HIPS_POSITION] = x;
+    pose[HIPS_POSITION + 1] = y;
+    pose[HIPS_POSITION + 2] = z;
+  }
+
+  getHipsPosition(out: number[] = [0, 0, 0]): number[] {
+    const pose = this.#pose.get();
+    for (let i = 0; i < 3; i++) out[i] = pose[HIPS_POSITION + i]!;
+    return out;
+  }
+
+  get restHipsPosition(): readonly [number, number, number] {
+    return this.#restHips;
+  }
+
+  /** Back to the rest pose (T-pose for VRM 1.0). */
+  resetPose(): void {
+    const pose = this.#pose.get();
+    for (let b = 0; b < HUMAN_BONE_COUNT; b++) pose.set([0, 0, 0, 1], b * 4);
+    pose.set(this.#restHips, HIPS_POSITION);
+  }
+}
+
+/** Expression weights by name (VRM 1.0 presets such as "happy", "blink", "aa", plus custom ones). */
+export class VRMExpressions {
+  readonly names: readonly string[];
+  readonly #index: Map<string, number>;
+  readonly #weights: CoreView;
+
+  /** @internal */
+  constructor(names: readonly string[], weights: CoreView) {
+    this.names = names;
+    this.#index = new Map(names.map((name, i) => [name, i]));
+    this.#weights = weights;
+  }
+
+  has(name: string): boolean {
+    return this.#index.has(name);
+  }
+
+  /** Sets an expression's weight (usually 0-1). Unknown names are ignored, as three-vrm does. */
+  set(name: string, weight: number): void {
+    const index = this.#index.get(name);
+    if (index !== undefined) this.#weights.get()[index] = weight;
+  }
+
+  get(name: string): number {
+    const index = this.#index.get(name);
+    return index === undefined ? 0 : this.#weights.get()[index]!;
+  }
+
+  /** Sets every weight to 0. */
+  reset(): void {
+    if (this.names.length > 0) this.#weights.get().fill(0);
+  }
 }
 
 /** A loaded avatar in an engine's world. */
@@ -67,20 +239,34 @@ export class VRM {
   readonly meta: VrmMeta | null;
   readonly specVersion: string | null;
   readonly humanoid: VRMHumanoid | null;
+  readonly expressions: VRMExpressions;
   readonly nodeNames: readonly string[];
   /** Load-time notes about skipped or approximated content. */
   readonly warnings: readonly string[];
   /** @internal Core avatar handle. */
   readonly handle: number;
+  readonly #resources: Uploaded;
+  readonly #nodeTrs: CoreView;
+  #disposed = false;
 
-  private constructor(engine: Engine, model: ModelData, handle: number) {
+  private constructor(engine: Engine, model: ModelData, uploaded: Uploaded) {
     this.engine = engine;
-    this.handle = handle;
+    this.handle = uploaded.avatar;
+    this.#resources = uploaded;
     this.meta = model.vrm?.meta ?? null;
     this.specVersion = model.vrm?.specVersion ?? null;
     this.nodeNames = model.nodes.map((n) => n.name);
-    this.humanoid = model.vrm ? new VRMHumanoid(model.vrm.humanBones, this.nodeNames) : null;
     this.warnings = model.warnings;
+    const { world } = engine;
+    const memory = engine.core.memory;
+    this.#nodeTrs = new CoreView(memory, () => world.nodeTrs(this.handle));
+    this.humanoid = model.vrm
+      ? new VRMHumanoid(model.vrm.humanBones, this.nodeNames, new CoreView(memory, () => world.pose(this.handle)))
+      : null;
+    this.expressions = new VRMExpressions(
+      model.vrm?.expressions.map((e) => e.name) ?? [],
+      new CoreView(memory, () => world.expressionWeights(this.handle)),
+    );
   }
 
   /** Loads a .vrm (or .glb) file into `options.engine`'s world. */
@@ -88,8 +274,41 @@ export class VRM {
     const { engine, signal } = options;
     const bytes = await readSource(source, signal);
     const model = loadModel(bytes);
-    const handle = await upload(engine.world, engine.backend, model, signal);
-    return new VRM(engine, model, handle);
+    const uploaded = await upload(engine.world, engine.backend, model, signal);
+    return new VRM(engine, model, uploaded);
+  }
+
+  /**
+   * Local node transforms, 10 floats per node (translation, rotation xyzw,
+   * scale), in file order. Writes take effect on the next frame; humanoid
+   * bones are overwritten by the pose unless `humanoidEnabled` is false.
+   */
+  get nodeTransforms(): Float32Array {
+    return this.#nodeTrs.get();
+  }
+
+  /** When false, the humanoid pose is not applied and bone nodes keep what `nodeTransforms` holds. */
+  set humanoidEnabled(enabled: boolean) {
+    this.engine.world.setHumanoidEnabled(this.handle, enabled);
+  }
+
+  /** Base weight of a mesh node's morph target; expressions add on top. `node` is an index or name. */
+  setMorphWeight(node: number | string, target: number, weight: number): void {
+    const index = typeof node === 'number' ? node : this.nodeNames.indexOf(node);
+    if (index < 0) throw new Error(`VRM.js: no node named "${node}"`);
+    this.engine.world.setMorphWeight(this.handle, index, target, weight);
+  }
+
+  /** Removes the avatar from the world and frees its GPU resources. */
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    const { world } = this.engine;
+    const r = this.#resources;
+    world.destroyAvatar(r.avatar);
+    for (const material of r.materials) world.removeMaterial(material);
+    for (const sampler of r.samplers) world.removeSampler(sampler);
+    for (const texture of r.textures) world.removeTexture(texture);
   }
 
   /** Places the avatar in the world with a column-major 4x4 matrix. */
@@ -106,8 +325,15 @@ export class VRM {
   }
 }
 
-/** Creates the model's GPU resources and avatar in the world. Returns the avatar handle. */
-async function upload(world: World, backend: GpuBackend, model: ModelData, signal?: AbortSignal): Promise<number> {
+interface Uploaded {
+  avatar: number;
+  materials: number[];
+  textures: number[];
+  samplers: number[];
+}
+
+/** Creates the model's GPU resources and avatar in the world. */
+async function upload(world: World, backend: GpuBackend, model: ModelData, signal?: AbortSignal): Promise<Uploaded> {
   // Only images that some material samples are decoded; the rest (thumbnails,
   // MToon extras until M4) cost nothing.
   const usedTextures = new Set<number>();
@@ -184,7 +410,31 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, signa
       joints: prim.joints,
       weights: prim.weights,
       indices: prim.indices,
+      morphTargetCount: prim.morphTargetCount,
+      morphPositions: prim.morphPositions,
+      morphNormals: prim.morphNormals,
     });
   }
-  return avatar;
+  model.nodes.forEach((node, index) => {
+    node.morphWeights?.forEach((weight, target) => world.setMorphWeight(avatar, index, target, weight));
+  });
+
+  if (model.vrm) {
+    const bones = new Int32Array(HUMAN_BONE_COUNT).fill(-1);
+    for (const [name, node] of Object.entries(model.vrm.humanBones)) bones[boneIndex(name as HumanBoneName)] = node;
+    world.setHumanoid(avatar, bones);
+    for (const e of model.vrm.expressions) {
+      world.addExpression(avatar, {
+        group: GROUP[e.group],
+        isBinary: e.isBinary,
+        overrideBlink: OVERRIDE[e.overrideBlink],
+        overrideLookAt: OVERRIDE[e.overrideLookAt],
+        overrideMouth: OVERRIDE[e.overrideMouth],
+        morphBinds: e.morphBinds,
+        colorBinds: e.colorBinds.map((b) => ({ material: materials[b.material]!, type: COLOR_TYPE[b.type], value: b.value })),
+        uvBinds: e.textureTransformBinds.map((b) => ({ material: materials[b.material]!, scale: b.scale, offset: b.offset })),
+      });
+    }
+  }
+  return { avatar, materials, textures: [...imageTextures.values()], samplers: [...samplers.values()] };
 }

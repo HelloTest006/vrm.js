@@ -15,5 +15,17 @@ export {
   type AddressMode,
 } from './model.ts';
 export { decompose } from './matrix.ts';
-export { readVrm, HUMAN_BONES, type HumanBoneName, type VrmInfo, type VrmMeta } from './vrm.ts';
+export {
+  readVrm,
+  HUMAN_BONES,
+  EXPRESSION_PRESETS,
+  type HumanBoneName,
+  type VrmInfo,
+  type VrmMeta,
+  type VrmExpression,
+  type ExpressionPreset,
+  type ExpressionGroupName,
+  type ExpressionOverrideMode,
+  type MaterialColorType,
+} from './vrm.ts';
 export type * from './gltf.ts';

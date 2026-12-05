@@ -52,9 +52,19 @@ uint32_t vrm_world_add_material(vrm_world* world, const vrm_material_desc* desc)
   return desc ? world->impl.addMaterial(*desc) : 0;
 }
 
+void vrm_world_remove_texture(vrm_world* world, uint32_t texture) { world->impl.removeTexture(texture); }
+
+void vrm_world_remove_sampler(vrm_world* world, uint32_t sampler) { world->impl.removeSampler(sampler); }
+
+void vrm_world_remove_material(vrm_world* world, uint32_t material) { world->impl.removeMaterial(material); }
+
 uint32_t vrm_avatar_create(vrm_world* world, uint32_t nodeCount, const int32_t* parents, const float* trs) {
   return world->impl.createAvatar(nodeCount, parents, trs);
 }
+
+void vrm_avatar_destroy(vrm_world* world, uint32_t avatar) { world->impl.destroyAvatar(avatar); }
+
+float* vrm_avatar_node_trs(vrm_world* world, uint32_t avatar) { return world->impl.nodeTrs(avatar); }
 
 void vrm_avatar_set_transform(vrm_world* world, uint32_t avatar, const float* matrix16) {
   world->impl.setAvatarTransform(avatar, matrix16);
@@ -67,6 +77,28 @@ uint32_t vrm_avatar_add_skin(vrm_world* world, uint32_t avatar, uint32_t jointCo
 
 uint32_t vrm_avatar_add_primitive(vrm_world* world, uint32_t avatar, const vrm_primitive_desc* desc) {
   return desc ? world->impl.addPrimitive(avatar, *desc) : 0;
+}
+
+void vrm_avatar_set_morph_weight(vrm_world* world, uint32_t avatar, uint32_t node, uint32_t index, float weight) {
+  world->impl.setMorphWeight(avatar, node, index, weight);
+}
+
+uint32_t vrm_avatar_set_humanoid(vrm_world* world, uint32_t avatar, const int32_t* boneNodes) {
+  return world->impl.setHumanoid(avatar, boneNodes) ? 1 : 0;
+}
+
+float* vrm_avatar_pose(vrm_world* world, uint32_t avatar) { return world->impl.pose(avatar); }
+
+void vrm_avatar_set_humanoid_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled) {
+  world->impl.setHumanoidEnabled(avatar, enabled != 0);
+}
+
+uint32_t vrm_avatar_add_expression(vrm_world* world, uint32_t avatar, const vrm_expression_desc* desc) {
+  return desc ? world->impl.addExpression(avatar, *desc) : 0;
+}
+
+float* vrm_avatar_expression_weights(vrm_world* world, uint32_t avatar) {
+  return world->impl.expressionWeights(avatar);
 }
 
 void vrm_world_frame(vrm_world* world, float dt, uint32_t width, uint32_t height) {

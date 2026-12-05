@@ -13,11 +13,15 @@ export interface BenchOptions {
   /** Also time the render call. */
   render: boolean;
   /**
-   * Static scene: no posing, expressions or simulation, only rendering. Used
-   * to compare renderers before VRM.js can pose avatars (milestone M2).
+   * - `static`: render only; no posing, expressions or simulation.
+   * - `pose`: humanoid pose and expressions every frame, then render. No
+   *   spring bones, constraints or look-at (VRM.js gains those in M3).
+   * - `full`: everything three-vrm's `vrm.update()` does (three-vrm only).
    */
-  static?: boolean;
+  mode: BenchMode;
 }
+
+export type BenchMode = 'static' | 'pose' | 'full';
 
 export interface Stats {
   mean: number;
@@ -32,8 +36,14 @@ export interface BenchResult {
   options: BenchOptions;
   /** Per-avatar content, so results from different models are comparable. */
   model: { springJoints: number; colliders: number; bones: number; expressions: number; constraints: number };
-  /** Milliseconds per frame spent updating all avatars (physics, constraints, expressions, lookAt); null when static. */
+  /**
+   * Milliseconds per frame spent updating all avatars (pose, expressions and,
+   * in full mode, physics, constraints and lookAt); null when static, and for
+   * VRM.js, whose update runs inside its single per-frame call.
+   */
   updateMs: Stats | null;
+  /** Milliseconds per frame of CPU time for everything: writing the pose, updating and rendering. */
+  totalCpuMs: Stats | null;
   /** Milliseconds per frame of CPU time in the render call (scene traversal, skinning upload, draw submission). */
   renderCpuMs: Stats | null;
   drawCalls: number | null;

@@ -133,11 +133,27 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     }
   };
 
-  const step = (frame: number, updateOut: Float64Array | null, renderOut: Float64Array | null, slot: number): void => {
-    if (!options.static) {
+  const step = (
+    frame: number,
+    updateOut: Float64Array | null,
+    renderOut: Float64Array | null,
+    totalOut: Float64Array | null,
+    slot: number,
+  ): void => {
+    const start = performance.now();
+    if (options.mode !== 'static') {
       applyPose(frame);
       const t0 = performance.now();
-      for (let i = 0; i < avatars.length; i++) avatars[i]!.update(DT);
+      for (let i = 0; i < avatars.length; i++) {
+        const vrm = avatars[i]!;
+        if (options.mode === 'full') {
+          vrm.update(DT);
+        } else {
+          // What VRM.js does per frame in M2: normalized pose and expressions.
+          vrm.humanoid.update();
+          vrm.expressionManager?.update();
+        }
+      }
       const t1 = performance.now();
       if (updateOut) updateOut[slot] = t1 - t0;
     }
@@ -147,6 +163,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
       const t3 = performance.now();
       if (renderOut) renderOut[slot] = t3 - t2;
     }
+    if (totalOut) totalOut[slot] = performance.now() - start;
   };
 
   // Yield between chunks so the page stays responsive and the browser does
@@ -156,16 +173,17 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
   log.textContent = 'warming up';
   await yieldToBrowser();
   for (let f = 0; f < options.warmup; f++) {
-    step(f, null, null, 0);
+    step(f, null, null, null, 0);
     if (f % 30 === 29) await yieldToBrowser();
   }
 
   log.textContent = 'measuring';
   await yieldToBrowser();
-  const updateSamples = options.static ? null : new Float64Array(options.frames);
+  const updateSamples = options.mode === 'static' ? null : new Float64Array(options.frames);
   const renderSamples = options.render ? new Float64Array(options.frames) : null;
+  const totalSamples = new Float64Array(options.frames);
   for (let f = 0; f < options.frames; f++) {
-    step(options.warmup + f, updateSamples, renderSamples, f);
+    step(options.warmup + f, updateSamples, renderSamples, totalSamples, f);
     if (f % 30 === 29) await yieldToBrowser();
   }
 
@@ -175,6 +193,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     model: describeModel(avatars[0]!),
     updateMs: updateSamples ? summarize(updateSamples) : null,
     renderCpuMs: renderSamples ? summarize(renderSamples) : null,
+    totalCpuMs: summarize(totalSamples),
     drawCalls: options.render ? renderer.info.render.calls : null,
     triangles: options.render ? renderer.info.render.triangles : null,
     loadMs,
@@ -196,6 +215,6 @@ if (params.has('avatars')) {
     warmup: Number(params.get('warmup') ?? 120),
     frames: Number(params.get('frames') ?? 600),
     render: params.get('render') !== '0',
-    static: params.has('static'),
+    mode: (params.get('mode') as BenchOptions['mode'] | null) ?? 'full',
   });
 }

@@ -30,6 +30,8 @@ export class Engine {
   camera: Camera = { position: [0, 1.3, 2.5], target: [0, 1.0, 0], fov: 30, near: 0.05, far: 100 };
   /** Clear colour, sRGB 0-1 RGBA. */
   background: [number, number, number, number] = [0.07, 0.08, 0.11, 1];
+  /** Called at the start of every frame with the step in seconds: the place to pose avatars. */
+  onFrame: ((dt: number) => void) | null = null;
 
   readonly #maxPixelRatio: number;
   #raf = 0;
@@ -51,6 +53,7 @@ export class Engine {
 
   /** Steps and renders one frame. `start()` calls this for you. */
   renderFrame(dt: number): void {
+    this.onFrame?.(dt);
     const ratio = Math.min(globalThis.devicePixelRatio || 1, this.#maxPixelRatio);
     this.backend.resize(Math.round(this.canvas.clientWidth * ratio), Math.round(this.canvas.clientHeight * ratio));
 

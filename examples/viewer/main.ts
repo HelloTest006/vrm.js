@@ -14,6 +14,8 @@ declare global {
 const canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
 const status = document.querySelector<HTMLDivElement>('#status')!;
 const picker = document.querySelector<HTMLSelectElement>('#model')!;
+const animate = document.querySelector<HTMLInputElement>('#animate')!;
+const expressionPicker = document.querySelector<HTMLSelectElement>('#expression')!;
 const params = new URLSearchParams(location.search);
 
 // ---- Orbit camera ----
@@ -62,6 +64,36 @@ function installOrbitControls(engine: Engine): void {
   );
 }
 
+// ---- Idle motion: arms relaxed, a little sway, blinking ----
+let clock = 0;
+
+function idle(dt: number): void {
+  const vrm = loaded;
+  if (!vrm?.humanoid) return;
+  const h = vrm.humanoid;
+  // `?paused` (used by the smoke test) keeps the rest pose.
+  const moving = animate.checked && !params.has('paused');
+  if (!moving) {
+    h.resetPose();
+  } else {
+    clock += dt;
+    const t = clock;
+    h.setEuler('leftUpperArm', 0, 0, -1.2 + Math.sin(t * 1.3) * 0.05);
+    h.setEuler('rightUpperArm', 0, 0, 1.2 - Math.sin(t * 1.3) * 0.05);
+    h.setEuler('leftLowerArm', 0, -0.25, 0);
+    h.setEuler('rightLowerArm', 0, 0.25, 0);
+    h.setEuler('spine', Math.sin(t * 1.6) * 0.02, Math.sin(t * 0.7) * 0.05, 0);
+    h.setEuler('head', Math.sin(t * 0.9) * 0.05, Math.sin(t * 0.5) * 0.15, Math.sin(t * 0.8) * 0.04);
+    const rest = h.restHipsPosition;
+    h.setHipsPosition(rest[0] + Math.sin(t * 0.8) * 0.01, rest[1] + Math.sin(t * 1.6) * 0.004, rest[2]);
+  }
+  // A blink every 4 s, 0.15 s long, unless an expression is chosen.
+  const chosen = expressionPicker.value;
+  const phase = clock % 4;
+  const blink = moving && !chosen && phase < 0.15 ? Math.sin((phase / 0.15) * Math.PI) : 0;
+  for (const name of vrm.expressions.names) vrm.expressions.set(name, name === chosen ? 1 : name === 'blink' ? blink : 0);
+}
+
 // ---- Loading ----
 let loaded: VRM | null = null;
 
@@ -69,10 +101,9 @@ async function load(engine: Engine, source: VRMSource): Promise<VRM> {
   status.textContent = 'loading…';
   const started = performance.now();
   const vrm = await VRM.load(source, { engine });
-  // The world cannot remove avatars yet (milestone M2), so park the old one
-  // far out of view instead.
-  loaded?.setPosition(0, -1000, 0);
+  loaded?.dispose();
   loaded = vrm;
+  expressionPicker.replaceChildren(new Option('no expression', ''), ...vrm.expressions.names.map((n) => new Option(n, n)));
   window.vrm = vrm;
   const name = vrm.meta?.name || 'glTF model';
   const authors = vrm.meta?.authors.join(', ');
@@ -87,6 +118,7 @@ async function load(engine: Engine, source: VRMSource): Promise<VRM> {
 try {
   const engine = await Engine.create(canvas);
   window.engine = engine;
+  engine.onFrame = idle;
   applyOrbit(engine);
   installOrbitControls(engine);
   window.loadModel = (source) => load(engine, source);

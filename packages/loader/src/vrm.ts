@@ -51,17 +51,137 @@ export interface VrmMeta {
   otherLicenseUrl?: string;
 }
 
+/** The VRM 1.0 preset expression names. */
+export const EXPRESSION_PRESETS = [
+  'happy', 'angry', 'sad', 'relaxed', 'surprised',
+  'aa', 'ih', 'ou', 'ee', 'oh',
+  'blink', 'blinkLeft', 'blinkRight',
+  'lookUp', 'lookDown', 'lookLeft', 'lookRight',
+  'neutral',
+] as const;
+export type ExpressionPreset = (typeof EXPRESSION_PRESETS)[number];
+
+export type ExpressionGroupName = 'other' | 'blink' | 'lookAt' | 'mouth';
+export type ExpressionOverrideMode = 'none' | 'block' | 'blend';
+export type MaterialColorType = 'color' | 'emissionColor' | 'shadeColor' | 'matcapColor' | 'rimColor' | 'outlineColor';
+
+/** Which override group a preset belongs to (the same split as three-vrm). */
+function groupOf(name: string, preset: boolean): ExpressionGroupName {
+  if (!preset) return 'other';
+  if (name === 'blink' || name === 'blinkLeft' || name === 'blinkRight') return 'blink';
+  if (name === 'lookUp' || name === 'lookDown' || name === 'lookLeft' || name === 'lookRight') return 'lookAt';
+  if (name === 'aa' || name === 'ih' || name === 'ou' || name === 'ee' || name === 'oh') return 'mouth';
+  return 'other';
+}
+
+export interface VrmExpression {
+  name: string;
+  preset: boolean;
+  group: ExpressionGroupName;
+  isBinary: boolean;
+  overrideBlink: ExpressionOverrideMode;
+  overrideLookAt: ExpressionOverrideMode;
+  overrideMouth: ExpressionOverrideMode;
+  /** glTF node index (with a mesh), morph target index, weight. */
+  morphBinds: Array<{ node: number; index: number; weight: number }>;
+  /** glTF material index. */
+  colorBinds: Array<{ material: number; type: MaterialColorType; value: [number, number, number, number] }>;
+  textureTransformBinds: Array<{ material: number; scale: [number, number]; offset: [number, number] }>;
+}
+
 export interface VrmInfo {
   specVersion: string;
   meta: VrmMeta;
   /** Node index for each humanoid bone the model maps. */
   humanBones: Partial<Record<HumanBoneName, number>>;
+  /** Presets first (in file order), then custom expressions. */
+  expressions: VrmExpression[];
+}
+
+interface VrmcExpression {
+  isBinary?: boolean;
+  overrideBlink?: string;
+  overrideLookAt?: string;
+  overrideMouth?: string;
+  morphTargetBinds?: Array<{ node?: number; index?: number; weight?: number }>;
+  materialColorBinds?: Array<{ material?: number; type?: string; targetValue?: number[] }>;
+  textureTransformBinds?: Array<{ material?: number; scale?: number[]; offset?: number[] }>;
 }
 
 interface VrmcVrm {
   specVersion?: string;
   meta?: Partial<VrmMeta>;
   humanoid?: { humanBones?: Record<string, { node?: number }> };
+  expressions?: { preset?: Record<string, VrmcExpression>; custom?: Record<string, VrmcExpression> };
+}
+
+const COLOR_TYPES: readonly string[] = ['color', 'emissionColor', 'shadeColor', 'matcapColor', 'rimColor', 'outlineColor'];
+
+function overrideMode(value: string | undefined): ExpressionOverrideMode {
+  return value === 'block' || value === 'blend' ? value : 'none';
+}
+
+/** Reads one expression, dropping binds that point at nothing (with a warning). */
+function readExpression(
+  gltf: Gltf,
+  name: string,
+  preset: boolean,
+  source: VrmcExpression,
+  warnings: string[],
+): VrmExpression {
+  const nodes = gltf.nodes ?? [];
+  const materialCount = gltf.materials?.length ?? 0;
+  const expression: VrmExpression = {
+    name,
+    preset,
+    group: groupOf(name, preset),
+    isBinary: source.isBinary === true,
+    overrideBlink: overrideMode(source.overrideBlink),
+    overrideLookAt: overrideMode(source.overrideLookAt),
+    overrideMouth: overrideMode(source.overrideMouth),
+    morphBinds: [],
+    colorBinds: [],
+    textureTransformBinds: [],
+  };
+  for (const bind of source.morphTargetBinds ?? []) {
+    const node = bind.node ?? -1;
+    const mesh = node >= 0 && node < nodes.length ? nodes[node]!.mesh : undefined;
+    const targetCount = mesh === undefined ? 0 : (gltf.meshes?.[mesh]?.primitives[0]?.targets?.length ?? 0);
+    const index = bind.index ?? -1;
+    if (index < 0 || index >= targetCount) {
+      warnings.push(`expression "${name}": morph bind to node ${node} target ${index} has no target; ignored`);
+      continue;
+    }
+    expression.morphBinds.push({ node, index, weight: bind.weight ?? 0 });
+  }
+  for (const bind of source.materialColorBinds ?? []) {
+    const material = bind.material ?? -1;
+    const value = bind.targetValue ?? [];
+    if (material < 0 || material >= materialCount || !COLOR_TYPES.includes(bind.type ?? '') || value.length < 4) {
+      warnings.push(`expression "${name}": invalid material color bind; ignored`);
+      continue;
+    }
+    expression.colorBinds.push({
+      material,
+      type: bind.type as MaterialColorType,
+      value: [value[0]!, value[1]!, value[2]!, value[3]!],
+    });
+  }
+  for (const bind of source.textureTransformBinds ?? []) {
+    const material = bind.material ?? -1;
+    if (material < 0 || material >= materialCount) {
+      warnings.push(`expression "${name}": texture transform bind to missing material ${material}; ignored`);
+      continue;
+    }
+    const scale = bind.scale ?? [1, 1];
+    const offset = bind.offset ?? [0, 0];
+    expression.textureTransformBinds.push({
+      material,
+      scale: [scale[0] ?? 1, scale[1] ?? 1],
+      offset: [offset[0] ?? 0, offset[1] ?? 0],
+    });
+  }
+  return expression;
 }
 
 /**
@@ -69,7 +189,7 @@ interface VrmcVrm {
  * rejected for now: they need conversion (they face -Z and use different
  * extensions), which is scheduled for milestone M7.
  */
-export function readVrm(gltf: Gltf): VrmInfo | null {
+export function readVrm(gltf: Gltf, warnings: string[] = []): VrmInfo | null {
   const ext = gltf.extensions?.VRMC_vrm as VrmcVrm | undefined;
   if (!ext) {
     if (gltf.extensions?.VRM) {
@@ -94,6 +214,22 @@ export function readVrm(gltf: Gltf): VrmInfo | null {
   const missing = REQUIRED_BONES.filter((bone) => humanBones[bone] === undefined);
   if (missing.length > 0) throw new LoaderError(`VRM humanoid is missing required bones: ${missing.join(', ')}`);
 
+  const expressions: VrmExpression[] = [];
+  for (const [name, source] of Object.entries(ext.expressions?.preset ?? {})) {
+    if (!(EXPRESSION_PRESETS as readonly string[]).includes(name)) {
+      warnings.push(`unknown preset expression "${name}"; ignored`);
+      continue;
+    }
+    expressions.push(readExpression(gltf, name, true, source ?? {}, warnings));
+  }
+  for (const [name, source] of Object.entries(ext.expressions?.custom ?? {})) {
+    if ((EXPRESSION_PRESETS as readonly string[]).includes(name)) {
+      warnings.push(`custom expression "${name}" shadows a preset; ignored`);
+      continue;
+    }
+    expressions.push(readExpression(gltf, name, false, source ?? {}, warnings));
+  }
+
   const meta = ext.meta ?? {};
   return {
     specVersion,
@@ -104,5 +240,6 @@ export function readVrm(gltf: Gltf): VrmInfo | null {
       licenseUrl: String(meta.licenseUrl ?? ''),
     },
     humanBones,
+    expressions,
   };
 }

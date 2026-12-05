@@ -32,6 +32,7 @@ export interface GltfNode {
   translation?: number[];
   rotation?: number[];
   scale?: number[];
+  weights?: number[];
 }
 
 export interface GltfPrimitive {
@@ -45,6 +46,7 @@ export interface GltfPrimitive {
 export interface GltfMesh {
   name?: string;
   primitives: GltfPrimitive[];
+  weights?: number[];
 }
 
 export interface GltfSkin {

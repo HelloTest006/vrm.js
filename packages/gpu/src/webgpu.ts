@@ -120,6 +120,7 @@ export class WebGPUBackend implements GpuBackend {
   readonly #bindGroupLayouts = new Map<number, GPUBindGroupLayout>();
   readonly #pipelineLayouts = new Map<number, GPUPipelineLayout>();
   readonly #pipelines = new Map<number, GPURenderPipeline>();
+  readonly #computePipelines = new Map<number, GPUComputePipeline>();
   readonly #bindGroups = new Map<number, GPUBindGroup>();
   readonly #textures = new Map<number, { texture: GPUTexture; view: GPUTextureView }>();
   readonly #samplers = new Map<number, GPUSampler>();
@@ -183,6 +184,19 @@ export class WebGPUBackend implements GpuBackend {
     const device = this.device;
     let encoder: GPUCommandEncoder | null = null;
     let pass: GPURenderPassEncoder | null = null;
+    let compute: GPUComputePassEncoder | null = null;
+    // Queue operations (buffer and texture uploads) take effect when they are
+    // issued, while encoded commands take effect when submitted. To keep the
+    // stream's order, any encoded work is submitted before the next queue
+    // operation. Buffer and texture destruction waits until the end, since
+    // encoded commands may still reference them.
+    const flush = (): void => {
+      if (pass || compute) throw new Error('VRM.js: queue operation inside a pass');
+      if (encoder) device.queue.submit([encoder.finish()]);
+      encoder = null;
+    };
+    const encode = (): GPUCommandEncoder => (encoder ??= device.createCommandEncoder());
+    const doomed: Array<GPUBuffer | GPUTexture> = [];
 
     for (let i = 0; i < wordCount; ) {
       const header = u32[i]!;
@@ -201,13 +215,18 @@ export class WebGPUBackend implements GpuBackend {
           if (usage & BufferUsage.Index) gpuUsage |= GPUBufferUsage.INDEX;
           if (usage & BufferUsage.Uniform) gpuUsage |= GPUBufferUsage.UNIFORM;
           if (usage & BufferUsage.Storage) gpuUsage |= GPUBufferUsage.STORAGE;
+          if (usage & BufferUsage.CopySrc) gpuUsage |= GPUBufferUsage.COPY_SRC;
           const buffer = device.createBuffer({ size, usage: gpuUsage });
-          if (dataPtr !== 0) device.queue.writeBuffer(buffer, 0, memory, dataPtr, size);
+          if (dataPtr !== 0) {
+            flush();
+            device.queue.writeBuffer(buffer, 0, memory, dataPtr, size);
+          }
           this.#buffers.set(u32[p]!, buffer);
           break;
         }
         case Op.WriteBuffer: {
           const buffer = this.#get(this.#buffers, u32[p]!, 'buffer');
+          flush();
           device.queue.writeBuffer(buffer, u32[p + 1]!, memory, u32[p + 2]!, u32[p + 3]!);
           break;
         }
@@ -237,18 +256,24 @@ export class WebGPUBackend implements GpuBackend {
           const module = this.#get(this.#shaders, u32[p + 1]!, 'shader');
           const layout = this.#get(this.#pipelineLayouts, u32[p + 2]!, 'pipeline layout');
           const flags = u32[p + 5]!;
-          const attributes: GPUVertexAttribute[] = [];
-          for (let a = 0; a < u32[p + 7]!; a++) {
-            const q = p + 8 + a * 3;
-            attributes.push({
-              shaderLocation: u32[q]!,
-              format: lookup(VERTEX_FORMATS, u32[q + 1]!, 'vertex format'),
-              offset: u32[q + 2]!,
+          const buffers: GPUVertexBufferLayout[] = [
+            { arrayStride: u32[p + 6]!, attributes: [] },
+            { arrayStride: u32[p + 7]!, attributes: [] },
+          ];
+          for (let a = 0; a < u32[p + 8]!; a++) {
+            const q = p + 9 + a * 4;
+            const slot = buffers[u32[q]!];
+            if (!slot) throw new Error(`VRM.js: vertex buffer slot ${u32[q]} out of range`);
+            (slot.attributes as GPUVertexAttribute[]).push({
+              shaderLocation: u32[q + 1]!,
+              format: lookup(VERTEX_FORMATS, u32[q + 2]!, 'vertex format'),
+              offset: u32[q + 3]!,
             });
           }
+          while (buffers.length > 0 && [...buffers[buffers.length - 1]!.attributes].length === 0) buffers.pop();
           const pipeline = device.createRenderPipeline({
             layout,
-            vertex: { module, entryPoint: 'vs', buffers: [{ arrayStride: u32[p + 6]!, attributes }] },
+            vertex: { module, entryPoint: 'vs', buffers },
             fragment: {
               module,
               entryPoint: 'fs',
@@ -266,6 +291,13 @@ export class WebGPUBackend implements GpuBackend {
             },
           });
           this.#pipelines.set(u32[p]!, pipeline);
+          break;
+        }
+        case Op.CreateComputePipeline: {
+          const module = this.#get(this.#shaders, u32[p + 1]!, 'shader');
+          const layout = this.#get(this.#pipelineLayouts, u32[p + 2]!, 'pipeline layout');
+          const entryPoint = this.#decoder.decode(new Uint8Array(memory, u32[p + 3]!, u32[p + 4]!));
+          this.#computePipelines.set(u32[p]!, device.createComputePipeline({ layout, compute: { module, entryPoint } }));
           break;
         }
         case Op.CreateBindGroup: {
@@ -296,6 +328,7 @@ export class WebGPUBackend implements GpuBackend {
           break;
         }
         case Op.CreateTexture: {
+          flush();
           this.#createTexture(memory, u32[p]!, u32[p + 1]!, u32[p + 2]!, u32[p + 3]!, u32[p + 4]!, u32[p + 5]!, u32[p + 6]!);
           break;
         }
@@ -315,8 +348,8 @@ export class WebGPUBackend implements GpuBackend {
         case Op.BeginPass: {
           if (u32[p]! !== Target.Surface) throw new Error(`VRM.js: unknown render target ${u32[p]}`);
           const flags = u32[p + 1]!;
-          encoder ??= device.createCommandEncoder();
-          pass = encoder.beginRenderPass({
+          if (pass || compute) throw new Error('VRM.js: nested pass in command stream');
+          pass = encode().beginRenderPass({
             colorAttachments: [
               {
                 view: this.#context.getCurrentTexture().createView(),
@@ -335,10 +368,11 @@ export class WebGPUBackend implements GpuBackend {
           break;
         }
         case Op.SetPipeline:
-          pass!.setPipeline(this.#get(this.#pipelines, u32[p]!, 'pipeline'));
+          if (compute) compute.setPipeline(this.#get(this.#computePipelines, u32[p]!, 'compute pipeline'));
+          else pass!.setPipeline(this.#get(this.#pipelines, u32[p]!, 'pipeline'));
           break;
         case Op.SetBindGroup:
-          pass!.setBindGroup(u32[p]!, this.#get(this.#bindGroups, u32[p + 1]!, 'bind group'));
+          (compute ?? pass)!.setBindGroup(u32[p]!, this.#get(this.#bindGroups, u32[p + 1]!, 'bind group'));
           break;
         case Op.SetVertexBuffer:
           pass!.setVertexBuffer(u32[p]!, this.#get(this.#buffers, u32[p + 1]!, 'buffer'), u32[p + 2]!);
@@ -360,8 +394,33 @@ export class WebGPUBackend implements GpuBackend {
           pass!.end();
           pass = null;
           break;
+        case Op.BeginComputePass:
+          if (pass || compute) throw new Error('VRM.js: nested pass in command stream');
+          compute = encode().beginComputePass();
+          break;
+        case Op.Dispatch:
+          compute!.dispatchWorkgroups(u32[p]!, u32[p + 1]!, u32[p + 2]!);
+          break;
+        case Op.EndComputePass:
+          compute!.end();
+          compute = null;
+          break;
+        case Op.ClearBuffer:
+          if (pass || compute) throw new Error('VRM.js: ClearBuffer inside a pass');
+          encode().clearBuffer(this.#get(this.#buffers, u32[p]!, 'buffer'), u32[p + 1]!, u32[p + 2]!);
+          break;
+        case Op.CopyBuffer:
+          if (pass || compute) throw new Error('VRM.js: CopyBuffer inside a pass');
+          encode().copyBufferToBuffer(
+            this.#get(this.#buffers, u32[p]!, 'buffer'),
+            u32[p + 1]!,
+            this.#get(this.#buffers, u32[p + 2]!, 'buffer'),
+            u32[p + 3]!,
+            u32[p + 4]!,
+          );
+          break;
         case Op.Destroy:
-          this.#destroy(u32[p]!, u32[p + 1]!);
+          this.#destroy(u32[p]!, u32[p + 1]!, doomed);
           break;
         default:
           throw new Error(`VRM.js: unknown opcode ${op} at word ${i}`);
@@ -369,8 +428,9 @@ export class WebGPUBackend implements GpuBackend {
       i += total;
     }
 
-    if (pass) throw new Error('VRM.js: command stream ended inside a render pass');
-    if (encoder) device.queue.submit([encoder.finish()]);
+    if (pass || compute) throw new Error('VRM.js: command stream ended inside a pass');
+    flush();
+    for (const resource of doomed) resource.destroy();
   }
 
   destroy(): void {
@@ -384,6 +444,7 @@ export class WebGPUBackend implements GpuBackend {
     this.#bindGroupLayouts.clear();
     this.#pipelineLayouts.clear();
     this.#pipelines.clear();
+    this.#computePipelines.clear();
     this.#bindGroups.clear();
     this.#samplers.clear();
     this.#depth?.destroy();
@@ -433,15 +494,22 @@ export class WebGPUBackend implements GpuBackend {
     this.#textures.set(id, { texture, view: texture.createView() });
   }
 
-  #destroy(kind: number, id: number): void {
+  #destroy(kind: number, id: number, doomed: Array<GPUBuffer | GPUTexture>): void {
     switch (kind) {
-      case ResourceKind.Buffer:
-        this.#buffers.get(id)?.destroy();
+      case ResourceKind.Buffer: {
+        const buffer = this.#buffers.get(id);
+        if (buffer) doomed.push(buffer);
         this.#buffers.delete(id);
         break;
-      case ResourceKind.Texture:
-        this.#textures.get(id)?.texture.destroy();
+      }
+      case ResourceKind.Texture: {
+        const entry = this.#textures.get(id);
+        if (entry) doomed.push(entry.texture);
         this.#textures.delete(id);
+        break;
+      }
+      case ResourceKind.ComputePipeline:
+        this.#computePipelines.delete(id);
         break;
       case ResourceKind.Shader:
         this.#shaders.delete(id);

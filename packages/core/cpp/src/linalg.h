@@ -101,4 +101,96 @@ inline Mat4 lookAt(const float* eye, const float* target) {
   return r;
 }
 
+// ---- Quaternions (x, y, z, w) ----
+
+struct Quat {
+  float x, y, z, w;
+  static Quat identity() { return {0, 0, 0, 1}; }
+};
+
+// Hamilton product: applying the result rotates by b, then by a.
+inline Quat mul(const Quat& a, const Quat& b) {
+  return {
+      a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+      a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+      a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+      a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+  };
+}
+
+// Inverse of a unit quaternion.
+inline Quat conjugate(const Quat& q) { return {-q.x, -q.y, -q.z, q.w}; }
+
+inline Quat normalize(const Quat& q) {
+  const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+  if (len < 1e-12f) return Quat::identity();
+  return {q.x / len, q.y / len, q.z / len, q.w / len};
+}
+
+// Rotation part of an affine matrix (scale removed from each column).
+inline Quat rotationOf(const Mat4& mat) {
+  const float* m = mat.m;
+  float sx = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+  const float sy = std::sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+  const float sz = std::sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+  const float det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) +
+                    m[8] * (m[1] * m[6] - m[2] * m[5]);
+  if (det < 0) sx = -sx;
+  const float ix = sx == 0 ? 0 : 1 / sx, iy = sy == 0 ? 0 : 1 / sy, iz = sz == 0 ? 0 : 1 / sz;
+  const float r00 = m[0] * ix, r10 = m[1] * ix, r20 = m[2] * ix;
+  const float r01 = m[4] * iy, r11 = m[5] * iy, r21 = m[6] * iy;
+  const float r02 = m[8] * iz, r12 = m[9] * iz, r22 = m[10] * iz;
+  const float trace = r00 + r11 + r22;
+  Quat q;
+  if (trace > 0) {
+    const float s = 0.5f / std::sqrt(trace + 1);
+    q = {(r21 - r12) * s, (r02 - r20) * s, (r10 - r01) * s, 0.25f / s};
+  } else if (r00 > r11 && r00 > r22) {
+    const float s = 2 * std::sqrt(1 + r00 - r11 - r22);
+    q = {0.25f * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s};
+  } else if (r11 > r22) {
+    const float s = 2 * std::sqrt(1 + r11 - r00 - r22);
+    q = {(r01 + r10) / s, 0.25f * s, (r12 + r21) / s, (r02 - r20) / s};
+  } else {
+    const float s = 2 * std::sqrt(1 + r22 - r00 - r11);
+    q = {(r02 + r20) / s, (r12 + r21) / s, 0.25f * s, (r10 - r01) / s};
+  }
+  return normalize(q);
+}
+
+// Inverse of an affine matrix (rotation, scale, translation; no projection).
+inline Mat4 inverseAffine(const Mat4& mat) {
+  const float* m = mat.m;
+  const float a = m[0], b = m[4], c = m[8];
+  const float d = m[1], e = m[5], f = m[9];
+  const float g = m[2], h = m[6], i = m[10];
+  const float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+  const float det = a * A + b * B + c * C;
+  Mat4 r = Mat4::identity();
+  if (std::fabs(det) < 1e-20f) return r;
+  const float inv = 1.0f / det;
+  r.m[0] = A * inv;
+  r.m[1] = B * inv;
+  r.m[2] = C * inv;
+  r.m[4] = -(b * i - c * h) * inv;
+  r.m[5] = (a * i - c * g) * inv;
+  r.m[6] = -(a * h - b * g) * inv;
+  r.m[8] = (b * f - c * e) * inv;
+  r.m[9] = -(a * f - c * d) * inv;
+  r.m[10] = (a * e - b * d) * inv;
+  const float tx = m[12], ty = m[13], tz = m[14];
+  r.m[12] = -(r.m[0] * tx + r.m[4] * ty + r.m[8] * tz);
+  r.m[13] = -(r.m[1] * tx + r.m[5] * ty + r.m[9] * tz);
+  r.m[14] = -(r.m[2] * tx + r.m[6] * ty + r.m[10] * tz);
+  return r;
+}
+
+inline void transformPoint(const Mat4& mat, const float* p, float* out) {
+  const float* m = mat.m;
+  const float x = p[0], y = p[1], z = p[2];
+  out[0] = m[0] * x + m[4] * y + m[8] * z + m[12];
+  out[1] = m[1] * x + m[5] * y + m[9] * z + m[13];
+  out[2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+}
+
 }  // namespace vrmjs::math

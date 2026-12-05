@@ -1,0 +1,94 @@
+{
+  "recordedAt": "2026-12-05T02:27:26.409Z",
+  "environment": {
+    "browser": "chrome 158.0.8127.91",
+    "headless": true,
+    "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+    "cores": 4,
+    "os": "Windows_NT 10.0.22631",
+    "gpu": {
+      "three-vrm (three r187)": "ANGLE (Intel, Intel(R) UHD Graphics (0x00008A56) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "VRM.js (webgpu)": "intel gen-11"
+    },
+    "three": "0.187.0",
+    "threeVrm": "3.6.1"
+  },
+  "model": {
+    "file": "VRM1_Constraint_Twist_Sample.vrm",
+    "perAvatar": {
+      "springJoints": 57,
+      "colliders": 13,
+      "bones": 154,
+      "expressions": 18,
+      "constraints": 14
+    }
+  },
+  "runs": [
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "pose"
+      },
+      "updateMs": {
+        "mean": 0.27099166680127384,
+        "median": 0.17500000074505806,
+        "p95": 0.9149999991059303,
+        "min": 0.05000000074505806,
+        "max": 2.5350000001490116
+      },
+      "renderCpuMs": {
+        "mean": 2.355683333358417,
+        "median": 2.4349999986588955,
+        "p95": 4.580000001937151,
+        "min": 0.33000000193715096,
+        "max": 7.134999997913837
+      },
+      "totalCpuMs": {
+        "mean": 2.689908333259324,
+        "median": 2.699999999254942,
+        "p95": 4.899999998509884,
+        "min": 0.4050000011920929,
+        "max": 7.429999999701977
+      },
+      "drawCalls": 20,
+      "triangles": 70116,
+      "loadMs": 735.1549999974668,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "pose"
+      },
+      "updateMs": null,
+      "renderCpuMs": {
+        "mean": 0.33923333330700794,
+        "median": 0.12749999947845936,
+        "p95": 1.2450000010430813,
+        "min": 0.05000000074505806,
+        "max": 2.419999998062849
+      },
+      "totalCpuMs": {
+        "mean": 0.3779166666852931,
+        "median": 0.14000000059604645,
+        "p95": 1.3350000008940697,
+        "min": 0.054999999701976776,
+        "max": 2.5
+      },
+      "drawCalls": 13,
+      "triangles": 36470,
+      "loadMs": 650.144999999553,
+      "timerResolutionIsolated": true
+    }
+  ]
+}

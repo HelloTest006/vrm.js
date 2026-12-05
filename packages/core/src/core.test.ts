@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { AlphaMode, Core } from './index.ts';
+import { AlphaMode, Core, ExpressionGroup, ExpressionOverride, HUMAN_BONE_COUNT, POSE_FLOATS } from './index.ts';
 import { COMMANDS, Op } from './protocol.ts';
 
 const wasm = readFileSync(new URL('../dist/vrmjs_core.wasm', import.meta.url));
@@ -49,14 +49,15 @@ describe('core wasm', () => {
 
     world.frame(1 / 60, 800, 600);
     const first = decode(world.commands());
-    expect(count(first, Op.CreateShader)).toBe(1);
-    expect(count(first, Op.CreatePipelineLayout)).toBe(1);
+    expect(count(first, Op.CreateShader)).toBe(2);
+    expect(count(first, Op.CreatePipelineLayout)).toBe(2);
+    expect(count(first, Op.CreateComputePipeline)).toBe(2);
     expect(count(first, Op.BeginPass)).toBe(1);
 
     world.frame(1 / 60, 800, 600);
     const second = decode(world.commands()).map((c) => c.op);
-    // Only the camera uniform changes; joint, draw and material data are empty or unchanged.
-    expect(second).toEqual([Op.WriteBuffer, Op.BeginPass, Op.EndPass]);
+    // Only the frame and compute uniforms; palette, draw and material data are empty or unchanged.
+    expect(second).toEqual([Op.WriteBuffer, Op.WriteBuffer, Op.BeginPass, Op.EndPass]);
     world.destroy();
   });
 
@@ -107,14 +108,58 @@ describe('core wasm', () => {
     expect(words[draw.at + 1]).toBe(6); // index count
     expect(words[draw.at + 5]).toBe(0); // first instance = draw slot 0
 
-    // The vertex buffer upload points at 48-byte interleaved vertices.
-    const vertexUpload = cmds.filter((c) => c.op === Op.CreateBuffer).find((c) => words[c.at + 3] === vertexCount * 48)!;
+    // The skinning source upload holds 56-byte vertices.
+    const S = 56;
+    const vertexUpload = cmds.filter((c) => c.op === Op.WriteBuffer).find((c) => words[c.at + 4] === vertexCount * S)!;
     expect(vertexUpload).toBeDefined();
-    const vertices = new DataView(core.memory.buffer, words[vertexUpload.at + 4]!, vertexCount * 48);
-    expect(vertices.getFloat32(48 * 1 + 0, true)).toBe(3); // vertex 1 position.x = (3 % 7)
-    expect(vertices.getUint16(48 * 1 + 32, true)).toBe(1); // vertex 1 joint 0
-    expect(vertices.getUint16(48 * 1 + 40, true)).toBe(65535); // weight 1.0
+    const vertices = new DataView(core.memory.buffer, words[vertexUpload.at + 3]!, vertexCount * S);
+    expect(vertices.getFloat32(S * 1 + 0, true)).toBe(3); // vertex 1 position.x = (3 % 7)
+    expect(vertices.getUint32(S * 1 + 24, true)).toBe(1); // vertex 1 joint 0 (palette slot)
+    expect(vertices.getUint16(S * 1 + 40, true)).toBe(65535); // weight 1.0
+    expect(count(cmds, Op.Dispatch)).toBe(1);
 
+    world.destroy();
+  });
+
+  it('exposes pose, node and expression views', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    const avatar = world.createAvatar(new Int32Array([-1, 0]), new Float32Array([...IDENTITY_TRS, ...IDENTITY_TRS]));
+    const bones = new Int32Array(HUMAN_BONE_COUNT).fill(-1);
+    bones[0] = 1;
+    world.setHumanoid(avatar, bones);
+    const pose = world.pose(avatar);
+    expect(pose.length).toBe(POSE_FLOATS);
+    pose[HUMAN_BONE_COUNT * 4 + 1] = 2; // hips up 2
+    world.frame(0, 10, 10);
+    expect(world.nodeTrs(avatar)[10 + 1]).toBeCloseTo(2);
+
+    const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const morphPositions = new Float32Array(9);
+    morphPositions[4] = 1;
+    world.addPrimitive(avatar, { node: 0, skin: 0, material: 0, positions, morphTargetCount: 1, morphPositions });
+    world.addExpression(avatar, {
+      group: ExpressionGroup.Other,
+      isBinary: false,
+      overrideBlink: ExpressionOverride.None,
+      overrideLookAt: ExpressionOverride.None,
+      overrideMouth: ExpressionOverride.None,
+      morphBinds: [{ node: 0, index: 0, weight: 1 }],
+      colorBinds: [],
+      uvBinds: [],
+    });
+    const weights = world.expressionWeights(avatar);
+    expect(weights.length).toBe(1);
+    weights[0] = 1;
+    world.frame(0, 10, 10);
+    const cmds = decode(world.commands());
+    expect(count(cmds, Op.Dispatch)).toBe(2); // morph + skin
+    expect(count(cmds, Op.ClearBuffer)).toBe(1);
+
+    world.destroyAvatar(avatar);
+    expect(() => world.pose(avatar)).toThrow();
+    world.frame(0, 10, 10);
+    expect(count(decode(world.commands()), Op.DrawIndexed)).toBe(0);
     world.destroy();
   });
 

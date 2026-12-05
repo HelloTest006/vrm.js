@@ -5,8 +5,12 @@
 // pointer contain only 4-byte fields on wasm32 (pointers included), so the
 // host can fill them as plain word arrays.
 //
-// Handles (avatars, skins, textures, samplers, materials, primitives) are
-// 1-based; 0 means failure.
+// Handles (avatars, skins, textures, samplers, materials, primitives,
+// expressions) are 1-based; 0 means failure.
+//
+// Functions returning a float* return a view into core memory that the host
+// may read and write directly (zero-copy). It stays valid until the next
+// structural call on the same avatar (add/remove) or until memory grows.
 #pragma once
 
 #include <stdint.h>
@@ -29,6 +33,35 @@ enum {
   VRM_ALPHA_BLEND = 2,
 };
 
+// Number of VRM 1.0 humanoid bones, in the order the host and core share
+// (see HUMAN_BONES in @vrmjs/loader). Bone 0 is hips.
+#define VRM_HUMAN_BONE_COUNT 55
+// Pose buffer: a normalized rotation quaternion (xyzw) per bone, then the
+// normalized hips position (xyz) and one padding float.
+#define VRM_POSE_FLOATS (VRM_HUMAN_BONE_COUNT * 4 + 4)
+
+enum {
+  VRM_EXPRESSION_GROUP_OTHER = 0,
+  VRM_EXPRESSION_GROUP_BLINK = 1,
+  VRM_EXPRESSION_GROUP_LOOKAT = 2,
+  VRM_EXPRESSION_GROUP_MOUTH = 3,
+};
+
+enum {
+  VRM_OVERRIDE_NONE = 0,
+  VRM_OVERRIDE_BLOCK = 1,
+  VRM_OVERRIDE_BLEND = 2,
+};
+
+enum {
+  VRM_COLOR_BIND_COLOR = 0,
+  VRM_COLOR_BIND_EMISSION = 1,
+  VRM_COLOR_BIND_SHADE = 2,
+  VRM_COLOR_BIND_MATCAP = 3,
+  VRM_COLOR_BIND_RIM = 4,
+  VRM_COLOR_BIND_OUTLINE = 5,
+};
+
 typedef struct vrm_material_desc {
   float baseColor[4];      // linear RGBA multiplier
   float uvTransform[6];    // 2x3 affine, row-major: u' = r0 . (u, v, 1), v' = r1 . (u, v, 1)
@@ -42,7 +75,7 @@ typedef struct vrm_material_desc {
 } vrm_material_desc;
 
 typedef struct vrm_primitive_desc {
-  uint32_t node;         // node that places a non-skinned primitive
+  uint32_t node;         // node the mesh is attached to (places non-skinned primitives; keys morph weights)
   uint32_t skin;         // skin handle from vrm_avatar_add_skin, or 0 for none
   uint32_t material;     // material handle, or 0 for the default material
   uint32_t vertexCount;
@@ -53,8 +86,29 @@ typedef struct vrm_primitive_desc {
   const float* weights;     // x4 per vertex (required when skinned)
   uint32_t indexCount;
   const void* indices;      // uint16 or uint32 indices, or null for non-indexed
-  uint32_t indexSize;    // 2 or 4
+  uint32_t indexSize;       // 2 or 4
+  uint32_t morphTargetCount;
+  const float* morphPositions;  // [target][vertex] x3 deltas, or null
+  const float* morphNormals;    // [target][vertex] x3 deltas, or null
 } vrm_primitive_desc;
+
+typedef struct vrm_expression_desc {
+  uint32_t group;           // VRM_EXPRESSION_GROUP_*
+  uint32_t isBinary;
+  uint32_t overrideBlink;   // VRM_OVERRIDE_*
+  uint32_t overrideLookAt;
+  uint32_t overrideMouth;
+  uint32_t morphBindCount;
+  const uint32_t* morphBindTargets;  // (node, target index) pairs
+  const float* morphBindWeights;
+  uint32_t colorBindCount;
+  const uint32_t* colorBindMaterials;  // material handles
+  const uint32_t* colorBindTypes;      // VRM_COLOR_BIND_*
+  const float* colorBindValues;        // RGBA per bind
+  uint32_t uvBindCount;
+  const uint32_t* uvBindMaterials;     // material handles
+  const float* uvBindScaleOffset;      // scale xy, offset xy per bind
+} vrm_expression_desc;
 
 // Version of the command protocol this build emits (protocol/commands.json).
 VRM_API uint32_t vrm_protocol_version(void);
@@ -77,17 +131,43 @@ VRM_API uint32_t vrm_world_add_texture(vrm_world* world, uint32_t imageSlot, con
 VRM_API uint32_t vrm_world_add_sampler(vrm_world* world, uint32_t magFilter, uint32_t minFilter,
                                        uint32_t mipmapFilter, uint32_t addressU, uint32_t addressV);
 VRM_API uint32_t vrm_world_add_material(vrm_world* world, const vrm_material_desc* desc);
+// Removal. A material must not be used by a live primitive; the texture and
+// sampler of a live material must not be removed.
+VRM_API void vrm_world_remove_texture(vrm_world* world, uint32_t texture);
+VRM_API void vrm_world_remove_sampler(vrm_world* world, uint32_t sampler);
+VRM_API void vrm_world_remove_material(vrm_world* world, uint32_t material);
 
 // An avatar is a node hierarchy plus the skins and primitives attached to it.
 // `parents` holds -1 for roots; `trs` holds 10 floats per node:
 // translation xyz, rotation quaternion xyzw, scale xyz.
 VRM_API uint32_t vrm_avatar_create(vrm_world* world, uint32_t nodeCount, const int32_t* parents, const float* trs);
+VRM_API void vrm_avatar_destroy(vrm_world* world, uint32_t avatar);
 // Places the whole avatar in the world (column-major 4x4).
 VRM_API void vrm_avatar_set_transform(vrm_world* world, uint32_t avatar, const float* matrix16);
+// The avatar's local node transforms, 10 floats per node (see vrm_avatar_create).
+VRM_API float* vrm_avatar_node_trs(vrm_world* world, uint32_t avatar);
 // `inverseBind` holds 16 floats per joint, or is null for identity matrices.
 VRM_API uint32_t vrm_avatar_add_skin(vrm_world* world, uint32_t avatar, uint32_t jointCount, const uint32_t* jointNodes,
                                      const float* inverseBind);
 VRM_API uint32_t vrm_avatar_add_primitive(vrm_world* world, uint32_t avatar, const vrm_primitive_desc* desc);
+// Base morph weight of a mesh node (glTF mesh/node weights, or user-set).
+// Expressions add on top of it.
+VRM_API void vrm_avatar_set_morph_weight(vrm_world* world, uint32_t avatar, uint32_t node, uint32_t index, float weight);
+
+// Humanoid: `boneNodes` maps each of the VRM_HUMAN_BONE_COUNT bones to a node,
+// or -1. The current node transforms are taken as the rest pose. Returns 0 on
+// invalid input. Afterwards the pose buffer drives the mapped bones each frame.
+VRM_API uint32_t vrm_avatar_set_humanoid(vrm_world* world, uint32_t avatar, const int32_t* boneNodes);
+// The normalized pose buffer (VRM_POSE_FLOATS floats). Identity rotations and
+// the rest hips position reproduce the rest pose.
+VRM_API float* vrm_avatar_pose(vrm_world* world, uint32_t avatar);
+// When disabled, the pose buffer is ignored and node transforms are left as
+// the host writes them.
+VRM_API void vrm_avatar_set_humanoid_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled);
+
+VRM_API uint32_t vrm_avatar_add_expression(vrm_world* world, uint32_t avatar, const vrm_expression_desc* desc);
+// One weight per expression, in the order they were added.
+VRM_API float* vrm_avatar_expression_weights(vrm_world* world, uint32_t avatar);
 
 // Advances the world by `dt` seconds and rebuilds the command stream for a
 // surface of `width` x `height` pixels. This is the single per-frame call.

@@ -1,14 +1,15 @@
 // Records benchmark numbers in a real browser.
-//   node scripts/bench.mjs [--static] [--impl three-vrm,vrmjs] [--avatars 1] [--frames 600]
-//                          [--model file.vrm] [--no-render] [--headed]
+//   node scripts/bench.mjs [--mode full|pose|static] [--impl three-vrm,vrmjs] [--avatars 1]
+//                          [--frames 600] [--model file.vrm] [--no-render] [--headed]
 //
-// Animated runs (default) pose, emote and simulate every avatar each frame;
-// only three-vrm supports them until VRM.js milestone M2.
-// Static runs (--static) only render, and compare both implementations.
+// Modes (see BenchOptions in bench/src/scenario.ts):
+//   full   (default) pose, emote and simulate (three-vrm's vrm.update()); three-vrm only until M3.
+//   pose   normalized pose + expressions, then render; compares both implementations.
+//   static render only; compares both implementations. `--static` is short for `--mode static`.
 //
 // Defaults to a single avatar. Multi-avatar runs are opt-in (pnpm bench:multi)
 // because loading many full avatars is slow and memory-heavy.
-// Writes bench/results/{three-vrm-baseline,static}[-multi].json.
+// Writes bench/results/{three-vrm-baseline,pose,static}[-multi].json.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,8 +27,9 @@ const option = (name, fallback) => {
 
 const headed = args.includes('--headed');
 const render = !args.includes('--no-render');
-const isStatic = args.includes('--static');
-const impls = option('impl', isStatic ? 'three-vrm,vrmjs' : 'three-vrm').split(',');
+const mode = args.includes('--static') ? 'static' : option('mode', 'full');
+if (!['full', 'pose', 'static'].includes(mode)) throw new Error(`unknown mode "${mode}"`);
+const impls = option('impl', mode === 'full' ? 'three-vrm' : 'three-vrm,vrmjs').split(',');
 const avatarCounts = option('avatars', '1').split(',').map(Number);
 const frames = Number(option('frames', '600'));
 const warmup = Number(option('warmup', '120'));
@@ -36,7 +38,7 @@ const modelFile = option('model', 'VRM1_Constraint_Twist_Sample.vrm');
 const PAGES = { 'three-vrm': 'three-vrm.html', vrmjs: 'vrmjs.html' };
 for (const impl of impls) {
   if (!PAGES[impl]) throw new Error(`unknown implementation "${impl}" (known: ${Object.keys(PAGES).join(', ')})`);
-  if (impl === 'vrmjs' && !isStatic) throw new Error('VRM.js cannot pose avatars before milestone M2; add --static');
+  if (impl === 'vrmjs' && mode === 'full') throw new Error('VRM.js full mode needs spring bones and constraints (M3); use --mode pose');
 }
 if (!existsSync(join(benchDir, 'public/models', modelFile))) {
   console.error(`Missing bench/public/models/${modelFile}. Run: pnpm bench:fetch`);
@@ -66,7 +68,7 @@ try {
         warmup,
         frames,
         render,
-        static: isStatic,
+        mode,
       });
       if (errors.length) throw new Error(`page errors during ${impl} ${avatars}-avatar run:\n${errors.join('\n')}`);
       runs.push(result);
@@ -75,7 +77,7 @@ try {
       console.log(
         `${String(avatars).padStart(4)} avatars  ${result.implementation.padEnd(26)}` +
           (result.updateMs ? `update ${fmt(result.updateMs)}   ` : '') +
-          `render CPU ${fmt(result.renderCpuMs)}   ${result.drawCalls} draws`,
+          `render CPU ${fmt(result.renderCpuMs)}   total ${fmt(result.totalCpuMs)}   ${result.drawCalls} draws`,
       );
     }
   }
@@ -102,7 +104,8 @@ const report = {
   runs: runs.map(({ gpu, model, ...rest }) => rest),
 };
 const multi = avatarCounts.some((n) => n > 1);
-const outPath = join(benchDir, `results/${isStatic ? 'static' : 'three-vrm-baseline'}${multi ? '-multi' : ''}.json`);
+const outName = { full: 'three-vrm-baseline', pose: 'pose', static: 'static' }[mode];
+const outPath = join(benchDir, `results/${outName}${multi ? '-multi' : ''}.json`);
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n');
 console.log(`\nper avatar: ${JSON.stringify(report.model.perAvatar)}`);

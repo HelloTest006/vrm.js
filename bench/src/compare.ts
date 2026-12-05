@@ -7,9 +7,17 @@
 // every material for its unlit equivalent, keeping texture, texture
 // transform, alpha mode and sidedness. Both silhouettes and colours should
 // then agree.
+//
+// With a `pose`, the reference is three-vrm: normalized bone rotations, the
+// hips position and expression weights are set on both sides, and three-vrm
+// runs only humanoid.update() and expressionManager.update() (no spring
+// bones, constraints or look-at, which VRM.js does not have yet). Materials
+// are swapped to unlit after the expression update so colour binds carry
+// over; texture transform binds act on the (shared) texture objects.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { Engine, VRM } from '@vrmjs/vrm';
+import { VRMLoaderPlugin, type VRM as ThreeVRM, type VRMHumanBoneName } from '@pixiv/three-vrm';
+import { Engine, VRM, type HumanBoneName } from '@vrmjs/vrm';
 
 export interface CompareCamera {
   position: [number, number, number];
@@ -17,11 +25,20 @@ export interface CompareCamera {
   fov: number;
 }
 
+export interface PoseSpec {
+  /** Normalized bone rotations as Euler angles in radians (three.js 'XYZ' order). */
+  bones?: Partial<Record<HumanBoneName, [number, number, number]>>;
+  /** Added to the rest hips position (avatar space). */
+  hipsOffset?: [number, number, number];
+  expressions?: Record<string, number>;
+}
+
 export interface CompareOptions {
   model: string;
   width: number;
   height: number;
   camera: CompareCamera;
+  pose?: PoseSpec;
 }
 
 export interface CompareResult {
@@ -81,6 +98,17 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
   engine.background = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, 1];
   engine.camera = { ...options.camera, near: NEAR, far: FAR };
   const vrm = await VRM.load(options.model, { engine });
+  const pose = options.pose;
+  if (pose) {
+    for (const [bone, [x, y, z]] of Object.entries(pose.bones ?? {})) vrm.humanoid!.setEuler(bone as HumanBoneName, x, y, z);
+    const rest = vrm.humanoid!.restHipsPosition;
+    const offset = pose.hipsOffset ?? [0, 0, 0];
+    vrm.humanoid!.setHipsPosition(rest[0] + offset[0], rest[1] + offset[1], rest[2] + offset[2]);
+    for (const [name, weight] of Object.entries(pose.expressions ?? {})) {
+      if (!vrm.expressions.has(name)) throw new Error(`model has no expression "${name}"`);
+      vrm.expressions.set(name, weight);
+    }
+  }
   // Two frames: the first uploads resources; read back the second in the
   // same task, before the browser presents and clears the WebGPU canvas.
   engine.renderFrame(0);
@@ -99,13 +127,18 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
   // Our clear colour is written to the framebuffer as-is (sRGB); give three
   // the same sRGB value.
   scene.background = new THREE.Color().setRGB(BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, THREE.SRGBColorSpace);
-  const gltf = await new GLTFLoader().loadAsync(options.model);
+  const loader = new GLTFLoader();
+  if (options.pose) loader.register((parser) => new VRMLoaderPlugin(parser));
+  const gltf = await loader.loadAsync(options.model);
+  if (options.pose) applyThreePose(gltf.userData.vrm as ThreeVRM, options.pose);
   gltf.scene.traverse((object) => {
     object.frustumCulled = false;
     const mesh = object as THREE.Mesh;
     if (!mesh.isMesh) return;
     const toUnlit = (source: THREE.Material): THREE.Material => {
       const m = source as THREE.MeshStandardMaterial;
+      // three-vrm's MToon outline pass has no counterpart yet (M4).
+      if ((source as { isOutline?: boolean }).isOutline) return new THREE.MeshBasicMaterial({ visible: false });
       return new THREE.MeshBasicMaterial({
         color: m.color,
         map: m.map,
@@ -125,6 +158,18 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
   camera.lookAt(...c.target);
   renderer.render(scene, camera);
   return pixelsOf(canvas);
+}
+
+function applyThreePose(vrm: ThreeVRM, pose: PoseSpec): void {
+  for (const [bone, [x, y, z]] of Object.entries(pose.bones ?? {})) {
+    const node = vrm.humanoid.getNormalizedBoneNode(bone as VRMHumanBoneName);
+    if (!node) throw new Error(`three-vrm: model has no bone "${bone}"`);
+    node.rotation.set(x, y, z, 'XYZ');
+  }
+  if (pose.hipsOffset) vrm.humanoid.getNormalizedBoneNode('hips')!.position.add(new THREE.Vector3(...pose.hipsOffset));
+  for (const [name, weight] of Object.entries(pose.expressions ?? {})) vrm.expressionManager!.setValue(name, weight);
+  vrm.humanoid.update();
+  vrm.expressionManager!.update();
 }
 
 async function compare(options: CompareOptions): Promise<CompareResult> {

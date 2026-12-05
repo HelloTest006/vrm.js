@@ -1,0 +1,226 @@
+{
+  "recordedAt": "2026-12-05T02:28:48.165Z",
+  "environment": {
+    "browser": "chrome 158.0.8127.91",
+    "headless": true,
+    "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+    "cores": 4,
+    "os": "Windows_NT 10.0.22631",
+    "gpu": {
+      "three-vrm (three r187)": "ANGLE (Intel, Intel(R) UHD Graphics (0x00008A56) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "VRM.js (webgpu)": "intel gen-11"
+    },
+    "three": "0.187.0",
+    "threeVrm": "3.6.1"
+  },
+  "model": {
+    "file": "VRM1_Constraint_Twist_Sample.vrm",
+    "perAvatar": {
+      "springJoints": 57,
+      "colliders": 13,
+      "bones": 154,
+      "expressions": 18,
+      "constraints": 14
+    }
+  },
+  "runs": [
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "pose"
+      },
+      "updateMs": {
+        "mean": 0.23515833331892888,
+        "median": 0.1550000011920929,
+        "p95": 0.7950000017881393,
+        "min": 0.05000000074505806,
+        "max": 2.8700000010430813
+      },
+      "renderCpuMs": {
+        "mean": 2.2862916667821507,
+        "median": 2.2649999987334013,
+        "p95": 4.649999998509884,
+        "min": 0.41999999806284904,
+        "max": 8.304999999701977
+      },
+      "totalCpuMs": {
+        "mean": 2.583266666692992,
+        "median": 2.5150000005960464,
+        "p95": 5.125,
+        "min": 0.48499999940395355,
+        "max": 8.654999997466803
+      },
+      "drawCalls": 20,
+      "triangles": 70116,
+      "loadMs": 732.5599999986589,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "pose"
+      },
+      "updateMs": null,
+      "renderCpuMs": {
+        "mean": 0.3870416665573915,
+        "median": 0.14999999850988388,
+        "p95": 1.3949999995529652,
+        "min": 0.04999999701976776,
+        "max": 2.544999998062849
+      },
+      "totalCpuMs": {
+        "mean": 0.4361249999515712,
+        "median": 0.16499999910593033,
+        "p95": 1.5150000005960464,
+        "min": 0.054999999701976776,
+        "max": 3.6900000013411045
+      },
+      "drawCalls": 13,
+      "triangles": 36470,
+      "loadMs": 467.5299999974668,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 4,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "pose"
+      },
+      "updateMs": {
+        "mean": 0.4999999999627471,
+        "median": 0.42500000074505806,
+        "p95": 1.0899999998509884,
+        "min": 0.1600000001490116,
+        "max": 3.235000003129244
+      },
+      "renderCpuMs": {
+        "mean": 5.2555249999774,
+        "median": 5.172500001266599,
+        "p95": 7.654999997466803,
+        "min": 0.9800000004470348,
+        "max": 11.304999999701977
+      },
+      "totalCpuMs": {
+        "mean": 5.824958333304773,
+        "median": 5.71000000089407,
+        "p95": 8.484999999403954,
+        "min": 1.1899999976158142,
+        "max": 12.25
+      },
+      "drawCalls": 80,
+      "triangles": 280464,
+      "loadMs": 884.035000000149,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 4,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "pose"
+      },
+      "updateMs": null,
+      "renderCpuMs": {
+        "mean": 0.6277166668015222,
+        "median": 0.4400000013411045,
+        "p95": 1.8649999983608723,
+        "min": 0.125,
+        "max": 3.9950000010430813
+      },
+      "totalCpuMs": {
+        "mean": 0.6962000001097719,
+        "median": 0.48000000044703484,
+        "p95": 2.0599999986588955,
+        "min": 0.13500000163912773,
+        "max": 4.719999998807907
+      },
+      "drawCalls": 52,
+      "triangles": 145880,
+      "loadMs": 1360.059999998659,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 16,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "pose"
+      },
+      "updateMs": {
+        "mean": 2.090475000006457,
+        "median": 1.887499999254942,
+        "p95": 3.3650000020861626,
+        "min": 0.9700000025331974,
+        "max": 24.5
+      },
+      "renderCpuMs": {
+        "mean": 17.78499999995033,
+        "median": 17.730000000447035,
+        "p95": 21.62999999895692,
+        "min": 7.794999998062849,
+        "max": 123.32499999925494
+      },
+      "totalCpuMs": {
+        "mean": 20.06566666673869,
+        "median": 19.845000000670552,
+        "p95": 24.139999996870756,
+        "min": 10.199999999254942,
+        "max": 127.25500000268221
+      },
+      "drawCalls": 320,
+      "triangles": 1121856,
+      "loadMs": 1628.519999999553,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 16,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "pose"
+      },
+      "updateMs": null,
+      "renderCpuMs": {
+        "mean": 1.6841083333951732,
+        "median": 1.505000002682209,
+        "p95": 3.014999996870756,
+        "min": 0.5150000005960464,
+        "max": 7.094999998807907
+      },
+      "totalCpuMs": {
+        "mean": 1.8815749999694527,
+        "median": 1.6925000008195639,
+        "p95": 3.4950000010430813,
+        "min": 0.5700000002980232,
+        "max": 7.385000001639128
+      },
+      "drawCalls": 208,
+      "triangles": 583520,
+      "loadMs": 8064.324999999255,
+      "timerResolutionIsolated": true
+    }
+  ]
+}

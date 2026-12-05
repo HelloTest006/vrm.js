@@ -4,7 +4,7 @@
 
 namespace vrmjs::protocol {
 
-inline constexpr uint32_t kVersion = 2;
+inline constexpr uint32_t kVersion = 3;
 
 namespace Op {
 enum : uint32_t {
@@ -26,6 +26,12 @@ enum : uint32_t {
   DrawIndexed = 16,
   EndPass = 17,
   Destroy = 18,
+  CreateComputePipeline = 19,
+  BeginComputePass = 20,
+  Dispatch = 21,
+  EndComputePass = 22,
+  ClearBuffer = 23,
+  CopyBuffer = 24,
 };
 }
 
@@ -35,6 +41,7 @@ enum : uint32_t {
   Index = 2,
   Uniform = 4,
   Storage = 8,
+  CopySrc = 16,
 };
 }
 
@@ -151,6 +158,7 @@ enum : uint32_t {
   Sampler = 6,
   BindGroupLayout = 7,
   PipelineLayout = 8,
+  ComputePipeline = 9,
 };
 }
 

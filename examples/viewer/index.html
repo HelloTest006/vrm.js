@@ -11,6 +11,7 @@
       canvas:active { cursor: grabbing; }
       #panel { position: fixed; left: 12px; top: 10px; display: flex; flex-direction: column; gap: 6px; max-width: calc(100% - 24px); }
       #status { opacity: 0.85; white-space: pre-wrap; }
+      #controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
       select { font: inherit; background: #1d2030; color: inherit; border: 1px solid #3a3f55; border-radius: 4px; padding: 2px 6px; }
       #drop { position: fixed; inset: 0; display: none; place-items: center; background: rgba(18, 20, 28, 0.85); font-size: 20px; }
       body.dragging #drop { display: grid; }
@@ -23,6 +24,10 @@
         <option value="/models/VRM1_Constraint_Twist_Sample.vrm">VRM1 Constraint Twist Sample</option>
         <option value="/models/Seed-san.vrm">Seed-san</option>
       </select>
+      <div id="controls">
+        <label><input type="checkbox" id="animate" checked /> idle motion</label>
+        <select id="expression" aria-label="Expression"><option value="">no expression</option></select>
+      </div>
       <div id="status">loading…</div>
     </div>
     <div id="drop">Drop a .vrm file</div>

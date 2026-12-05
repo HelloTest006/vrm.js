@@ -13,6 +13,7 @@
 namespace {
 
 using namespace vrmjs::protocol;
+using vrmjs::GpuMaterial;
 
 int failures = 0;
 
@@ -80,6 +81,17 @@ void testMath() {
   CHECK(near(m.m[0], 0) && near(m.m[1], 2) && near(m.m[12], 1) && near(m.m[14], 3));
 }
 
+uint32_t countOp(const vrmjs::World& world, uint32_t op) {
+  return walk(world.commands().data(), world.commands().size()).byOp[op];
+}
+
+vrm_material_desc whiteMaterial() {
+  vrm_material_desc m{};
+  m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = m.baseColor[3] = 1;
+  m.uvTransform[0] = m.uvTransform[4] = 1;
+  return m;
+}
+
 void testEmptyWorld() {
   vrm_world* world = vrm_world_create();
   CHECK(world != nullptr);
@@ -87,11 +99,13 @@ void testEmptyWorld() {
   vrm_world_frame(world, 1.0f / 60.0f, 800, 600);
   Counts first = walk(world);
   CHECK(first.wellFormed);
-  CHECK(first.byOp[Op::CreateShader] == 1);
-  CHECK(first.byOp[Op::CreateBindGroupLayout] == 2);
-  CHECK(first.byOp[Op::CreatePipelineLayout] == 1);
-  CHECK(first.byOp[Op::CreatePipeline] == 1);  // for the default material
-  CHECK(first.byOp[Op::CreateTexture] == 1);   // white fallback
+  CHECK(first.byOp[Op::CreateShader] == 2);           // render + skinning
+  CHECK(first.byOp[Op::CreateBindGroupLayout] == 3);  // frame, material, compute
+  CHECK(first.byOp[Op::CreatePipelineLayout] == 2);
+  CHECK(first.byOp[Op::CreateComputePipeline] == 2);  // morph + skin
+  CHECK(first.byOp[Op::CreatePipeline] == 1);         // for the default material
+  CHECK(first.byOp[Op::CreateTexture] == 1);          // white fallback
+  CHECK(first.byOp[Op::BeginComputePass] == 0);       // nothing to skin
   CHECK(first.byOp[Op::BeginPass] == 1);
   CHECK(first.byOp[Op::DrawIndexed] == 0);
   CHECK(first.byOp[Op::EndPass] == 1);
@@ -101,6 +115,7 @@ void testEmptyWorld() {
   CHECK(second.wellFormed);
   CHECK(second.byOp[Op::CreateShader] == 0);
   CHECK(second.byOp[Op::CreateBuffer] == 0);
+  CHECK(second.byOp[Op::CreateBindGroup] == 0);
   CHECK(second.byOp[Op::BeginPass] == 1);
 
   vrm_world_frame(world, 0.0f, 0, 0);
@@ -138,6 +153,23 @@ void testValidation() {
   desc.material = 99;
   desc.indices = nullptr;
   CHECK(vrm_avatar_add_primitive(world, avatar, &desc) == 0);
+  desc.material = 0;
+  desc.node = 2;
+  CHECK(vrm_avatar_add_primitive(world, avatar, &desc) == 0);
+
+  // Humanoid: hips is required, nodes must exist and be unique.
+  int32_t bones[VRM_HUMAN_BONE_COUNT];
+  for (int32_t& b : bones) b = -1;
+  CHECK(vrm_avatar_set_humanoid(world, avatar, bones) == 0);
+  bones[0] = 0;
+  bones[1] = 0;
+  CHECK(vrm_avatar_set_humanoid(world, avatar, bones) == 0);
+  bones[1] = 9;
+  CHECK(vrm_avatar_set_humanoid(world, avatar, bones) == 0);
+  bones[1] = 1;
+  CHECK(vrm_avatar_set_humanoid(world, avatar, bones) == 1);
+  CHECK(vrm_avatar_pose(world, avatar) != nullptr);
+  CHECK(vrm_avatar_pose(world, 5) == nullptr);
   vrm_world_destroy(world);
 }
 
@@ -165,9 +197,7 @@ void testSkinnedAvatar() {
   const uint32_t skin = world.addSkin(avatar, 2, joints, inverseBind);
   CHECK(skin == 1);
 
-  vrm_material_desc blended{};
-  blended.baseColor[0] = blended.baseColor[1] = blended.baseColor[2] = blended.baseColor[3] = 1;
-  blended.uvTransform[0] = blended.uvTransform[4] = 1;
+  vrm_material_desc blended = whiteMaterial();
   blended.alphaMode = VRM_ALPHA_BLEND;
   const uint32_t blendMaterial = world.addMaterial(blended);
   CHECK(blendMaterial == 1);
@@ -189,39 +219,47 @@ void testSkinnedAvatar() {
   CHECK(world.addPrimitive(avatar, desc) == 1);  // blended, added first
   desc.material = 0;
   CHECK(world.addPrimitive(avatar, desc) == 2);  // opaque default material
+  CHECK(world.vertexHighWater() == 6);
 
   world.frame(1.0f / 60.0f, 640, 480);
   Counts counts = walk(world.commands().data(), world.commands().size());
   CHECK(counts.wellFormed);
   CHECK(counts.byOp[Op::DrawIndexed] == 2);
+  CHECK(counts.byOp[Op::BeginComputePass] == 1);
+  CHECK(counts.byOp[Op::Dispatch] == 1);  // skin only: no morph targets
   CHECK(world.lastDrawCount() == 2);
   // Both primitives share one skin, so its two matrices are written once.
-  CHECK(world.lastJointData().size() == 32);
-  for (int i = 0; i < 32; ++i) CHECK(near(world.lastJointData()[i], (i % 16) % 5 == 0 ? 1.0f : 0.0f));
+  CHECK(world.palette().size() == 32);
+  for (int i = 0; i < 32; ++i) CHECK(near(world.palette()[i], (i % 16) % 5 == 0 ? 1.0f : 0.0f));
 
   // The opaque draw must come first even though it was added second: find
   // the material bind groups in draw order.
   {
     const uint32_t* w = world.commands().data();
     std::vector<uint32_t> materialGroups;
+    std::vector<uint32_t> baseVertices;
     for (uint32_t i = 0; i < world.commands().size(); i += w[i] >> 16) {
       if ((w[i] & 0xffff) == Op::SetBindGroup && w[i + 1] == 1) materialGroups.push_back(w[i + 2]);
+      if ((w[i] & 0xffff) == Op::DrawIndexed) baseVertices.push_back(w[i + 4]);
     }
     CHECK(materialGroups.size() == 2);
     if (materialGroups.size() == 2) CHECK(materialGroups[0] < materialGroups[1]);  // default material created first
+    CHECK(baseVertices.size() == 2);
+    if (baseVertices.size() == 2) CHECK(baseVertices[0] == 3 && baseVertices[1] == 0);
   }
 
   // Moving the avatar moves every joint matrix by the same transform.
   float moved[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1};
   CHECK(world.setAvatarTransform(avatar, moved));
   world.frame(1.0f / 60.0f, 640, 480);
-  CHECK(near(world.lastJointData()[12], 5) && near(world.lastJointData()[16 + 12], 5));
-  CHECK(walk(world.commands().data(), world.commands().size()).byOp[Op::CreateBuffer] == 0);
+  CHECK(near(world.palette()[12], 5) && near(world.palette()[16 + 12], 5));
+  CHECK(countOp(world, Op::CreateBuffer) == 0);
+  CHECK(countOp(world, Op::CreateBindGroup) == 0);
 }
 
 void testBufferGrowth() {
   vrmjs::World world;
-  // Enough single-node primitives to outgrow the initial joint and draw buffers.
+  // Enough single-node primitives to outgrow the initial palette and draw buffers.
   const int32_t parent = -1;
   const uint32_t avatar = world.createAvatar(1, &parent, kIdentityTrs);
   const float positions[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
@@ -232,11 +270,232 @@ void testBufferGrowth() {
   world.frame(0.0f, 100, 100);
   Counts counts = walk(world.commands().data(), world.commands().size());
   CHECK(counts.wellFormed);
-  CHECK(counts.byOp[Op::Draw] == 300);
-  CHECK(counts.byOp[Op::Destroy] >= 3);  // old joint + draw buffers and the old bind group
+  CHECK(counts.byOp[Op::DrawIndexed] == 300);
+  CHECK(counts.byOp[Op::Destroy] >= 2);  // old palette + draw buffers
+  CHECK(world.palette().size() == 300 * 16);
   world.frame(0.0f, 100, 100);
   counts = walk(world.commands().data(), world.commands().size());
   CHECK(counts.byOp[Op::Destroy] == 0 && counts.byOp[Op::CreateBuffer] == 0);
+
+  // Growing the vertex arena past its initial capacity copies the preserved
+  // buffers (source, uv) into the new ones.
+  std::vector<float> big(5000 * 3, 0.0f);
+  desc.vertexCount = 5000;
+  desc.positions = big.data();
+  CHECK(world.addPrimitive(avatar, desc) != 0);
+  world.frame(0.0f, 100, 100);
+  CHECK(countOp(world, Op::CopyBuffer) >= 2);
+}
+
+// Builds a two-bone humanoid: hips at y = 1 under a root rotated 90 degrees
+// about Y, and a spine 0.5 above the hips.
+uint32_t makeHumanoid(vrmjs::World& world) {
+  const float s = std::sqrt(0.5f);
+  const int32_t parents[3] = {-1, 0, 1};
+  const float trs[30] = {
+      0, 0, 0, 0, s, 0, s, 1, 1, 1,    // root, rotated
+      0, 1, 0, 0, -s, 0, s, 1, 1, 1,   // hips, undoes the root rotation
+      0, 0.5f, 0, 0, 0, 0, 1, 1, 1, 1,  // spine
+  };
+  const uint32_t avatar = world.createAvatar(3, parents, trs);
+  int32_t bones[VRM_HUMAN_BONE_COUNT];
+  for (int32_t& b : bones) b = -1;
+  bones[0] = 1;
+  bones[1] = 2;  // spine
+  CHECK(world.setHumanoid(avatar, bones));
+  return avatar;
+}
+
+void testHumanoid() {
+  vrmjs::World world;
+  const uint32_t avatar = makeHumanoid(world);
+  float* pose = world.pose(avatar);
+  CHECK(pose != nullptr);
+  // The rest hips position is in avatar space.
+  CHECK(near(pose[VRM_HUMAN_BONE_COUNT * 4 + 1], 1));
+
+  // Identity pose: rest pose reproduced.
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 2).m[13], 1.5f));
+  CHECK(near(world.nodeWorld(avatar, 2).m[0], 1) && near(world.nodeWorld(avatar, 2).m[10], 1));
+
+  // Rotating the normalized spine 90 degrees about avatar-space Z tips the
+  // spine's +Y axis over to -X in avatar space, regardless of the rotated
+  // root above it.
+  const float h = std::sqrt(0.5f);
+  float* spine = pose + 4;
+  spine[0] = 0, spine[1] = 0, spine[2] = h, spine[3] = h;
+  // Move the hips in avatar space.
+  pose[VRM_HUMAN_BONE_COUNT * 4 + 0] = 2;
+  world.frame(0, 100, 100);
+  const vrmjs::math::Mat4& m = world.nodeWorld(avatar, 2);
+  CHECK(near(m.m[4], -1) && near(m.m[5], 0) && near(m.m[6], 0));  // spine +Y axis
+  CHECK(near(world.nodeWorld(avatar, 1).m[12], 2) && near(world.nodeWorld(avatar, 1).m[13], 1));
+
+  // Disabled: the node transforms are left alone (here, as last posed).
+  world.setHumanoidEnabled(avatar, false);
+  pose[VRM_HUMAN_BONE_COUNT * 4 + 0] = 7;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 1).m[12], 2));
+  world.nodeTrs(avatar)[10 + 0] = world.nodeTrs(avatar)[10 + 2] = 0;  // hips local xz (root frame is rotated)
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 1).m[12], 0));
+}
+
+void testMorphsAndExpressions() {
+  vrmjs::World world;
+  const int32_t parent = -1;
+  const uint32_t avatar = world.createAvatar(1, &parent, kIdentityTrs);
+  const uint32_t material = world.addMaterial(whiteMaterial());
+
+  // Two targets over 3 vertices: target 0 moves vertex 1 only, target 1
+  // moves all three (and is dense in normals).
+  const float positions[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+  float morphPositions[18] = {};
+  morphPositions[3 + 1] = 0.5f;
+  for (int v = 0; v < 3; ++v) morphPositions[9 + v * 3 + 2] = 1.0f;
+  vrm_primitive_desc desc{};
+  desc.material = material;
+  desc.vertexCount = 3;
+  desc.positions = positions;
+  desc.morphTargetCount = 2;
+  desc.morphPositions = morphPositions;
+  CHECK(world.addPrimitive(avatar, desc) == 1);
+  CHECK(world.addPrimitive(avatar, desc) == 2);  // same node: shares weights
+
+  // Expressions: "happy" drives target 0; "blink" is binary, drives
+  // target 1, and is blocked by "happy"; "aa" (mouth) is blended away by
+  // "happy" at half weight.
+  const uint32_t bind0[2] = {0, 0};
+  const uint32_t bind1[2] = {0, 1};
+  const uint32_t bindBad[2] = {5, 0};  // node without morphs: dropped
+  const float one = 1.0f;
+  vrm_expression_desc happy{};
+  happy.overrideBlink = VRM_OVERRIDE_BLOCK;
+  happy.overrideMouth = VRM_OVERRIDE_BLEND;
+  happy.morphBindCount = 1;
+  happy.morphBindTargets = bind0;
+  happy.morphBindWeights = &one;
+  const float red[4] = {1, 0, 0, 1};
+  const uint32_t colorType = VRM_COLOR_BIND_COLOR;
+  happy.colorBindCount = 1;
+  happy.colorBindMaterials = &material;
+  happy.colorBindTypes = &colorType;
+  happy.colorBindValues = red;
+  const float scaleOffset[4] = {2, 1, 0.5f, 0};
+  happy.uvBindCount = 1;
+  happy.uvBindMaterials = &material;
+  happy.uvBindScaleOffset = scaleOffset;
+  CHECK(world.addExpression(avatar, happy) == 1);
+
+  vrm_expression_desc blink{};
+  blink.group = VRM_EXPRESSION_GROUP_BLINK;
+  blink.isBinary = 1;
+  blink.morphBindCount = 1;
+  blink.morphBindTargets = bind1;
+  blink.morphBindWeights = &one;
+  CHECK(world.addExpression(avatar, blink) == 2);
+
+  vrm_expression_desc aa{};
+  aa.group = VRM_EXPRESSION_GROUP_MOUTH;
+  aa.morphBindCount = 1;
+  aa.morphBindTargets = bindBad;
+  aa.morphBindWeights = &one;
+  CHECK(world.addExpression(avatar, aa) == 3);
+  vrm_expression_desc invalid{};
+  invalid.group = 9;
+  CHECK(world.addExpression(avatar, invalid) == 0);
+
+  float* weights = world.expressionWeights(avatar);
+  CHECK(weights != nullptr);
+
+  // Nothing active: no morph dispatch, no clears.
+  world.frame(0, 100, 100);
+  CHECK(world.lastActiveTargetCount() == 0);
+  CHECK(countOp(world, Op::Dispatch) == 1);
+  CHECK(countOp(world, Op::ClearBuffer) == 0);
+
+  // Blink at 0.4 snaps to 0; at 0.6 snaps to 1.
+  weights[1] = 0.4f;
+  world.frame(0, 100, 100);
+  CHECK(near(world.morphWeight(avatar, 0, 1), 0));
+  weights[1] = 0.6f;
+  world.frame(0, 100, 100);
+  CHECK(near(world.morphWeight(avatar, 0, 1), 1));
+  CHECK(world.lastActiveTargetCount() == 2);  // one target, two primitives
+  CHECK(countOp(world, Op::Dispatch) == 2);
+  CHECK(countOp(world, Op::ClearBuffer) == 2);
+
+  // Happy at 0.5 blocks blink entirely and tints the material halfway.
+  weights[0] = 0.5f;
+  world.frame(0, 100, 100);
+  CHECK(near(world.morphWeight(avatar, 0, 0), 0.5f));
+  CHECK(near(world.morphWeight(avatar, 0, 1), 0));
+  const GpuMaterial& gpu = world.gpuMaterial(material);
+  CHECK(near(gpu.baseColor[0], 1) && near(gpu.baseColor[1], 0.5f) && near(gpu.baseColor[3], 1));
+  CHECK(near(gpu.uvRow0[0], 1.5f) && near(gpu.uvRow0[2], 0.25f) && near(gpu.uvRow1[1], 1));
+
+  // A base weight adds under the expressions.
+  CHECK(world.setMorphWeight(avatar, 0, 1, 0.25f));
+  CHECK(!world.setMorphWeight(avatar, 0, 2, 0.25f));
+  world.frame(0, 100, 100);
+  CHECK(near(world.morphWeight(avatar, 0, 1), 0.25f));
+
+  // Everything off: the accumulators written last frame are cleared once more.
+  weights[0] = weights[1] = 0;
+  CHECK(world.setMorphWeight(avatar, 0, 1, 0));
+  world.frame(0, 100, 100);
+  CHECK(world.lastActiveTargetCount() == 0);
+  CHECK(countOp(world, Op::ClearBuffer) == 2);
+  CHECK(near(world.gpuMaterial(material).baseColor[1], 1));
+  world.frame(0, 100, 100);
+  CHECK(countOp(world, Op::ClearBuffer) == 0);
+  CHECK(countOp(world, Op::WriteBuffer) == 4);  // frame, params, palette, draws
+}
+
+void testRemoval() {
+  vrmjs::World world;
+  const int32_t parent = -1;
+  const float positions[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+  vrm_primitive_desc desc{};
+  desc.vertexCount = 3;
+  desc.positions = positions;
+
+  const uint32_t first = world.createAvatar(1, &parent, kIdentityTrs);
+  CHECK(world.addPrimitive(first, desc) == 1);
+  const uint32_t second = world.createAvatar(1, &parent, kIdentityTrs);
+  CHECK(world.addPrimitive(second, desc) == 1);
+  world.frame(0, 100, 100);
+  CHECK(world.lastDrawCount() == 2);
+
+  world.destroyAvatar(first);
+  world.destroyAvatar(first);  // no-op
+  CHECK(world.nodeTrs(first) == nullptr);
+  world.frame(0, 100, 100);
+  CHECK(world.lastDrawCount() == 1);
+
+  // The handle and the freed vertex range are reused.
+  const uint32_t third = world.createAvatar(1, &parent, kIdentityTrs);
+  CHECK(third == first);
+  CHECK(world.addPrimitive(third, desc) == 1);
+  CHECK(world.vertexHighWater() == 6);
+
+  // Materials, textures and samplers: handles are recycled after removal.
+  const uint32_t pixel = 0xffffffffu;
+  const uint32_t texture = world.addTexture(0, &pixel, 1, 1, TextureFormat::Rgba8Unorm, 0);
+  CHECK(texture == 1);
+  vrm_material_desc m = whiteMaterial();
+  m.baseColorTexture = texture;
+  const uint32_t material = world.addMaterial(m);
+  CHECK(material == 1);
+  world.removeMaterial(material);
+  world.removeTexture(texture);
+  m.baseColorTexture = texture;
+  CHECK(world.addMaterial(m) == 0);  // removed texture
+  CHECK(world.addTexture(0, &pixel, 1, 1, TextureFormat::Rgba8Unorm, 0) == texture);
+  CHECK(world.addMaterial(m) == material);
+  world.frame(0, 100, 100);
+  CHECK(walk(world.commands().data(), world.commands().size()).wellFormed);
 }
 
 }  // namespace
@@ -248,6 +507,9 @@ int main() {
   testValidation();
   testSkinnedAvatar();
   testBufferGrowth();
+  testHumanoid();
+  testMorphsAndExpressions();
+  testRemoval();
   if (failures == 0) std::printf("test_world: all checks passed\n");
   return failures == 0 ? 0 : 1;
 }

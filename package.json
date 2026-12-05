@@ -15,7 +15,8 @@
     "bench:fetch": "node scripts/fetch-models.mjs",
     "bench:baseline": "node scripts/bench.mjs",
     "bench:multi": "node scripts/bench.mjs --avatars 1,4,16",
-    "bench:static": "node scripts/bench.mjs --static"
+    "bench:static": "node scripts/bench.mjs --static",
+    "bench:pose": "node scripts/bench.mjs --mode pose"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

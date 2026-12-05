@@ -198,6 +198,82 @@ describe('loadModel', () => {
     expect(() => loadModel(triangleGlb({ nodes: [{ children: [9] }, { mesh: 0 }] }))).toThrow(/invalid child/);
   });
 
+  it('reads morph targets (sparse) and default weights, and VRM expressions', () => {
+    const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const sparseIndex = new Uint8Array([2]);
+    const sparseValue = new Float32Array([0, 0, 0.5]);
+    const { bin, offsets } = pack([positions, sparseIndex, sparseValue]);
+    const humanBones = Object.fromEntries(
+      ['hips', 'spine', 'head', 'leftUpperLeg', 'leftLowerLeg', 'leftFoot', 'rightUpperLeg', 'rightLowerLeg', 'rightFoot',
+        'leftUpperArm', 'leftLowerArm', 'leftHand', 'rightUpperArm', 'rightLowerArm', 'rightHand'].map((name, i) => [
+        name,
+        { node: i + 1 },
+      ]),
+    );
+    const glb = makeGlb(
+      {
+        asset: { version: '2.0' },
+        buffers: [{ byteLength: bin.length }],
+        bufferViews: [
+          { buffer: 0, byteOffset: offsets[0], byteLength: 36 },
+          { buffer: 0, byteOffset: offsets[1], byteLength: 1 },
+          { buffer: 0, byteOffset: offsets[2], byteLength: 12 },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+          {
+            componentType: 5126,
+            count: 3,
+            type: 'VEC3',
+            sparse: { count: 1, indices: { bufferView: 1, componentType: 5121 }, values: { bufferView: 2 } },
+          },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, targets: [{ POSITION: 1 }] }], weights: [0.25] }],
+        materials: [{}],
+        nodes: [{ mesh: 0 }, ...Array.from({ length: 15 }, () => ({}))],
+        extensions: {
+          VRMC_vrm: {
+            specVersion: '1.0',
+            humanoid: { humanBones },
+            expressions: {
+              preset: {
+                blink: { isBinary: true, morphTargetBinds: [{ node: 0, index: 0, weight: 1 }, { node: 3, index: 0, weight: 1 }] },
+                happy: {
+                  overrideBlink: 'block',
+                  materialColorBinds: [{ material: 0, type: 'color', targetValue: [1, 0, 0, 1] }],
+                  textureTransformBinds: [{ material: 0, scale: [2, 2] }],
+                },
+              },
+              custom: { wink: { overrideMouth: 'blend' } },
+            },
+          },
+        },
+      },
+      bin,
+    );
+    const model = loadModel(glb);
+    const prim = model.primitives[0]!;
+    expect(prim.morphTargetCount).toBe(1);
+    expect(Array.from(prim.morphPositions!)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0.5]);
+    expect(prim.morphNormals).toBeNull();
+    expect(model.nodes[0]!.morphTargetCount).toBe(1);
+    expect(Array.from(model.nodes[0]!.morphWeights!)).toEqual([0.25]);
+
+    const expressions = model.vrm!.expressions;
+    expect(expressions.map((e) => [e.name, e.group, e.preset])).toEqual([
+      ['blink', 'blink', true],
+      ['happy', 'other', true],
+      ['wink', 'other', false],
+    ]);
+    expect(expressions[0]!.isBinary).toBe(true);
+    expect(expressions[0]!.morphBinds).toEqual([{ node: 0, index: 0, weight: 1 }]); // node 3 has no mesh
+    expect(model.warnings).toHaveLength(1);
+    expect(expressions[1]!.overrideBlink).toBe('block');
+    expect(expressions[1]!.colorBinds[0]!.value).toEqual([1, 0, 0, 1]);
+    expect(expressions[1]!.textureTransformBinds[0]).toEqual({ material: 0, scale: [2, 2], offset: [0, 0] });
+    expect(expressions[2]!.overrideMouth).toBe('blend');
+  });
+
   const models = ['VRM1_Constraint_Twist_Sample.vrm', 'Seed-san.vrm'];
   for (const file of models) {
     const path = new URL(`../../../bench/public/models/${file}`, import.meta.url);
@@ -211,6 +287,10 @@ describe('loadModel', () => {
         expect(prim.joints!.length).toBe((prim.positions.length / 3) * 4);
       }
       expect(model.warnings).toEqual([]);
+      const names = model.vrm!.expressions.map((e) => e.name);
+      expect(names).toContain('blink');
+      expect(names).toContain('aa');
+      expect(model.primitives.some((p) => p.morphTargetCount > 0)).toBe(true);
     });
   }
 });
