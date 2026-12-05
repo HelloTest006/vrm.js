@@ -51,6 +51,19 @@ interface CoreExports {
   vrm_avatar_set_transform(world: number, avatar: number, matrix: number): void;
   vrm_avatar_add_skin(world: number, avatar: number, jointCount: number, joints: number, inverseBind: number): number;
   vrm_avatar_add_primitive(world: number, avatar: number, desc: number): number;
+  vrm_avatar_set_view(world: number, avatar: number, view: number): void;
+  vrm_avatar_add_constraint(world: number, avatar: number, desc: number): number;
+  vrm_avatar_constraint_weights(world: number, avatar: number): number;
+  vrm_avatar_set_constraints_enabled(world: number, avatar: number, enabled: number): void;
+  vrm_avatar_set_look_at(world: number, avatar: number, desc: number): number;
+  vrm_avatar_look_at(world: number, avatar: number): number;
+  vrm_avatar_set_look_at_enabled(world: number, avatar: number, enabled: number): void;
+  vrm_world_add_clip(world: number, desc: number): number;
+  vrm_world_remove_clip(world: number, clip: number): void;
+  vrm_world_clip_duration(world: number, clip: number): number;
+  vrm_avatar_add_action(world: number, avatar: number, clip: number, map: number, mapCount: number): number;
+  vrm_avatar_remove_action(world: number, avatar: number, action: number): void;
+  vrm_avatar_actions(world: number, avatar: number): number;
   vrm_world_frame(world: number, dt: number, width: number, height: number): void;
   vrm_world_commands(world: number): number;
   vrm_world_command_words(world: number): number;
@@ -271,7 +284,82 @@ export interface PrimitiveDesc {
   morphTargetCount?: number;
   morphPositions?: Float32Array | null;
   morphNormals?: Float32Array | null;
+  /** First-person annotation (default Both). */
+  firstPerson?: FirstPerson;
 }
+
+/** First-person annotations of a primitive (VRM_FIRST_PERSON_*). */
+export const FirstPerson = { Both: 0, FirstOnly: 1, ThirdOnly: 2, Auto: 3 } as const;
+export type FirstPerson = (typeof FirstPerson)[keyof typeof FirstPerson];
+/** Which primitives an avatar draws (VRM_VIEW_*). */
+export const View = { All: 0, FirstPerson: 1, ThirdPerson: 2 } as const;
+export type View = (typeof View)[keyof typeof View];
+
+export const ConstraintType = { Roll: 0, Aim: 1, Rotation: 2 } as const;
+export type ConstraintType = (typeof ConstraintType)[keyof typeof ConstraintType];
+
+export interface ConstraintDesc {
+  type: ConstraintType;
+  source: number;
+  destination: number;
+  /** Roll: 0 X, 1 Y, 2 Z. Aim: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z. */
+  axis: number;
+  weight: number;
+}
+
+export const LookAtType = { Bone: 0, Expression: 1 } as const;
+export type LookAtType = (typeof LookAtType)[keyof typeof LookAtType];
+
+export interface RangeMap {
+  inputMaxValue: number;
+  outputScale: number;
+}
+
+export interface LookAtDesc {
+  type: LookAtType;
+  offsetFromHeadBone: Rgb;
+  faceFront?: Rgb;
+  horizontalInner: RangeMap;
+  horizontalOuter: RangeMap;
+  verticalDown: RangeMap;
+  verticalUp: RangeMap;
+  /** Expression handles for lookUp, lookDown, lookLeft, lookRight (0 = none). */
+  expressions?: readonly [number, number, number, number];
+}
+
+/** Floats in the look-at state view. */
+export const LOOK_AT_FLOATS = 8;
+/** Offsets into the look-at state view (degrees; target in world space). */
+export const LookAtState = { Yaw: 0, Pitch: 1, Target: 2, UseTarget: 5, AppliedYaw: 6, AppliedPitch: 7 } as const;
+
+/** Animation channels: bone rotations, hips position, look-at, then expressions. */
+export const Channel = { Bone: 0, HipsPosition: 55, LookAt: 56, Expression: 57 } as const;
+export const Interpolation = { Linear: 0, Step: 1, CubicSpline: 2 } as const;
+export type Interpolation = (typeof Interpolation)[keyof typeof Interpolation];
+
+export interface TrackDesc {
+  /** Channel.Bone + bone index, Channel.HipsPosition, Channel.LookAt or Channel.Expression + index. */
+  channel: number;
+  interpolation: Interpolation;
+  times: Float32Array;
+  /** 4 floats per key for rotations, 3 for the hips, 1 for expressions; x3 for cubic splines. */
+  values: Float32Array;
+}
+
+export interface ClipDesc {
+  tracks: readonly TrackDesc[];
+  /** Rest hips height of the animation's rig (0 = do not rescale hips motion). */
+  restHipsY: number;
+  /** Number of expression channels. */
+  expressionCount: number;
+  /** Length in seconds; loops wrap here. Defaults to the end of the longest track. */
+  duration?: number;
+}
+
+/** Floats per action in the action view. */
+export const ACTION_FLOATS = 6;
+/** Offsets into an action's state: time (s), speed, weight, loop (1/0), fade target weight, fade rate (weight/s). */
+export const ActionState = { Time: 0, Speed: 1, Weight: 2, Loop: 3, FadeTarget: 4, FadeRate: 5 } as const;
 
 /** Number of VRM 1.0 humanoid bones shared by host and core (hips first). */
 export const HUMAN_BONE_COUNT = 55;
@@ -350,6 +438,14 @@ export interface CameraDesc {
 const IDENTITY_UV = [1, 0, 0, 0, 1, 0] as const;
 
 /** A simulation and render world. All avatars in a world are stepped by one call. */
+interface AvatarInfo {
+  nodes: number;
+  expressions: number;
+  springJoints: number;
+  constraints: number;
+  actionSlots: number;
+}
+
 export class World {
   readonly core: Core;
   readonly #exports: CoreExports;
@@ -358,7 +454,7 @@ export class World {
   /** Persistent 64-byte block for per-frame parameters, so frames never allocate. */
   #params = 0;
   /** Sizes of each live avatar's zero-copy views. */
-  readonly #avatars = new Map<number, { nodes: number; expressions: number; springJoints: number }>();
+  readonly #avatars = new Map<number, AvatarInfo>();
 
   /** @internal Use `Core.createWorld()`. */
   constructor(core: Core, exports: unknown, handle: number) {
@@ -548,7 +644,7 @@ export class World {
         this.#scratch.copy(trs),
       );
       this.#check(handle, 'avatar (invalid node hierarchy)');
-      this.#avatars.set(handle, { nodes: parents.length, expressions: 0, springJoints: 0 });
+      this.#avatars.set(handle, { nodes: parents.length, expressions: 0, springJoints: 0, constraints: 0, actionSlots: 0 });
       return handle;
     } finally {
       this.#scratch.free();
@@ -609,6 +705,7 @@ export class World {
         ['u', targets],
         ['u', targets ? s.copy(desc.morphPositions) : 0],
         ['u', targets ? s.copy(desc.morphNormals) : 0],
+        ['u', desc.firstPerson ?? FirstPerson.Both],
       ]);
       return this.#check(this.#exports.vrm_avatar_add_primitive(this.#live(), avatar, ptr), 'primitive');
     } finally {
@@ -635,7 +732,7 @@ export class World {
     this.#exports.vrm_avatar_destroy(this.#live(), avatar);
   }
 
-  #info(avatar: number): { nodes: number; expressions: number; springJoints: number } {
+  #info(avatar: number): AvatarInfo {
     const info = this.#avatars.get(avatar);
     if (!info) throw new Error(`VRM.js: no avatar ${avatar}`);
     return info;
@@ -797,6 +894,134 @@ export class World {
   /** Longest simulation step in seconds; longer frames are sub-stepped. 0 disables sub-stepping. */
   setSpringMaxStep(seconds: number): void {
     this.#exports.vrm_world_set_spring_max_step(this.#live(), seconds);
+  }
+
+  /** Which primitives the avatar draws, by their first-person annotation. */
+  setView(avatar: number, view: View): void {
+    this.#exports.vrm_avatar_set_view(this.#live(), avatar, view);
+  }
+
+  addConstraint(avatar: number, desc: ConstraintDesc): number {
+    const info = this.#info(avatar);
+    try {
+      const ptr = this.#scratch.words([
+        ['u', desc.type],
+        ['u', desc.source],
+        ['u', desc.destination],
+        ['u', desc.axis],
+        ['f', desc.weight],
+      ]);
+      const handle = this.#check(this.#exports.vrm_avatar_add_constraint(this.#live(), avatar, ptr), 'constraint');
+      info.constraints = handle;
+      return handle;
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Zero-copy view of the constraint weights, in the order added. */
+  constraintWeights(avatar: number): Float32Array {
+    const { constraints } = this.#info(avatar);
+    if (constraints === 0) return new Float32Array(0);
+    const ptr = this.#exports.vrm_avatar_constraint_weights(this.#live(), avatar) >>> 0;
+    return new Float32Array(this.core.memory.buffer, ptr, constraints);
+  }
+
+  setConstraintsEnabled(avatar: number, enabled: boolean): void {
+    this.#exports.vrm_avatar_set_constraints_enabled(this.#live(), avatar, enabled ? 1 : 0);
+  }
+
+  setLookAt(avatar: number, desc: LookAtDesc): void {
+    this.#info(avatar);
+    const maps = [desc.horizontalInner, desc.horizontalOuter, desc.verticalDown, desc.verticalUp];
+    const front = desc.faceFront ?? [0, 0, 1];
+    const expressions = desc.expressions ?? [0, 0, 0, 0];
+    try {
+      const ptr = this.#scratch.words([
+        ['u', desc.type],
+        ...desc.offsetFromHeadBone.map((v) => ['f', v] as const),
+        ...front.map((v) => ['f', v] as const),
+        ...maps.flatMap((m) => [['f', m.inputMaxValue] as const, ['f', m.outputScale] as const]),
+        ...expressions.map((e) => ['u', e] as const),
+      ]);
+      this.#check(this.#exports.vrm_avatar_set_look_at(this.#live(), avatar, ptr), 'look-at');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Zero-copy view of the look-at state (LOOK_AT_FLOATS, see LookAtState). */
+  lookAtState(avatar: number): Float32Array {
+    this.#info(avatar);
+    const ptr = this.#exports.vrm_avatar_look_at(this.#live(), avatar) >>> 0;
+    if (ptr === 0) throw new Error('VRM.js: avatar has no look-at');
+    return new Float32Array(this.core.memory.buffer, ptr, LOOK_AT_FLOATS);
+  }
+
+  setLookAtEnabled(avatar: number, enabled: boolean): void {
+    this.#exports.vrm_avatar_set_look_at_enabled(this.#live(), avatar, enabled ? 1 : 0);
+  }
+
+  /** Adds an animation clip shared by every avatar of the world. */
+  addClip(desc: ClipDesc): number {
+    try {
+      const s = this.#scratch;
+      const words: Array<readonly ['u', number]> = [];
+      for (const t of desc.tracks) {
+        const width = t.channel < Channel.HipsPosition || t.channel === Channel.LookAt ? 4 : t.channel === Channel.HipsPosition ? 3 : 1;
+        const per = width * (t.interpolation === Interpolation.CubicSpline ? 3 : 1);
+        if (t.values.length < t.times.length * per) throw new Error('VRM.js: track has too few values');
+        words.push(['u', t.channel], ['u', t.interpolation], ['u', t.times.length], ['u', s.copy(t.times)], ['u', s.copy(t.values)]);
+      }
+      const tracks = words.length ? s.words(words) : 0;
+      const ptr = s.words([
+        ['u', desc.tracks.length],
+        ['u', tracks],
+        ['f', desc.restHipsY],
+        ['u', desc.expressionCount],
+        ['f', desc.duration ?? 0],
+      ]);
+      return this.#check(this.#exports.vrm_world_add_clip(this.#live(), ptr), 'clip');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Removes a clip; actions playing it are removed too. */
+  removeClip(clip: number): void {
+    this.#exports.vrm_world_remove_clip(this.#live(), clip);
+  }
+
+  clipDuration(clip: number): number {
+    return this.#exports.vrm_world_clip_duration(this.#live(), clip);
+  }
+
+  /**
+   * Plays a clip on an avatar. `expressionMap[i]` is the avatar expression
+   * handle for the clip's expression channel i (0 = unbound).
+   */
+  addAction(avatar: number, clip: number, expressionMap: ArrayLike<number> = []): number {
+    const info = this.#info(avatar);
+    try {
+      const map = this.#scratch.copy(new Uint32Array(Array.from(expressionMap)));
+      const handle = this.#check(this.#exports.vrm_avatar_add_action(this.#live(), avatar, clip, map, expressionMap.length), 'action');
+      info.actionSlots = Math.max(info.actionSlots, handle);
+      return handle;
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  removeAction(avatar: number, action: number): void {
+    this.#exports.vrm_avatar_remove_action(this.#live(), avatar, action);
+  }
+
+  /** Zero-copy view of the avatar's action states (ACTION_FLOATS per action handle, see ActionState). */
+  actions(avatar: number): Float32Array {
+    const { actionSlots } = this.#info(avatar);
+    if (actionSlots === 0) return new Float32Array(0);
+    const ptr = this.#exports.vrm_avatar_actions(this.#live(), avatar) >>> 0;
+    return new Float32Array(this.core.memory.buffer, ptr, actionSlots * ACTION_FLOATS);
   }
 
   /** Steps the world by `dt` seconds and rebuilds its command stream. */

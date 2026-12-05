@@ -1,6 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  ACTION_FLOATS,
+  ActionState,
+  Channel,
+  ConstraintType,
+  FirstPerson,
+  Interpolation,
+  LookAtState,
+  LookAtType,
+  View,
   AlphaMode,
   ColliderShape,
   Core,
@@ -250,6 +259,97 @@ describe('core wasm', () => {
     world.resetSprings(avatar);
     world.frame(1 / 60, 10, 10);
     expect(world.nodeTrs(avatar)[15]).toBeCloseTo(0, 5);
+    world.destroy();
+  });
+
+  it('runs constraints, look-at and animation clips through zero-copy views', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    // 0 hips (y = 1), 1 head, 2 left eye, 3 right eye, 4 follows the hips' rotation.
+    const trs = new Float32Array(Array.from({ length: 5 }, () => IDENTITY_TRS).flat());
+    trs[1] = 1;
+    trs[11] = 0.5;
+    const avatar = world.createAvatar(new Int32Array([-1, 0, 1, 1, -1]), trs);
+    const bones = new Int32Array(HUMAN_BONE_COUNT).fill(-1);
+    bones.set([0, -1, -1, -1, -1, 1, 2, 3]); // hips, head (5), leftEye (6), rightEye (7)
+    world.setHumanoid(avatar, bones);
+    world.addConstraint(avatar, { type: ConstraintType.Rotation, source: 0, destination: 4, axis: 0, weight: 1 });
+    expect(Array.from(world.constraintWeights(avatar))).toEqual([1]);
+    const map = { inputMaxValue: 90, outputScale: 10 };
+    world.setLookAt(avatar, {
+      type: LookAtType.Bone,
+      offsetFromHeadBone: [0, 0, 0],
+      horizontalInner: map,
+      horizontalOuter: map,
+      verticalDown: map,
+      verticalUp: map,
+    });
+    const look = world.lookAtState(avatar);
+    look[LookAtState.Yaw] = 90;
+    world.frame(0, 10, 10);
+    // 10 degrees about Y on the left eye.
+    expect(world.nodeTrs(avatar)[20 + 4]).toBeCloseTo(Math.sin((5 * Math.PI) / 180), 5);
+    expect(world.lookAtState(avatar)[LookAtState.AppliedYaw]).toBe(90);
+
+    // Hips: 90 degrees about Y at t = 1; the constrained node follows.
+    const s = Math.SQRT1_2;
+    const clip = world.addClip({
+      tracks: [
+        {
+          channel: Channel.Bone,
+          interpolation: Interpolation.Linear,
+          times: new Float32Array([0, 1]),
+          values: new Float32Array([0, 0, 0, 1, 0, s, 0, s]),
+        },
+      ],
+      restHipsY: 0,
+      expressionCount: 0,
+    });
+    expect(world.clipDuration(clip)).toBe(1);
+    const action = world.addAction(avatar, clip);
+    const actions = world.actions(avatar);
+    expect(actions.length).toBe(ACTION_FLOATS);
+    actions[(action - 1) * ACTION_FLOATS + ActionState.Speed] = 0;
+    actions[(action - 1) * ACTION_FLOATS + ActionState.Time] = 1;
+    actions[(action - 1) * ACTION_FLOATS + ActionState.Loop] = 0; // a loop would wrap t = 1 back to 0
+    world.frame(0.5, 10, 10);
+    const after = world.nodeTrs(avatar);
+    expect(after[4]).toBeCloseTo(s, 5); // hips rotation y
+    expect(after[44]).toBeCloseTo(s, 5); // node 4 rotation y, via the constraint
+    expect(() => world.addClip({ tracks: [], restHipsY: Number.NaN, expressionCount: 0 })).toThrow(/clip/);
+    world.destroy();
+  });
+
+  it('draws headless primitives in the first-person view', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    const avatar = world.createAvatar(new Int32Array([-1, 0]), new Float32Array([...IDENTITY_TRS, ...IDENTITY_TRS]));
+    const bones = new Int32Array(HUMAN_BONE_COUNT).fill(-1);
+    bones[0] = 0;
+    bones[5] = 1;
+    world.setHumanoid(avatar, bones);
+    const skin = world.addSkin(avatar, new Uint32Array([0, 1]), null);
+    world.addPrimitive(avatar, {
+      node: 0,
+      skin,
+      material: 0,
+      positions: new Float32Array(12),
+      joints: new Uint16Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]),
+      weights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+      indices: new Uint16Array([0, 1, 2, 1, 3, 2]),
+      firstPerson: FirstPerson.Auto,
+    });
+    const drawCounts = (): number[] => {
+      const words = world.commands();
+      return decode(words)
+        .filter((c) => c.op === Op.DrawIndexed)
+        .map((c) => words[c.at + 1]!);
+    };
+    world.frame(0, 10, 10);
+    expect(drawCounts()).toEqual([6]);
+    world.setView(avatar, View.FirstPerson);
+    world.frame(0, 10, 10);
+    expect(drawCounts()).toEqual([3]);
     world.destroy();
   });
 

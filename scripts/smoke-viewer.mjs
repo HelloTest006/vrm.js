@@ -59,10 +59,31 @@ try {
     for (let i = 0; i < pixels.length; i += 4) {
       if (Math.abs(pixels[i] - pixels[0]) + Math.abs(pixels[i + 1] - pixels[1]) + Math.abs(pixels[i + 2] - pixels[2]) > 24) covered++;
     }
+    // M5 controls: gaze follows the camera, the animation toggle plays
+    // test.vrma, the view switch hides meshes.
+    const vrm = window.vrm;
+    const play = document.querySelector('#play');
+    play.checked = true;
+    play.dispatchEvent(new Event('change'));
+    const deadline = performance.now() + 10_000;
+    while (vrm.actions.length === 0 && performance.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 60; i++) engine.renderFrame(1 / 60);
+    const action = vrm.actions[0];
+    const view = document.querySelector('#view');
+    view.value = 'firstPerson';
+    view.dispatchEvent(new Event('change'));
+    engine.renderFrame(0);
+    const firstPersonView = vrm.view;
+    view.value = 'all';
+    view.dispatchEvent(new Event('change'));
     return {
       width: canvas.width,
       height: canvas.height,
       covered,
+      lookAtFollowsCamera: vrm.lookAt ? vrm.lookAt.target !== null : null,
+      animationTime: action?.time ?? null,
+      animationWeight: action?.weight ?? null,
+      firstPersonView,
       frameMedianMs: samples[150],
       frameP95Ms: samples[284],
       commandWords: engine.world.commandWords,
@@ -84,6 +105,9 @@ try {
     ['model loaded', !report.error],
     ['no console errors', errors.length === 0],
     ['model covers 3-60% of the view', report.covered > total * 0.03 && report.covered < total * 0.6],
+    ['look-at follows the camera', report.lookAtFollowsCamera !== false],
+    ['animation plays and has faded in', report.animationTime > 0.9 && report.animationWeight === 1],
+    ['first-person view switch', report.firstPersonView === 'firstPerson'],
   ];
   for (const [name, ok] of checks) {
     console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`);

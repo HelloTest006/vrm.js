@@ -3,6 +3,7 @@ import { LoaderError, isGlb, parseGlb } from './glb.ts';
 import type { Gltf, GltfSampler } from './gltf.ts';
 import { readMaterial, type ModelMaterial } from './materials.ts';
 import { decompose } from './matrix.ts';
+import { readNodeConstraints, type NodeConstraint } from './constraints.ts';
 import { readSpringBone, type SpringBoneInfo } from './springs.ts';
 import { readVrm, type VrmInfo } from './vrm.ts';
 
@@ -78,6 +79,8 @@ export interface ModelData {
   vrm: VrmInfo | null;
   /** VRMC_springBone data, or null. */
   springBone: SpringBoneInfo | null;
+  /** VRMC_node_constraint constraints, in node order. */
+  constraints: NodeConstraint[];
   /** Things that were skipped or approximated while loading. */
   warnings: string[];
 }
@@ -135,6 +138,7 @@ export function loadModel(data: ArrayBuffer | Uint8Array): ModelData {
 
   const vrm = readVrm(gltf, warnings);
   const springBone = readSpringBone(gltf, warnings);
+  const constraints = readNodeConstraints(gltf, warnings);
 
   const bufferCache = new Map<number, Uint8Array>();
   const buffers: BufferResolver = (index) => {
@@ -326,5 +330,5 @@ export function loadModel(data: ArrayBuffer | Uint8Array): ModelData {
     throw new LoaderError(`image ${index}: external image "${image.uri}" is not supported in a GLB`);
   });
 
-  return { gltf, nodes, skins, primitives, materials, textures, images, vrm, springBone, warnings };
+  return { gltf, nodes, skins, primitives, materials, textures, images, vrm, springBone, constraints, warnings };
 }

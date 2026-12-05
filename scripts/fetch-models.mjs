@@ -17,6 +17,11 @@ const MODELS = [
     file: 'Seed-san.vrm',
     url: 'https://raw.githubusercontent.com/vrm-c/vrm-specification/master/samples/Seed-san/vrm/Seed-san.vrm',
   },
+  {
+    // VRMC_vrm_animation sample from three-vrm-animation's examples.
+    file: 'test.vrma',
+    url: 'https://raw.githubusercontent.com/pixiv/three-vrm/dev/packages/three-vrm-animation/examples/models/test.vrma',
+  },
 ];
 
 mkdirSync(outDir, { recursive: true });
@@ -29,7 +34,7 @@ for (const { file, url } of MODELS) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   const bytes = Buffer.from(await response.arrayBuffer());
-  // A .vrm is a binary glTF; refuse anything else (an HTML error page, say).
+  // .vrm and .vrma are binary glTF; refuse anything else (an HTML error page, say).
   if (bytes.readUInt32LE(0) !== 0x46546c67) throw new Error(`${url}: not a GLB file`);
   writeFileSync(path, bytes);
   console.log(`saved ${file} (${(bytes.length / 1e6).toFixed(1)} MB)`);

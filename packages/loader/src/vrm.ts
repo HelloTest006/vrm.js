@@ -89,6 +89,22 @@ export interface VrmExpression {
   textureTransformBinds: Array<{ material: number; scale: [number, number]; offset: [number, number] }>;
 }
 
+export interface RangeMap {
+  inputMaxValue: number;
+  outputScale: number;
+}
+
+export interface VrmLookAt {
+  type: 'bone' | 'expression';
+  offsetFromHeadBone: [number, number, number];
+  rangeMapHorizontalInner: RangeMap;
+  rangeMapHorizontalOuter: RangeMap;
+  rangeMapVerticalDown: RangeMap;
+  rangeMapVerticalUp: RangeMap;
+}
+
+export type FirstPersonType = 'auto' | 'both' | 'thirdPersonOnly' | 'firstPersonOnly';
+
 export interface VrmInfo {
   specVersion: string;
   meta: VrmMeta;
@@ -96,6 +112,10 @@ export interface VrmInfo {
   humanBones: Partial<Record<HumanBoneName, number>>;
   /** Presets first (in file order), then custom expressions. */
   expressions: VrmExpression[];
+  /** Look-at settings, or null when the model has none. */
+  lookAt: VrmLookAt | null;
+  /** First-person annotation per mesh node; unlisted meshes are 'auto'. */
+  firstPerson: Map<number, FirstPersonType>;
 }
 
 interface VrmcExpression {
@@ -108,8 +128,22 @@ interface VrmcExpression {
   textureTransformBinds?: Array<{ material?: number; scale?: number[]; offset?: number[] }>;
 }
 
+interface VrmcRangeMap {
+  inputMaxValue?: number;
+  outputScale?: number;
+}
+
 interface VrmcVrm {
   specVersion?: string;
+  lookAt?: {
+    type?: string;
+    offsetFromHeadBone?: number[];
+    rangeMapHorizontalInner?: VrmcRangeMap;
+    rangeMapHorizontalOuter?: VrmcRangeMap;
+    rangeMapVerticalDown?: VrmcRangeMap;
+    rangeMapVerticalUp?: VrmcRangeMap;
+  };
+  firstPerson?: { meshAnnotations?: Array<{ node?: number; type?: string }> };
   meta?: Partial<VrmMeta>;
   humanoid?: { humanBones?: Record<string, { node?: number }> };
   expressions?: { preset?: Record<string, VrmcExpression>; custom?: Record<string, VrmcExpression> };
@@ -230,6 +264,41 @@ export function readVrm(gltf: Gltf, warnings: string[] = []): VrmInfo | null {
     expressions.push(readExpression(gltf, name, false, source ?? {}, warnings));
   }
 
+  // Look-at, with three-vrm's defaults.
+  let lookAt: VrmLookAt | null = null;
+  if (ext.lookAt) {
+    const type = ext.lookAt.type === 'expression' ? 'expression' : 'bone';
+    const defaultScale = type === 'expression' ? 1 : 10;
+    const rangeMap = (map: VrmcRangeMap | undefined, name: string): RangeMap => {
+      let inputMaxValue = map?.inputMaxValue ?? 90;
+      if (inputMaxValue < 0.01) {
+        warnings.push(`lookAt ${name}: inputMaxValue is too small; clamped to 0.01`);
+        inputMaxValue = 0.01;
+      }
+      return { inputMaxValue, outputScale: map?.outputScale ?? defaultScale };
+    };
+    const offset = ext.lookAt.offsetFromHeadBone ?? [0, 0.06, 0];
+    lookAt = {
+      type,
+      offsetFromHeadBone: [offset[0] ?? 0, offset[1] ?? 0, offset[2] ?? 0],
+      rangeMapHorizontalInner: rangeMap(ext.lookAt.rangeMapHorizontalInner, 'rangeMapHorizontalInner'),
+      rangeMapHorizontalOuter: rangeMap(ext.lookAt.rangeMapHorizontalOuter, 'rangeMapHorizontalOuter'),
+      rangeMapVerticalDown: rangeMap(ext.lookAt.rangeMapVerticalDown, 'rangeMapVerticalDown'),
+      rangeMapVerticalUp: rangeMap(ext.lookAt.rangeMapVerticalUp, 'rangeMapVerticalUp'),
+    };
+  }
+
+  const firstPerson = new Map<number, FirstPersonType>();
+  const FIRST_PERSON_TYPES: readonly string[] = ['auto', 'both', 'thirdPersonOnly', 'firstPersonOnly'];
+  for (const annotation of ext.firstPerson?.meshAnnotations ?? []) {
+    const node = annotation.node ?? -1;
+    if (node < 0 || node >= nodeCount || !FIRST_PERSON_TYPES.includes(annotation.type ?? '')) {
+      warnings.push(`firstPerson: invalid mesh annotation for node ${node}; ignored`);
+      continue;
+    }
+    firstPerson.set(node, annotation.type as FirstPersonType);
+  }
+
   const meta = ext.meta ?? {};
   return {
     specVersion,
@@ -241,5 +310,7 @@ export function readVrm(gltf: Gltf, warnings: string[] = []): VrmInfo | null {
     },
     humanBones,
     expressions,
+    lookAt,
+    firstPerson,
   };
 }

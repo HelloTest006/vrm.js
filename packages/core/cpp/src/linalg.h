@@ -193,4 +193,110 @@ inline void transformPoint(const Mat4& mat, const float* p, float* out) {
   out[2] = m[2] * x + m[6] * y + m[10] * z + m[14];
 }
 
+// ---- Vectors and rotation helpers (three.js semantics) ----
+
+struct Vec3 {
+  float x, y, z;
+};
+
+inline Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+inline Vec3 operator-(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+inline Vec3 operator*(Vec3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+inline float dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline float length(Vec3 a) { return std::sqrt(dot(a, a)); }
+inline Vec3 load3(const float* p) { return {p[0], p[1], p[2]}; }
+inline void store3(Vec3 v, float* p) { p[0] = v.x, p[1] = v.y, p[2] = v.z; }
+
+// three.js Vector3.normalize: a zero vector stays zero.
+inline Vec3 normalize(Vec3 a) {
+  const float len = length(a);
+  return len > 0 ? a * (1.0f / len) : a;
+}
+
+inline Vec3 position(const Mat4& m) { return {m.m[12], m.m[13], m.m[14]}; }
+
+inline Vec3 transformPoint(const Mat4& m, Vec3 p) {
+  const float* e = m.m;
+  return {e[0] * p.x + e[4] * p.y + e[8] * p.z + e[12], e[1] * p.x + e[5] * p.y + e[9] * p.z + e[13],
+          e[2] * p.x + e[6] * p.y + e[10] * p.z + e[14]};
+}
+
+// Rotates `v` by the unit quaternion `q`.
+inline Vec3 rotate(const Quat& q, Vec3 v) {
+  const float tx = 2 * (q.y * v.z - q.z * v.y);
+  const float ty = 2 * (q.z * v.x - q.x * v.z);
+  const float tz = 2 * (q.x * v.y - q.y * v.x);
+  return {v.x + q.w * tx + q.y * tz - q.z * ty, v.y + q.w * ty + q.z * tx - q.x * tz,
+          v.z + q.w * tz + q.x * ty - q.y * tx};
+}
+
+// three.js Quaternion.setFromUnitVectors.
+inline Quat fromUnitVectors(Vec3 from, Vec3 to) {
+  float r = dot(from, to) + 1.0f;
+  Quat q;
+  if (r < 1e-8f) {
+    r = 0;
+    if (std::fabs(from.x) > std::fabs(from.z)) {
+      q = {-from.y, from.x, 0, r};
+    } else {
+      q = {0, -from.z, from.y, r};
+    }
+  } else {
+    q = {from.y * to.z - from.z * to.y, from.z * to.x - from.x * to.z, from.x * to.y - from.y * to.x, r};
+  }
+  return normalize(q);
+}
+
+// three.js Quaternion.slerp: shortest path from `a` (t = 0) to `b` (t = 1).
+inline Quat slerp(const Quat& a, const Quat& b, float t) {
+  if (t == 0) return a;
+  if (t == 1) return b;
+  float cosHalf = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+  Quat c = b;
+  if (cosHalf < 0) {
+    c = {-b.x, -b.y, -b.z, -b.w};
+    cosHalf = -cosHalf;
+  }
+  if (cosHalf >= 1.0f) return a;
+  const float sqrSinHalf = 1.0f - cosHalf * cosHalf;
+  if (sqrSinHalf <= 1.1920929e-7f) {
+    const float s = 1 - t;
+    return normalize({s * a.x + t * c.x, s * a.y + t * c.y, s * a.z + t * c.z, s * a.w + t * c.w});
+  }
+  const float sinHalf = std::sqrt(sqrSinHalf);
+  const float halfTheta = std::atan2(sinHalf, cosHalf);
+  const float ra = std::sin((1 - t) * halfTheta) / sinHalf;
+  const float rb = std::sin(t * halfTheta) / sinHalf;
+  return {a.x * ra + c.x * rb, a.y * ra + c.y * rb, a.z * ra + c.z * rb, a.w * ra + c.w * rb};
+}
+
+inline Quat axisAngle(float x, float y, float z, float angle) {
+  const float s = std::sin(angle * 0.5f);
+  return {x * s, y * s, z * s, std::cos(angle * 0.5f)};
+}
+
+// Euler angles (radians) applied in three.js 'YXZ' order: q = qy * qx * qz.
+inline Quat fromEulerYXZ(float x, float y, float z) {
+  return mul(mul(axisAngle(0, 1, 0, y), axisAngle(1, 0, 0, x)), axisAngle(0, 0, 1, z));
+}
+
+// three.js Euler.setFromQuaternion(q, 'YXZ'): returns (x, y, z) in radians.
+inline Vec3 eulerYXZ(const Quat& q) {
+  const float x = q.x, y = q.y, z = q.z, w = q.w;
+  const float m11 = 1 - 2 * (y * y + z * z), m13 = 2 * (x * z + w * y);
+  const float m21 = 2 * (x * y + w * z), m22 = 1 - 2 * (x * x + z * z), m23 = 2 * (y * z - w * x);
+  const float m31 = 2 * (x * z - w * y), m33 = 1 - 2 * (x * x + y * y);
+  const float clamped = m23 < -1 ? -1 : (m23 > 1 ? 1 : m23);
+  Vec3 e;
+  e.x = std::asin(-clamped);
+  if (std::fabs(m23) < 0.9999999f) {
+    e.y = std::atan2(m13, m33);
+    e.z = std::atan2(m21, m22);
+  } else {
+    e.y = std::atan2(-m31, m11);
+    e.z = 0;
+  }
+  return e;
+}
+
 }  // namespace vrmjs::math

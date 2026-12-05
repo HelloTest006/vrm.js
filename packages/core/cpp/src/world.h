@@ -9,6 +9,7 @@
 #include "arena.h"
 #include "command_stream.h"
 #include "linalg.h"
+#include "rig.h"
 #include "springs.h"
 #include "vrmjs/core.h"
 
@@ -120,6 +121,20 @@ class World {
   float* springParams(uint32_t avatar);
   void resetSprings(uint32_t avatar);
   void setSpringsEnabled(uint32_t avatar, bool enabled);
+
+  bool setView(uint32_t avatar, uint32_t view);
+  uint32_t addConstraint(uint32_t avatar, const vrm_constraint_desc& desc);
+  float* constraintWeights(uint32_t avatar);
+  void setConstraintsEnabled(uint32_t avatar, bool enabled);
+  bool setLookAt(uint32_t avatar, const vrm_look_at_desc& desc);
+  float* lookAtState(uint32_t avatar);
+  void setLookAtEnabled(uint32_t avatar, bool enabled);
+  uint32_t addClip(const vrm_clip_desc& desc);
+  void removeClip(uint32_t clip);
+  float clipDuration(uint32_t clip) const;
+  uint32_t addAction(uint32_t avatar, uint32_t clip, const uint32_t* expressionMap, uint32_t expressionMapCount);
+  void removeAction(uint32_t avatar, uint32_t action);
+  float* actions(uint32_t avatar);
   void setSpringForce(float x, float y, float z) { springForce_[0] = x, springForce_[1] = y, springForce_[2] = z; }
   void setSpringMaxStep(float step) { springMaxStep_ = std::isfinite(step) && step > 0 ? step : 0; }
   const float* springTail(uint32_t avatar, uint32_t joint) const { return avatars_[avatar - 1]->springs->tail(joint); }
@@ -137,6 +152,7 @@ class World {
   const GpuMaterial& gpuMaterial(uint32_t handle) const { return gpuMaterials_[handle]; }
   uint32_t vertexHighWater() const { return vertices_.highWater(); }
   float morphWeight(uint32_t avatar, uint32_t node, uint32_t index) const;
+  float expressionInput(uint32_t avatar, uint32_t index) const { return avatars_[avatar - 1]->expressionInput[index]; }
 
  private:
   struct Texture {
@@ -182,7 +198,11 @@ class World {
     uint32_t morphGroup = 0xffffffffu;
     std::vector<TargetRange> targets;
     bool morphedLastFrame = false;
+    uint8_t layers = kLayerFirst | kLayerThird;
+    bool headless = false;  // first person draws `firstPersonIndices` instead
+    Range firstPersonIndices;
   };
+  static constexpr uint8_t kLayerFirst = 1, kLayerThird = 2;
   struct MorphGroup {
     uint32_t node;
     std::vector<float> base;
@@ -194,7 +214,13 @@ class World {
     math::Quat restLocal[VRM_HUMAN_BONE_COUNT];
     math::Mat4 hipsParentInverseRest;
     float pose[VRM_POSE_FLOATS];
+    float posed[VRM_POSE_FLOATS];  // scratch: the pose with animations applied
+    float restHipsY = 0;
     bool enabled = true;
+  };
+  struct Action {
+    uint32_t clip = 0;  // 1-based, 0 = free slot
+    std::vector<uint32_t> expressionMap;
   };
   struct MorphBind {
     uint32_t group;
@@ -230,16 +256,27 @@ class World {
     std::unique_ptr<Humanoid> humanoid;
     std::vector<Expression> expressions;
     std::vector<float> expressionWeights;
+    std::vector<float> expressionInput;   // scratch: weights after animations and look-at
+    std::vector<float> expressionAccum;   // scratch: animation mixing
+    std::vector<float> expressionAccumWeight;
     std::vector<float> expressionOutput;  // scratch: weights after binary + overrides
     std::vector<uint32_t> boundMaterials;  // materials driven by expressions
     std::unique_ptr<SpringSystem> springs;
     bool springsEnabled = true;
+    std::unique_ptr<ConstraintSystem> constraints;
+    bool constraintsEnabled = true;
+    std::unique_ptr<LookAt> lookAt;
+    float lookInput[2] = {0, 0};  // scratch: yaw and pitch after animations
+    std::vector<Action> actionSlots;
+    std::vector<float> actionState;  // VRM_ACTION_FLOATS per slot
+    uint32_t view = VRM_VIEW_ALL;
     math::Mat4 transform = math::Mat4::identity();
   };
   struct DrawItem {
     const Avatar* avatar;
     const Primitive* primitive;
     bool outline;
+    const Range* indices;
   };
 
   Avatar* avatar(uint32_t handle);
@@ -256,7 +293,12 @@ class World {
   bool ensureCapacity(ArenaBuffer& buffer, uint32_t& capacityBytes, uint32_t bytes);
   void releasePrimitive(Primitive& prim);
   void recreateBindGroups();
-  void applyHumanoid(Avatar& avatar);
+  RigNodes rigNodes(Avatar& avatar) {
+    return {avatar.parents.data(), avatar.trs.data(), &avatar.transform, static_cast<uint32_t>(avatar.parents.size())};
+  }
+  const float* animate(Avatar& avatar, float dt);
+  void applyHumanoid(Avatar& avatar, const float* pose);
+  void applyLookAt(Avatar& avatar);
   void updateTransforms(Avatar& avatar);
   void updateSprings(Avatar& avatar, float dt);
   void evaluateExpressions(Avatar& avatar);
@@ -320,6 +362,7 @@ class World {
   std::vector<uint32_t> freeMaterials_;
   std::vector<GpuMaterial> gpuMaterials_;
   bool materialsDirty_ = true;
+  std::vector<Clip> clips_;
   std::vector<std::unique_ptr<Avatar>> avatars_;  // null when destroyed
   std::vector<uint32_t> freeAvatars_;
 

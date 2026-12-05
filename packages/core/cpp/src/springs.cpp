@@ -12,53 +12,20 @@ namespace {
 using math::Mat4;
 using math::Quat;
 
-struct V3 {
-  float x, y, z;
-};
-
-inline V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-inline V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-inline V3 operator*(V3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
-inline float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-inline float length(V3 a) { return std::sqrt(dot(a, a)); }
-inline V3 load(const float* p) { return {p[0], p[1], p[2]}; }
-inline void store(V3 v, float* p) { p[0] = v.x, p[1] = v.y, p[2] = v.z; }
-
-// three.js Vector3.normalize: a zero vector stays zero.
-inline V3 normalize(V3 a) {
-  const float len = length(a);
-  return len > 0 ? a * (1.0f / len) : a;
-}
-
-inline V3 position(const Mat4& m) { return {m.m[12], m.m[13], m.m[14]}; }
-
-inline V3 transformPoint(const Mat4& m, V3 p) {
-  const float* e = m.m;
-  return {e[0] * p.x + e[4] * p.y + e[8] * p.z + e[12], e[1] * p.x + e[5] * p.y + e[9] * p.z + e[13],
-          e[2] * p.x + e[6] * p.y + e[10] * p.z + e[14]};
-}
+using V3 = math::Vec3;
+using math::dot;
+using math::fromUnitVectors;
+using math::length;
+using math::normalize;
+using math::position;
+using math::transformPoint;
+inline V3 load(const float* p) { return math::load3(p); }
+inline void store(V3 v, float* p) { math::store3(v, p); }
 
 inline V3 transformVector(const Mat4& m, V3 v) {
   const float* e = m.m;
   return {e[0] * v.x + e[4] * v.y + e[8] * v.z, e[1] * v.x + e[5] * v.y + e[9] * v.z,
           e[2] * v.x + e[6] * v.y + e[10] * v.z};
-}
-
-// three.js Quaternion.setFromUnitVectors.
-Quat fromUnitVectors(V3 from, V3 to) {
-  float r = dot(from, to) + 1.0f;
-  Quat q;
-  if (r < 1e-8f) {
-    r = 0;
-    if (std::fabs(from.x) > std::fabs(from.z)) {
-      q = {-from.y, from.x, 0, r};
-    } else {
-      q = {0, -from.z, from.y, r};
-    }
-  } else {
-    q = {from.y * to.z - from.z * to.y, from.z * to.x - from.x * to.z, from.x * to.y - from.y * to.x, r};
-  }
-  return math::normalize(q);
 }
 
 // Collision of a sphere of `radius` at `p` with a collider. Returns the signed
@@ -69,7 +36,7 @@ float collide(const SpringCollider& c, const Mat4& m, V3 p, float radius, V3& di
     const Mat4 inv = math::inverseAffine(m);
     const float* e = inv.m;
     const V3 n0 = load(c.tail);
-    const V3 n = normalize({e[0] * n0.x + e[1] * n0.y + e[2] * n0.z, e[4] * n0.x + e[5] * n0.y + e[6] * n0.z,
+    const V3 n = normalize(V3{e[0] * n0.x + e[1] * n0.y + e[2] * n0.z, e[4] * n0.x + e[5] * n0.y + e[6] * n0.z,
                             e[8] * n0.x + e[9] * n0.y + e[10] * n0.z});
     dir = n;
     return dot(p - position(m), n) - radius;

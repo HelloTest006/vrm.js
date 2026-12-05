@@ -1,4 +1,4 @@
-import { Engine, VRM, type VRMSource } from '@vrmjs/vrm';
+import { Engine, VRM, VRMAnimation, type VRMAnimationAction, type VRMSource } from '@vrmjs/vrm';
 
 declare global {
   interface Window {
@@ -19,6 +19,9 @@ const wind = document.querySelector<HTMLInputElement>('#wind')!;
 const expressionPicker = document.querySelector<HTMLSelectElement>('#expression')!;
 const lightAngle = document.querySelector<HTMLInputElement>('#light')!;
 const ambientLevel = document.querySelector<HTMLInputElement>('#ambient')!;
+const lookAtCamera = document.querySelector<HTMLInputElement>('#look')!;
+const playAnimation = document.querySelector<HTMLInputElement>('#play')!;
+const viewPicker = document.querySelector<HTMLSelectElement>('#view')!;
 
 /** Key light circling the avatar at 40 degrees elevation; ambient up to pi (as three.js AmbientLight intensity). */
 function applyLights(engine: Engine): void {
@@ -108,6 +111,41 @@ function idle(dt: number): void {
   const phase = clock % 4;
   const blink = moving && !chosen && phase < 0.15 ? Math.sin((phase / 0.15) * Math.PI) : 0;
   for (const name of vrm.expressions.names) vrm.expressions.set(name, name === chosen ? 1 : name === 'blink' ? blink : 0);
+  if (vrm.lookAt) {
+    vrm.lookAt.target = lookAtCamera.checked ? window.engine!.camera.position : null;
+    vrm.lookAt.yaw = vrm.lookAt.pitch = 0;
+  }
+}
+
+// ---- Animation (.vrma): plays over the idle motion, fading in and out ----
+let animation: VRMAnimation | null = null;
+let action: VRMAnimationAction | null = null;
+
+async function setAnimation(engine: Engine, source: VRMSource | null): Promise<void> {
+  if (source !== null) {
+    const next = await VRMAnimation.load(source, { engine });
+    for (const warning of next.warnings) console.warn(warning);
+    action = null; // disposing the old clip stops its actions
+    animation?.dispose();
+    animation = next;
+  }
+  updateAction(engine);
+}
+
+function updateAction(engine: Engine): void {
+  if (!loaded) return;
+  if (playAnimation.checked && animation === null) {
+    setAnimation(engine, '/models/test.vrma').catch(showError);
+    return;
+  }
+  if (playAnimation.checked && animation && action?.animation !== animation) {
+    const next = loaded.play(animation, { fadeIn: action ? 0 : 0.3 });
+    if (action?.active) action.crossFadeTo(next, 0.3);
+    action = next;
+  } else if (!playAnimation.checked && action) {
+    action.stop(0.3);
+    action = null;
+  }
 }
 
 // ---- Loading ----
@@ -119,6 +157,9 @@ async function load(engine: Engine, source: VRMSource): Promise<VRM> {
   const vrm = await VRM.load(source, { engine });
   loaded?.dispose();
   loaded = vrm;
+  action = null;
+  vrm.view = viewPicker.value as VRM['view'];
+  updateAction(engine);
   expressionPicker.replaceChildren(new Option('no expression', ''), ...vrm.expressions.names.map((n) => new Option(n, n)));
   window.vrm = vrm;
   const name = vrm.meta?.name || 'glTF model';
@@ -141,6 +182,10 @@ try {
   applyOrbit(engine);
   installOrbitControls(engine);
   window.loadModel = (source) => load(engine, source);
+  playAnimation.addEventListener('change', () => updateAction(engine));
+  viewPicker.addEventListener('change', () => {
+    if (loaded) loaded.view = viewPicker.value as VRM['view'];
+  });
 
   const initial = params.get('model') ?? picker.value;
   picker.value = initial;
@@ -157,7 +202,12 @@ try {
     e.preventDefault();
     document.body.classList.remove('dragging');
     const file = e.dataTransfer?.files[0];
-    if (file) load(engine, file).catch(showError);
+    if (file?.name.toLowerCase().endsWith('.vrma')) {
+      playAnimation.checked = true;
+      setAnimation(engine, file).catch(showError);
+    } else if (file) {
+      load(engine, file).catch(showError);
+    }
   });
 
   // `?paused` leaves the loop off so a test can drive frames itself.

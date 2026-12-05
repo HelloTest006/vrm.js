@@ -31,6 +31,14 @@ export {
   type SpringCollider,
   type ColliderShapeName,
 } from './springs.ts';
+export { readNodeConstraints, type NodeConstraint, type NodeConstraintType, type RollAxis, type AimAxis } from './constraints.ts';
+export {
+  loadAnimations,
+  HUMAN_BONE_PARENTS,
+  type VrmAnimationData,
+  type VrmAnimationTrack,
+  type AnimationInterpolation,
+} from './animation.ts';
 export {
   readVrm,
   HUMAN_BONES,
@@ -39,6 +47,9 @@ export {
   type VrmInfo,
   type VrmMeta,
   type VrmExpression,
+  type VrmLookAt,
+  type RangeMap,
+  type FirstPersonType,
   type ExpressionPreset,
   type ExpressionGroupName,
   type ExpressionOverrideMode,

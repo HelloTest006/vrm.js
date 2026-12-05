@@ -30,10 +30,17 @@
         <label>light <input type="range" id="light" min="-180" max="180" value="35" aria-label="Light direction" /></label>
         <label>ambient <input type="range" id="ambient" min="0" max="100" value="30" aria-label="Ambient light" /></label>
         <select id="expression" aria-label="Expression"><option value="">no expression</option></select>
+        <label><input type="checkbox" id="look" checked /> look at camera</label>
+        <label><input type="checkbox" id="play" /> play animation</label>
+        <select id="view" aria-label="View">
+          <option value="all">all meshes</option>
+          <option value="firstPerson">first person</option>
+          <option value="thirdPerson">third person</option>
+        </select>
       </div>
       <div id="status">loading…</div>
     </div>
-    <div id="drop">Drop a .vrm file</div>
+    <div id="drop">Drop a .vrm or .vrma file</div>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

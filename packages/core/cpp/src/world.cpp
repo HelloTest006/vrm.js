@@ -572,6 +572,7 @@ uint32_t World::createAvatar(uint32_t nodeCount, const int32_t* parents, const f
 void World::releasePrimitive(Primitive& prim) {
   vertices_.release(prim.vertices);
   indices_.release(prim.indices);
+  if (prim.firstPersonIndices.count) indices_.release(prim.firstPersonIndices);
   entries_.release(prim.entries);
   paletteSlots_.release(prim.palette);
   if (prim.accum.count) {
@@ -633,6 +634,7 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
   if (desc.indices && desc.indexCount == 0) return 0;
   if (desc.morphTargetCount > 0 && !desc.morphPositions && !desc.morphNormals) return 0;
   if (desc.morphTargetCount > 4096) return 0;
+  if (desc.firstPerson > VRM_FIRST_PERSON_AUTO) return 0;
 
   // Validate indices before allocating anything.
   if (desc.indices) {
@@ -770,6 +772,59 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
     prim.morphGroup = group;
   }
 
+  // First-person layers (three-vrm's VRMFirstPerson.setup).
+  if (desc.firstPerson == VRM_FIRST_PERSON_FIRST_ONLY) prim.layers = kLayerFirst;
+  if (desc.firstPerson == VRM_FIRST_PERSON_THIRD_ONLY) prim.layers = kLayerThird;
+  const int32_t head = a->humanoid ? a->humanoid->boneNodes[5] : -1;
+  auto underHead = [&](int32_t node) {
+    for (; node >= 0; node = a->parents[node]) {
+      if (node == head) return true;
+    }
+    return false;
+  };
+  if (desc.firstPerson == VRM_FIRST_PERSON_AUTO && head >= 0) {
+    if (!desc.skin) {
+      if (underHead(static_cast<int32_t>(desc.node))) prim.layers = kLayerThird;
+    } else {
+      // Drop every triangle with a vertex weighted to a joint at or below
+      // the head; first person draws the rest.
+      const Skin& skin = a->skins[desc.skin - 1];
+      std::vector<uint8_t> erase(skin.jointNodes.size());
+      bool any = false;
+      for (size_t j = 0; j < erase.size(); ++j) {
+        erase[j] = underHead(static_cast<int32_t>(skin.jointNodes[j])) ? 1 : 0;
+        any = any || erase[j];
+      }
+      if (any) {
+        auto erased = [&](uint32_t v) {
+          for (int k = 0; k < 4; ++k) {
+            const uint16_t joint = desc.joints[v * 4 + k];
+            if (desc.weights[v * 4 + k] > 0 && joint < erase.size() && erase[joint]) return true;
+          }
+          return false;
+        };
+        std::vector<uint32_t> kept;
+        kept.reserve(indexCount);
+        for (uint32_t i = 0; i + 2 < indexCount; i += 3) {
+          if (erased(indices[i]) || erased(indices[i + 1]) || erased(indices[i + 2])) continue;
+          kept.insert(kept.end(), {indices[i], indices[i + 1], indices[i + 2]});
+        }
+        prim.headless = true;
+        const uint32_t keptCount = static_cast<uint32_t>(kept.size());
+        if (keptCount) {
+          auto* staged = static_cast<uint32_t*>(stage(keptCount * 4));
+          if (!staged || !allocate(indices_, {&indexBuffer_}, keptCount, prim.firstPersonIndices)) {
+            releasePrimitive(prim);
+            return 0;
+          }
+          std::memcpy(staged, kept.data(), keptCount * 4);
+          out().emit(Op::WriteBuffer, indexBuffer_.id, prim.firstPersonIndices.start * 4, CommandStream::ptr(staged),
+                     keptCount * 4);
+        }
+      }
+    }
+  }
+
   CommandStream& o = out();
   o.emit(Op::WriteBuffer, sourceBuffer_.id, prim.vertices.start * sourceBuffer_.elementBytes, CommandStream::ptr(source),
          n * sourceBuffer_.elementBytes);
@@ -856,6 +911,7 @@ bool World::setHumanoid(uint32_t handle, const int32_t* boneNodes) {
   hipsPosition[1] = rest[hips].m[13];
   hipsPosition[2] = rest[hips].m[14];
   hipsPosition[3] = 0.0f;
+  h->restHipsY = hipsPosition[1];
   a->humanoid = std::move(h);
   return true;
 }
@@ -870,7 +926,7 @@ void World::setHumanoidEnabled(uint32_t handle, bool enabled) {
   if (a && a->humanoid) a->humanoid->enabled = enabled;
 }
 
-void World::applyHumanoid(Avatar& a) {
+void World::applyHumanoid(Avatar& a, const float* pose) {
   Humanoid& h = *a.humanoid;
   // Same mapping as three-vrm's normalized rig: a normalized rotation is
   // expressed in a frame aligned with the parent's rest orientation, so
@@ -878,7 +934,7 @@ void World::applyHumanoid(Avatar& a) {
   for (int b = 0; b < VRM_HUMAN_BONE_COUNT; ++b) {
     const int32_t node = h.boneNodes[b];
     if (node < 0) continue;
-    const float* p = h.pose + b * 4;
+    const float* p = pose + b * 4;
     const math::Quat normalized = math::normalize({p[0], p[1], p[2], p[3]});
     const math::Quat& parent = h.parentWorldRest[b];
     const math::Quat local =
@@ -888,7 +944,7 @@ void World::applyHumanoid(Avatar& a) {
   }
   // The normalized hips position is in avatar space; convert it into the
   // hips parent's (rest) space.
-  math::transformPoint(h.hipsParentInverseRest, h.pose + VRM_HUMAN_BONE_COUNT * 4,
+  math::transformPoint(h.hipsParentInverseRest, pose + VRM_HUMAN_BONE_COUNT * 4,
                        &a.trs[size_t(h.boneNodes[0]) * 10]);
 }
 
@@ -949,6 +1005,9 @@ uint32_t World::addExpression(uint32_t handle, const vrm_expression_desc& desc) 
   a->expressions.push_back(std::move(e));
   a->expressionWeights.push_back(0.0f);
   a->expressionOutput.push_back(0.0f);
+  a->expressionInput.push_back(0.0f);
+  a->expressionAccum.push_back(0.0f);
+  a->expressionAccumWeight.push_back(0.0f);
   return static_cast<uint32_t>(a->expressions.size());
 }
 
@@ -968,7 +1027,7 @@ void World::evaluateExpressions(Avatar& a) {
   float multiplier[4] = {1, 1, 1, 1};  // indexed by VRM_EXPRESSION_GROUP_*
   for (size_t i = 0; i < count; ++i) {
     const Expression& e = a.expressions[i];
-    float w = a.expressionWeights[i];
+    float w = a.expressionInput[i];
     if (!std::isfinite(w)) w = 0;
     if (e.binary) w = w > 0.5f ? 1.0f : 0.0f;
     a.expressionOutput[i] = w;
@@ -1095,6 +1154,298 @@ void World::updateSprings(Avatar& a, float dt) {
 }
 
 // ---------------------------------------------------------------------------
+// First person, constraints, look-at
+
+bool World::setView(uint32_t handle, uint32_t view) {
+  Avatar* a = avatar(handle);
+  if (!a || view > VRM_VIEW_THIRD_PERSON) return false;
+  a->view = view;
+  return true;
+}
+
+uint32_t World::addConstraint(uint32_t handle, const vrm_constraint_desc& desc) {
+  Avatar* a = avatar(handle);
+  if (!a) return 0;
+  if (!a->constraints) a->constraints = std::make_unique<ConstraintSystem>();
+  return a->constraints->add(desc, rigNodes(*a));
+}
+
+float* World::constraintWeights(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  return a && a->constraints ? a->constraints->weights() : nullptr;
+}
+
+void World::setConstraintsEnabled(uint32_t handle, bool enabled) {
+  if (Avatar* a = avatar(handle)) a->constraintsEnabled = enabled;
+}
+
+bool World::setLookAt(uint32_t handle, const vrm_look_at_desc& desc) {
+  Avatar* a = avatar(handle);
+  if (!a || !a->humanoid || a->humanoid->boneNodes[5] < 0 || desc.type > VRM_LOOK_AT_EXPRESSION) return false;
+  for (int i = 0; i < 4; ++i) {
+    if (desc.expressions[i] > a->expressions.size()) return false;
+  }
+  for (int i = 0; i < 8; i += 2) {
+    if (!std::isfinite(desc.rangeMaps[i]) || !std::isfinite(desc.rangeMaps[i + 1]) || desc.rangeMaps[i] <= 0) return false;
+  }
+  auto l = std::make_unique<LookAt>();
+  l->type = desc.type;
+  l->offset = math::load3(desc.offsetFromHeadBone);
+  l->faceFront = math::load3(desc.faceFront);
+  std::memcpy(l->rangeMaps, desc.rangeMaps, sizeof l->rangeMaps);
+  std::memcpy(l->expressions, desc.expressions, sizeof l->expressions);
+  // The head's rest orientation in avatar space (three-vrm takes it at load,
+  // before the avatar is placed).
+  const math::Mat4 identity = math::Mat4::identity();
+  RigNodes nodes = rigNodes(*a);
+  nodes.root = &identity;
+  l->restHeadWorld = math::rotationOf(worldOf(nodes, a->humanoid->boneNodes[5]));
+  std::memset(l->state, 0, sizeof l->state);
+  a->lookAt = std::move(l);
+  return true;
+}
+
+float* World::lookAtState(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  return a && a->lookAt ? a->lookAt->state : nullptr;
+}
+
+void World::setLookAtEnabled(uint32_t handle, bool enabled) {
+  Avatar* a = avatar(handle);
+  if (a && a->lookAt) a->lookAt->enabled = enabled;
+}
+
+void World::applyLookAt(Avatar& a) {
+  LookAt& l = *a.lookAt;
+  const Humanoid& h = *a.humanoid;
+  float yaw = a.lookInput[0], pitch = a.lookInput[1];
+  if (l.state[5] != 0) lookAtYawPitch(l, worldOf(rigNodes(a), h.boneNodes[5]), l.state + 2, yaw, pitch);
+  if (!std::isfinite(yaw) || !std::isfinite(pitch)) yaw = pitch = 0;
+  l.state[6] = yaw;
+  l.state[7] = pitch;
+  if (l.type == VRM_LOOK_AT_BONE) {
+    for (int eye = 0; eye < 2; ++eye) {
+      const int b = 6 + eye;  // leftEye, rightEye
+      const int32_t node = h.boneNodes[b];
+      if (node < 0) continue;
+      const math::Quat normalized = lookAtEyeRotation(l, yaw, pitch, eye == 0);
+      const math::Quat& parent = h.parentWorldRest[b];
+      const math::Quat local =
+          math::mul(math::mul(math::mul(math::conjugate(parent), normalized), parent), h.restLocal[b]);
+      float* trs = &a.trs[size_t(node) * 10];
+      trs[3] = local.x, trs[4] = local.y, trs[5] = local.z, trs[6] = local.w;
+    }
+  } else {
+    float weights[4];
+    lookAtExpressionWeights(l, yaw, pitch, weights);
+    for (int i = 0; i < 4; ++i) {
+      if (l.expressions[i]) a.expressionInput[l.expressions[i] - 1] = weights[i];
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Animation
+
+uint32_t World::addClip(const vrm_clip_desc& desc) {
+  Clip clip;
+  if (!buildClip(desc, clip)) return 0;
+  clip.alive = true;
+  for (size_t i = 0; i < clips_.size(); ++i) {
+    if (!clips_[i].alive) {
+      clips_[i] = std::move(clip);
+      return static_cast<uint32_t>(i + 1);
+    }
+  }
+  clips_.push_back(std::move(clip));
+  return static_cast<uint32_t>(clips_.size());
+}
+
+void World::removeClip(uint32_t handle) {
+  if (handle == 0 || handle > clips_.size() || !clips_[handle - 1].alive) return;
+  clips_[handle - 1] = Clip{};
+  // Actions playing it stop; their slots are freed.
+  for (const auto& a : avatars_) {
+    if (!a) continue;
+    for (Action& action : a->actionSlots) {
+      if (action.clip == handle) action = Action{};
+    }
+  }
+}
+
+float World::clipDuration(uint32_t handle) const {
+  return handle && handle <= clips_.size() && clips_[handle - 1].alive ? clips_[handle - 1].duration : 0.0f;
+}
+
+uint32_t World::addAction(uint32_t handle, uint32_t clip, const uint32_t* expressionMap, uint32_t expressionMapCount) {
+  Avatar* a = avatar(handle);
+  if (!a || clip == 0 || clip > clips_.size() || !clips_[clip - 1].alive) return 0;
+  if (expressionMapCount && !expressionMap) return 0;
+  Action action;
+  action.clip = clip;
+  action.expressionMap.assign(clips_[clip - 1].expressionCount, 0);
+  for (uint32_t i = 0; i < expressionMapCount && i < action.expressionMap.size(); ++i) {
+    action.expressionMap[i] = expressionMap[i] <= a->expressions.size() ? expressionMap[i] : 0;
+  }
+  size_t slot = 0;
+  while (slot < a->actionSlots.size() && a->actionSlots[slot].clip != 0) ++slot;
+  if (slot == a->actionSlots.size()) {
+    a->actionSlots.emplace_back();
+    a->actionState.resize(a->actionSlots.size() * VRM_ACTION_FLOATS);
+  }
+  a->actionSlots[slot] = std::move(action);
+  float* state = &a->actionState[slot * VRM_ACTION_FLOATS];
+  state[0] = 0, state[1] = 1, state[2] = 1, state[3] = 1, state[4] = 1, state[5] = 0;
+  return static_cast<uint32_t>(slot + 1);
+}
+
+void World::removeAction(uint32_t handle, uint32_t action) {
+  Avatar* a = avatar(handle);
+  if (!a || action == 0 || action > a->actionSlots.size()) return;
+  a->actionSlots[action - 1] = Action{};
+  std::memset(&a->actionState[(action - 1) * VRM_ACTION_FLOATS], 0, VRM_ACTION_FLOATS * sizeof(float));
+}
+
+float* World::actions(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  return a && !a->actionState.empty() ? a->actionState.data() : nullptr;
+}
+
+namespace {
+
+// three.js PropertyMixer.accumulate: the first contribution is copied, later
+// ones are mixed in by their share of the total weight.
+void accumulate(float* acc, float& total, const float* value, uint32_t width, float weight) {
+  if (total == 0) {
+    std::memcpy(acc, value, width * sizeof(float));
+    total = weight;
+    return;
+  }
+  total += weight;
+  const float mix = weight / total;
+  if (width == 4) {
+    const math::Quat q = math::slerp({acc[0], acc[1], acc[2], acc[3]}, {value[0], value[1], value[2], value[3]}, mix);
+    acc[0] = q.x, acc[1] = q.y, acc[2] = q.z, acc[3] = q.w;
+  } else {
+    for (uint32_t c = 0; c < width; ++c) acc[c] += (value[c] - acc[c]) * mix;
+  }
+}
+
+// PropertyMixer.apply: a total weight below 1 blends towards the original
+// value (here: what the host set).
+void resolve(float* acc, float total, const float* original, uint32_t width) {
+  if (total >= 1) return;
+  const float t = 1 - total;
+  if (width == 4) {
+    const math::Quat q = math::slerp({acc[0], acc[1], acc[2], acc[3]},
+                                     {original[0], original[1], original[2], original[3]}, t);
+    acc[0] = q.x, acc[1] = q.y, acc[2] = q.z, acc[3] = q.w;
+  } else {
+    for (uint32_t c = 0; c < width; ++c) acc[c] += (original[c] - acc[c]) * t;
+  }
+}
+
+}  // namespace
+
+// Advances the avatar's actions and mixes them over the host's inputs.
+// Returns the pose to apply; fills expressionInput and lookInput.
+const float* World::animate(Avatar& a, float dt) {
+  std::copy(a.expressionWeights.begin(), a.expressionWeights.end(), a.expressionInput.begin());
+  if (a.lookAt) a.lookInput[0] = a.lookAt->state[0], a.lookInput[1] = a.lookAt->state[1];
+  Humanoid* h = a.humanoid.get();
+  const float* pose = h ? h->pose : nullptr;
+  if (a.actionSlots.empty()) return pose;
+
+  float bones[VRM_HUMAN_BONE_COUNT * 4];
+  float boneWeight[VRM_HUMAN_BONE_COUNT] = {};
+  float hips[3], hipsWeight = 0;
+  float look[4], lookWeight = 0;
+  std::fill(a.expressionAccumWeight.begin(), a.expressionAccumWeight.end(), 0.0f);
+  bool any = false;
+  for (size_t s = 0; s < a.actionSlots.size(); ++s) {
+    const Action& action = a.actionSlots[s];
+    if (action.clip == 0) continue;
+    const Clip& clip = clips_[action.clip - 1];
+    float* state = &a.actionState[s * VRM_ACTION_FLOATS];
+    float time = state[0] + dt * state[1];
+    if (!std::isfinite(time)) time = 0;
+    if (state[3] != 0 && clip.duration > 0) {
+      time -= std::floor(time / clip.duration) * clip.duration;
+    } else {
+      time = std::min(std::max(time, 0.0f), clip.duration);
+    }
+    state[0] = time;
+    if (state[5] > 0 && std::isfinite(state[4])) {
+      const float step = state[5] * dt;
+      const float diff = state[4] - state[2];
+      if (std::fabs(diff) <= step) {
+        state[2] = state[4];
+        state[5] = 0;
+      } else {
+        state[2] += diff > 0 ? step : -step;
+      }
+    }
+    const float weight = state[2];
+    if (!(weight > 0) || !std::isfinite(weight)) continue;
+    any = true;
+    const float hipsScale = h && clip.restHipsY > 0 ? h->restHipsY / clip.restHipsY : 1.0f;
+    for (const Track& track : clip.tracks) {
+      float value[4];
+      const uint32_t c = track.channel;
+      if (c < VRM_CHANNEL_HIPS_POSITION) {
+        if (!h) continue;
+        sampleTrack(track, time, value);
+        accumulate(bones + c * 4, boneWeight[c], value, 4, weight);
+      } else if (c == VRM_CHANNEL_HIPS_POSITION) {
+        if (!h) continue;
+        sampleTrack(track, time, value);
+        for (int k = 0; k < 3; ++k) value[k] *= hipsScale;
+        accumulate(hips, hipsWeight, value, 3, weight);
+      } else if (c == VRM_CHANNEL_LOOK_AT) {
+        if (!a.lookAt) continue;
+        sampleTrack(track, time, value);
+        accumulate(look, lookWeight, value, 4, weight);
+      } else {
+        const uint32_t target = action.expressionMap[c - VRM_CHANNEL_EXPRESSION];
+        if (target == 0) continue;
+        sampleTrack(track, time, value);
+        accumulate(&a.expressionAccum[target - 1], a.expressionAccumWeight[target - 1], value, 1, weight);
+      }
+    }
+  }
+  if (!any) return pose;
+
+  for (size_t i = 0; i < a.expressionInput.size(); ++i) {
+    const float total = a.expressionAccumWeight[i];
+    if (total <= 0) continue;
+    resolve(&a.expressionAccum[i], total, &a.expressionWeights[i], 1);
+    a.expressionInput[i] = a.expressionAccum[i];
+  }
+  if (lookWeight > 0) {
+    constexpr float kRad = 3.14159265358979f / 180.0f;
+    const math::Quat original = math::fromEulerYXZ(a.lookInput[1] * kRad, a.lookInput[0] * kRad, 0);
+    const float o[4] = {original.x, original.y, original.z, original.w};
+    resolve(look, lookWeight, o, 4);
+    const math::Vec3 e = math::eulerYXZ(math::normalize({look[0], look[1], look[2], look[3]}));
+    a.lookInput[0] = e.y / kRad;
+    a.lookInput[1] = e.x / kRad;
+  }
+  if (!h) return pose;
+  std::memcpy(h->posed, h->pose, sizeof h->posed);
+  for (int b = 0; b < VRM_HUMAN_BONE_COUNT; ++b) {
+    if (boneWeight[b] <= 0) continue;
+    resolve(bones + b * 4, boneWeight[b], h->pose + b * 4, 4);
+    std::memcpy(h->posed + b * 4, bones + b * 4, 4 * sizeof(float));
+  }
+  if (hipsWeight > 0) {
+    float* out = h->posed + VRM_HUMAN_BONE_COUNT * 4;
+    resolve(hips, hipsWeight, out, 3);
+    std::memcpy(out, hips, 3 * sizeof(float));
+  }
+  return h->posed;
+}
+
+// ---------------------------------------------------------------------------
 // Per frame
 
 void World::updateTransforms(Avatar& a) {
@@ -1143,10 +1494,18 @@ void World::buildDrawList() {
   for (const auto& a : avatars_) {
     if (!a) continue;
     for (const Primitive& prim : a->primitives) {
-      drawList_.push_back({a.get(), &prim, false});
+      const Range* indices = &prim.indices;
+      if (a->view == VRM_VIEW_FIRST_PERSON) {
+        if (!(prim.layers & kLayerFirst)) continue;
+        if (prim.headless) indices = &prim.firstPersonIndices;
+      } else if (a->view == VRM_VIEW_THIRD_PERSON && !(prim.layers & kLayerThird)) {
+        continue;
+      }
+      if (indices->count == 0) continue;
+      drawList_.push_back({a.get(), &prim, false, indices});
       // MToon outlines draw right after their surface (three-vrm adds them
       // as a second material group of the same mesh).
-      if (materials_[prim.material].outlinePipeline) drawList_.push_back({a.get(), &prim, true});
+      if (materials_[prim.material].outlinePipeline) drawList_.push_back({a.get(), &prim, true, indices});
     }
   }
 
@@ -1200,7 +1559,10 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   entryTotal_ = 0;
   for (const auto& a : avatars_) {
     if (!a) continue;
-    if (a->humanoid && a->humanoid->enabled) applyHumanoid(*a);
+    const float* pose = animate(*a, dt);
+    if (a->humanoid && a->humanoid->enabled) applyHumanoid(*a, pose);
+    if (a->lookAt && a->lookAt->enabled) applyLookAt(*a);
+    if (a->constraints && a->constraintsEnabled) a->constraints->update(rigNodes(*a));
     updateTransforms(*a);
     if (a->springs && a->springsEnabled) updateSprings(*a, dt);
     evaluateExpressions(*a);
@@ -1281,7 +1643,8 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
         material = prim.material;
         cmds_.emit(Op::SetBindGroup, 1, mat.bindGroup);
       }
-      cmds_.emit(Op::DrawIndexed, prim.indices.count, 1, prim.indices.start, prim.vertices.start, i);
+      const Range& indices = *drawList_[i].indices;
+      cmds_.emit(Op::DrawIndexed, indices.count, 1, indices.start, prim.vertices.start, i);
     }
   }
   cmds_.emit(Op::EndPass);

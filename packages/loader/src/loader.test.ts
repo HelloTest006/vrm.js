@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest';
 import {
   decompose,
   isGlb,
+  loadAnimations,
   loadModel,
+  readNodeConstraints,
   parseGlb,
   readAccessor,
   readAccessorFloat,
@@ -408,6 +410,135 @@ describe('loadModel', () => {
       expect(model.primitives.some((p) => p.morphTargetCount > 0)).toBe(true);
       expect(model.springBone?.springs.length).toBeGreaterThan(0);
       expect(model.springBone?.colliders.length).toBeGreaterThan(0);
+      expect(model.vrm?.lookAt).not.toBeNull();
+      expect(model.constraints.length).toBeGreaterThan(0);
     });
   }
+
+  const twist = new URL('../../../bench/public/models/VRM1_Constraint_Twist_Sample.vrm', import.meta.url);
+  it.skipIf(!existsSync(twist))('reads look-at, first-person annotations and constraints of the twist sample', () => {
+    const { vrm, constraints } = loadModel(readFileSync(twist));
+    expect(vrm!.lookAt).toEqual({
+      type: 'bone',
+      offsetFromHeadBone: [expect.closeTo(0.059, 3), expect.closeTo(0.061, 3), 0],
+      rangeMapHorizontalInner: { inputMaxValue: 90, outputScale: 10 },
+      rangeMapHorizontalOuter: { inputMaxValue: 90, outputScale: 10 },
+      rangeMapVerticalDown: { inputMaxValue: 90, outputScale: 10 },
+      rangeMapVerticalUp: { inputMaxValue: 90, outputScale: 10 },
+    });
+    expect([...vrm!.firstPerson.values()]).toEqual(['auto', 'auto', 'auto']);
+    expect(new Set(constraints.map((c) => c.type))).toEqual(new Set(['aim', 'roll']));
+    // Node order, destinations unique.
+    const destinations = constraints.map((c) => c.destination);
+    expect(destinations).toEqual([...destinations].sort((a, b) => a - b));
+  });
+});
+
+describe('node constraints', () => {
+  it('reads roll, aim and rotation with schema defaults, and skips bad ones', () => {
+    const constraint = (c: object, specVersion = '1.0') => ({ extensions: { VRMC_node_constraint: { specVersion, constraint: c } } });
+    const gltf: Gltf = {
+      asset: { version: '2.0' },
+      extensionsUsed: ['VRMC_node_constraint'],
+      nodes: [
+        {},
+        constraint({ roll: { source: 0, rollAxis: 'Z', weight: 0.5 } }),
+        constraint({ aim: { source: 0 } }),
+        constraint({ rotation: { source: 0 } }),
+        constraint({ aim: { source: 0, aimAxis: 'NegativeY' } }),
+        constraint({ rotation: { source: 5 } }),
+        constraint({ rotation: { source: 0 } }, '2.0'),
+      ],
+    };
+    const warnings: string[] = [];
+    expect(readNodeConstraints(gltf, warnings)).toEqual([
+      { type: 'roll', destination: 1, source: 0, axis: 2, weight: 0.5 },
+      { type: 'aim', destination: 2, source: 0, axis: 0, weight: 1 },
+      { type: 'rotation', destination: 3, source: 0, axis: 0, weight: 1 },
+      { type: 'aim', destination: 4, source: 0, axis: 3, weight: 1 },
+    ]);
+    expect(warnings).toHaveLength(2);
+    expect(readNodeConstraints({ ...gltf, extensionsUsed: [] })).toEqual([]);
+  });
+});
+
+describe('VRM animation', () => {
+  it('converts rotations into normalized space and keeps expressions and look-at', () => {
+    // Rig: root rotated 90 degrees about Y, hips under it at y = 2, spine
+    // under the hips with an identity local rotation.
+    const s = Math.SQRT1_2;
+    const times = new Float32Array([0, 1]);
+    const spine = new Float32Array([0, 0, 0, 1, s, 0, 0, s]); // identity, then 90 degrees about local X
+    const hips = new Float32Array([0, 0, 0, 1, 0, 0]);
+    const blink = new Float32Array([0, 0, 0, 1, 0, 0]);
+    const { bin, offsets } = pack([times, spine, hips, blink]);
+    const view = (i: number, length: number) => ({ buffer: 0, byteOffset: offsets[i]!, byteLength: length });
+    const json = {
+      asset: { version: '2.0' },
+      extensionsUsed: ['VRMC_vrm_animation'],
+      extensions: {
+        VRMC_vrm_animation: {
+          specVersion: '1.0',
+          humanoid: { humanBones: { hips: { node: 1 }, spine: { node: 2 } } },
+          expressions: { preset: { blink: { node: 3 } } },
+        },
+      },
+      nodes: [
+        { children: [1, 3], rotation: [0, s, 0, s] },
+        { children: [2], translation: [0, 2, 0] },
+        { translation: [0, 0.5, 0] },
+        {},
+      ],
+      buffers: [{ byteLength: bin.length }],
+      bufferViews: [view(0, 8), view(1, 32), view(2, 24), view(3, 24)],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: 2, type: 'SCALAR' },
+        { bufferView: 1, componentType: 5126, count: 2, type: 'VEC4' },
+        { bufferView: 2, componentType: 5126, count: 2, type: 'VEC3' },
+        { bufferView: 3, componentType: 5126, count: 2, type: 'VEC3' },
+      ],
+      animations: [
+        {
+          channels: [
+            { sampler: 0, target: { node: 2, path: 'rotation' } },
+            { sampler: 1, target: { node: 1, path: 'translation' } },
+            { sampler: 2, target: { node: 3, path: 'translation' } },
+          ],
+          samplers: [
+            { input: 0, output: 1 },
+            { input: 0, output: 2, interpolation: 'STEP' },
+            { input: 0, output: 3 },
+          ],
+        },
+      ],
+    };
+    const warnings: string[] = [];
+    const [animation] = loadAnimations(makeGlb(json, bin), warnings);
+    expect(warnings).toEqual([]);
+    expect(animation!.duration).toBe(1);
+    expect(animation!.restHipsY).toBeCloseTo(2);
+    const [rotation, translation, expression] = animation!.tracks;
+    // The spine's local X is the avatar's -Z (the root turned it): a turn
+    // about local X becomes a turn about avatar -Z in normalized space.
+    expect(rotation).toMatchObject({ kind: 'rotation', bone: 'spine', interpolation: 'LINEAR' });
+    const q = Array.from(rotation!.values.slice(4));
+    expect(q[0]).toBeCloseTo(0, 5);
+    expect(q[1]).toBeCloseTo(0, 5);
+    expect(q[2]).toBeCloseTo(-s, 5);
+    expect(q[3]).toBeCloseTo(s, 5);
+    // Hips positions are taken into world space through the hips' parent.
+    expect(translation).toMatchObject({ kind: 'hipsPosition', interpolation: 'STEP' });
+    expect(Array.from(translation!.values.slice(3))).toEqual([expect.closeTo(0, 5), 0, expect.closeTo(-1, 5)]);
+    expect(expression).toMatchObject({ kind: 'expression', expression: 'blink' });
+    expect(Array.from(expression!.values)).toEqual([0, 1]);
+
+    expect(() => loadAnimations(makeGlb({ asset: { version: '2.0' } }, new Uint8Array(4)))).toThrow(/VRMC_vrm_animation/);
+  });
+
+  const vrma = new URL('../../../bench/public/models/test.vrma', import.meta.url);
+  it.skipIf(!existsSync(vrma))('loads test.vrma', () => {
+    const [animation] = loadAnimations(readFileSync(vrma));
+    expect(animation!.duration).toBeCloseTo(3);
+    expect(animation!.tracks.map((t) => t.kind).sort()).toEqual(['expression', 'lookAt', 'rotation']);
+  });
 });

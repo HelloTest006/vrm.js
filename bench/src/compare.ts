@@ -10,10 +10,15 @@
 //
 // With a `pose`, the reference is three-vrm: normalized bone rotations, the
 // hips position and expression weights are set on both sides, and three-vrm
-// runs only humanoid.update() and expressionManager.update() (no spring
-// bones, constraints or look-at, which VRM.js does not have yet). Materials
-// are swapped to unlit after the expression update so colour binds carry
-// over; texture transform binds act on the (shared) texture objects.
+// runs VRM.update's steps in its order (humanoid, look-at, expressions, node
+// constraints, spring bones). Materials are swapped to unlit after the
+// expression update so colour binds carry over; texture transform binds act
+// on the (shared) texture objects.
+//
+// `lookAt` aims the eyes on both sides (a target or yaw / pitch), `animation`
+// plays a .vrma at a fixed time (three-vrm-animation + AnimationMixer on the
+// reference side), and `firstPerson` draws the first-person view (three-vrm's
+// VRMFirstPerson layers).
 //
 // With `springs`, both sides run the same motion for a number of fixed-step
 // frames before rendering, and three-vrm also runs
@@ -27,7 +32,13 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, type VRM as ThreeVRM, type VRMHumanBoneName } from '@pixiv/three-vrm';
-import { Engine, VRM, type HumanBoneName } from '@vrmjs/vrm';
+import {
+  VRMAnimationLoaderPlugin,
+  VRMLookAtQuaternionProxy,
+  createVRMAnimationClip,
+  type VRMAnimation as ThreeVRMAnimation,
+} from '@pixiv/three-vrm-animation';
+import { Engine, VRM, VRMAnimation, type HumanBoneName } from '@vrmjs/vrm';
 
 export interface CompareCamera {
   position: [number, number, number];
@@ -58,8 +69,25 @@ export interface Lighting {
   ambient: number;
 }
 
+export interface LookAtSpec {
+  /** World-space point; otherwise yaw / pitch in degrees. */
+  target?: [number, number, number];
+  yaw?: number;
+  pitch?: number;
+}
+
+export interface AnimationSpec {
+  url: string;
+  /** Seconds into the animation. */
+  time: number;
+}
+
 export interface CompareOptions {
   model: string;
+  lookAt?: LookAtSpec;
+  animation?: AnimationSpec;
+  /** Draw the first-person view (meshes annotated for it, head removed from 'auto' meshes). */
+  firstPerson?: boolean;
   /** Lit rendering (MToon and standard materials) instead of unlit. */
   lighting?: Lighting;
   width: number;
@@ -155,6 +183,17 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
   }
   const vrm = await VRM.load(options.model, { engine, unlit: !lit });
   const device = (engine.backend as unknown as { device: GPUDevice }).device;
+  if (options.lookAt) {
+    if (!vrm.lookAt) throw new Error('model has no lookAt');
+    vrm.lookAt.target = options.lookAt.target ?? null;
+    vrm.lookAt.yaw = options.lookAt.yaw ?? 0;
+    vrm.lookAt.pitch = options.lookAt.pitch ?? 0;
+  }
+  if (options.firstPerson) vrm.view = 'firstPerson';
+  if (options.animation) {
+    const animation = await VRMAnimation.load(options.animation.url, { engine });
+    vrm.play(animation, { time: options.animation.time, speed: 0 });
+  }
   const apply = (pose: PoseSpec): void => {
     for (const [bone, [x, y, z]] of Object.entries(pose.bones ?? {})) vrm.humanoid!.setEuler(bone as HumanBoneName, x, y, z);
     const rest = vrm.humanoid!.restHipsPosition;
@@ -197,32 +236,66 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
   scene.background = new THREE.Color().setRGB(BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, THREE.SRGBColorSpace);
   const loader = new GLTFLoader();
   const lit = options.lighting;
-  const useVrm = options.pose !== undefined || options.springs !== undefined || lit !== undefined;
+  const animated = options.pose !== undefined || options.springs !== undefined || options.lookAt !== undefined || options.animation !== undefined;
+  const useVrm = animated || lit !== undefined || options.firstPerson === true;
   if (useVrm) loader.register((parser) => new VRMLoaderPlugin(parser));
   const gltf = await loader.loadAsync(options.model);
+  const vrm = gltf.userData.vrm as ThreeVRM | undefined;
   if (lit) {
     const light = new THREE.DirectionalLight(new THREE.Color().setRGB(...lit.color, THREE.LinearSRGBColorSpace), lit.intensity);
     light.position.set(-lit.direction[0], -lit.direction[1], -lit.direction[2]);
     scene.add(light, light.target);
     scene.add(new THREE.AmbientLight(0xffffff, lit.ambient));
   }
-  if (useVrm && (options.pose || options.springs)) {
-    const vrm = gltf.userData.vrm as ThreeVRM;
+  if (vrm && animated) {
     const restHips = vrm.humanoid.getNormalizedBoneNode('hips')!.position.clone();
+    if (options.lookAt) {
+      if (options.lookAt.target) {
+        const target = new THREE.Object3D();
+        target.position.set(...options.lookAt.target);
+        scene.add(target);
+        vrm.lookAt!.target = target;
+      } else {
+        vrm.lookAt!.yaw = options.lookAt.yaw ?? 0;
+        vrm.lookAt!.pitch = options.lookAt.pitch ?? 0;
+      }
+    }
+    if (options.animation) {
+      const animationLoader = new GLTFLoader();
+      animationLoader.register((parser) => new VRMAnimationLoaderPlugin(parser));
+      const animationGltf = await animationLoader.loadAsync(options.animation.url);
+      const proxy = new VRMLookAtQuaternionProxy(vrm.lookAt!);
+      proxy.name = 'VRMLookAtQuaternionProxy';
+      vrm.scene.add(proxy);
+      const clip = createVRMAnimationClip((animationGltf.userData.vrmAnimations as ThreeVRMAnimation[])[0]!, vrm);
+      const mixer = new THREE.AnimationMixer(vrm.scene);
+      mixer.clipAction(clip).play();
+      mixer.update(options.animation.time);
+    }
     if (options.springs) {
       const springs = vrm.springBoneManager!;
       for (let f = 0; f < options.springs.frames; f++) {
         applyThreePose(vrm, poseAt(options, f), restHips);
-        if (f === 0) {
-          gltf.scene.updateMatrixWorld(true);
-          springs.reset();
-        }
-        springs.update(options.springs.dt);
+        updateThree(vrm, options.springs.dt, () => {
+          if (f === 0) {
+            gltf.scene.updateMatrixWorld(true);
+            springs.reset();
+          }
+        });
       }
     } else {
-      applyThreePose(vrm, options.pose!, restHips);
+      if (options.pose) applyThreePose(vrm, options.pose, restHips);
+      updateThree(vrm, 0);
+      // three-vrm's look-at reads the head's world matrix as of the previous
+      // frame (VRM.js uses the current one). With a static pose, a second
+      // frame settles it to what an app shows from then on.
+      if (options.lookAt || options.animation) {
+        gltf.scene.updateMatrixWorld(true);
+        updateThree(vrm, 0);
+      }
     }
   }
+  if (vrm && options.firstPerson) vrm.firstPerson!.setup();
   // MToon uploads texture transforms (and expression texture binds) to its
   // uniforms only in update().
   for (const material of (gltf.userData.vrmMToonMaterials ?? []) as Array<{ update(delta: number): void }>) material.update(0);
@@ -249,6 +322,10 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
   scene.add(gltf.scene);
   const { camera: c } = options;
   const camera = new THREE.PerspectiveCamera(c.fov, options.width / options.height, NEAR, FAR);
+  if (vrm && options.firstPerson) {
+    camera.layers.enable(vrm.firstPerson!.firstPersonOnlyLayer);
+    camera.layers.disable(vrm.firstPerson!.thirdPersonOnlyLayer);
+  }
   camera.position.set(...c.position);
   camera.lookAt(...c.target);
   renderer.render(scene, camera);
@@ -263,8 +340,16 @@ function applyThreePose(vrm: ThreeVRM, pose: PoseSpec, restHips: THREE.Vector3):
   }
   vrm.humanoid.getNormalizedBoneNode('hips')!.position.copy(restHips).add(new THREE.Vector3(...(pose.hipsOffset ?? [0, 0, 0])));
   for (const [name, weight] of Object.entries(pose.expressions ?? {})) vrm.expressionManager!.setValue(name, weight);
+}
+
+/** VRM.update's steps in its order, with a hook before the spring bones. */
+function updateThree(vrm: ThreeVRM, dt: number, beforeSprings?: () => void): void {
   vrm.humanoid.update();
-  vrm.expressionManager!.update();
+  vrm.lookAt?.update(dt);
+  vrm.expressionManager?.update();
+  vrm.nodeConstraintManager?.update();
+  beforeSprings?.();
+  if (dt > 0) vrm.springBoneManager?.update(dt);
 }
 
 async function compare(options: CompareOptions): Promise<CompareResult> {
@@ -353,11 +438,12 @@ async function springTrace(options: CompareOptions): Promise<Array<{ frame: numb
     ours.humanoid!.setHipsPosition(rest[0] + o[0], rest[1] + o[1], rest[2] + o[2]);
     engine.renderFrame(run.dt);
     applyThreePose(theirs, pose, restHips);
-    if (f === 0) {
-      gltf.scene.updateMatrixWorld(true);
-      theirs.springBoneManager!.reset();
-    }
-    theirs.springBoneManager!.update(run.dt);
+    updateThree(theirs, run.dt, () => {
+      if (f === 0) {
+        gltf.scene.updateMatrixWorld(true);
+        theirs.springBoneManager!.reset();
+      }
+    });
 
     const trs = ours.nodeTransforms;
     let maxDeg = 0;

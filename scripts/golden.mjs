@@ -15,6 +15,7 @@ const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf
 const outDir = join(root, 'build/golden');
 
 const MODELS = ['VRM1_Constraint_Twist_Sample.vrm', 'Seed-san.vrm'];
+const ASSETS = [...MODELS, 'test.vrma'];
 const VIEWS = {
   full: { width: 480, height: 640, camera: { position: [0, 0.85, 3.4], target: [0, 0.8, 0], fov: 30 } },
   face: { width: 480, height: 480, camera: { position: [0.25, 1.42, 0.8], target: [0, 1.36, 0], fov: 30 } },
@@ -69,6 +70,21 @@ const LIT_VIEWS = {
   'lit-emote-posed': { ...VIEWS.face, pose: { ...POSE, expressions: EXPRESSIONS }, lighting: LIGHTING },
 };
 
+// M5 against three-vrm: look-at (a target, also with the head turned, and
+// raw yaw / pitch), the first-person view, and a VRM animation sampled
+// mid-clip by three-vrm-animation. Node constraints run in every posed view.
+const LOOK_VIEWS = {
+  'look-target': { ...VIEWS.face, lookAt: { target: [0.5, 1.65, 0.9] } },
+  'look-posed': { ...VIEWS.face, pose: POSE, lookAt: { target: [-0.4, 1.2, 1.0] } },
+  'look-yaw-pitch': { ...VIEWS.face, lookAt: { yaw: -20, pitch: 12 } },
+  'first-person': { ...VIEWS.full, firstPerson: true },
+  'first-person-back': { ...VIEWS.back, firstPerson: true },
+  // test.vrma moves the right upper arm (0-1 s), then "happy" (1-2 s), then the gaze (2-3 s).
+  vrma: { ...VIEWS.full, animation: { url: '/models/test.vrma', time: 0.7 } },
+  'vrma-expression': { ...VIEWS.face, animation: { url: '/models/test.vrma', time: 1.3 } },
+  'vrma-look': { ...VIEWS.face, animation: { url: '/models/test.vrma', time: 2.2 } },
+};
+
 // On the reference machine both renderers agree to the pixel (IoU >= 0.9999,
 // mean colour diff < 0.01). The margins allow for rasterization and
 // filtering differences between GPU vendors, not for real regressions.
@@ -76,7 +92,7 @@ const MIN_IOU = 0.995;
 const MAX_MEAN_COLOR_DIFF = 2;
 const MAX_COLOR_OUTLIERS = 0.005;
 
-for (const model of MODELS) {
+for (const model of ASSETS) {
   if (!existsSync(join(root, 'bench/public/models', model))) {
     console.error(`Missing bench/public/models/${model}. Run: pnpm bench:fetch`);
     process.exit(1);
@@ -93,7 +109,7 @@ console.log(`browser: ${channel} ${browser.version()}${headed ? '' : ' (headless
 let failed = false;
 try {
   for (const model of MODELS) {
-    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS, ...LIT_VIEWS })) {
+    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS, ...LIT_VIEWS, ...LOOK_VIEWS })) {
       if (only && !view.includes(only)) continue;
       // A fresh page per comparison, so each starts from a clean GPU device.
       const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });

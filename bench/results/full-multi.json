@@ -1,0 +1,244 @@
+{
+  "recordedAt": "2026-12-05T11:09:49.737Z",
+  "environment": {
+    "browser": "chrome 158.0.8127.91",
+    "headless": true,
+    "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+    "cores": 4,
+    "os": "Windows_NT 10.0.22631",
+    "gpu": {
+      "three-vrm (three r187)": "ANGLE (Intel, Intel(R) UHD Graphics (0x00008A56) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "VRM.js (webgpu)": "intel gen-11"
+    },
+    "three": "0.187.0",
+    "threeVrm": "3.6.1"
+  },
+  "model": {
+    "file": "VRM1_Constraint_Twist_Sample.vrm",
+    "perAvatar": {
+      "springJoints": 57,
+      "colliders": 13,
+      "bones": 154,
+      "expressions": 18,
+      "constraints": 14
+    }
+  },
+  "runs": [
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full"
+      },
+      "updateMs": {
+        "mean": 1.2229083336268862,
+        "median": 0.7750000059604645,
+        "p95": 2.810000002384186,
+        "min": 0.19500000029802322,
+        "max": 6.1500000059604645
+      },
+      "renderCpuMs": {
+        "mean": 2.4734916667764386,
+        "median": 2.5274999998509884,
+        "p95": 5.439999997615814,
+        "min": 0.32499999552965164,
+        "max": 16.12000000476837
+      },
+      "totalCpuMs": {
+        "mean": 3.7606083333492277,
+        "median": 3.587499998509884,
+        "p95": 6.865000002086163,
+        "min": 0.5549999997019768,
+        "max": 18.5
+      },
+      "drawCalls": 20,
+      "triangles": 70116,
+      "loadMs": 772.1449999958277,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full"
+      },
+      "updateMs": {
+        "mean": 0.09830833323299885,
+        "median": 0.06000000238418579,
+        "p95": 0.26500000059604645,
+        "min": 0.02499999850988388,
+        "max": 1.7349999994039536
+      },
+      "renderCpuMs": {
+        "mean": 0.5492166664699714,
+        "median": 0.33500000089406967,
+        "p95": 1.5650000050663948,
+        "min": 0.07499999552965164,
+        "max": 6.114999994635582
+      },
+      "totalCpuMs": {
+        "mean": 0.6176249998187026,
+        "median": 0.3775000013411045,
+        "p95": 1.7349999994039536,
+        "min": 0.07999999821186066,
+        "max": 6.144999995827675
+      },
+      "drawCalls": 20,
+      "triangles": 70116,
+      "loadMs": 1023.1600000038743,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 4,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full"
+      },
+      "updateMs": {
+        "mean": 2.2038833332931,
+        "median": 1.9224999994039536,
+        "p95": 3.9700000062584877,
+        "min": 0.8900000005960464,
+        "max": 6.094999998807907
+      },
+      "renderCpuMs": {
+        "mean": 4.332441666536033,
+        "median": 4.364999998360872,
+        "p95": 6.429999999701977,
+        "min": 1.3999999985098839,
+        "max": 10.200000002980232
+      },
+      "totalCpuMs": {
+        "mean": 6.600716666591664,
+        "median": 6.400000002235174,
+        "p95": 9.195000000298023,
+        "min": 3.0399999991059303,
+        "max": 14.669999994337559
+      },
+      "drawCalls": 80,
+      "triangles": 280464,
+      "loadMs": 855.4799999967217,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 4,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full"
+      },
+      "updateMs": {
+        "mean": 0.48813333332538605,
+        "median": 0.2800000011920929,
+        "p95": 1.6950000002980232,
+        "min": 0.09000000357627869,
+        "max": 5.450000002980232
+      },
+      "renderCpuMs": {
+        "mean": 1.7351166664933164,
+        "median": 1.0474999956786633,
+        "p95": 5.689999997615814,
+        "min": 0.16499999910593033,
+        "max": 17.660000003874302
+      },
+      "totalCpuMs": {
+        "mean": 1.9331500000630817,
+        "median": 1.1650000028312206,
+        "p95": 5.929999999701977,
+        "min": 0.17499999701976776,
+        "max": 17.740000002086163
+      },
+      "drawCalls": 80,
+      "triangles": 280464,
+      "loadMs": 2131.625,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 16,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full"
+      },
+      "updateMs": {
+        "mean": 8.2663416666165,
+        "median": 8.047499999403954,
+        "p95": 10.645000003278255,
+        "min": 3.6049999967217445,
+        "max": 61.76500000059605
+      },
+      "renderCpuMs": {
+        "mean": 13.487524999951322,
+        "median": 13.337499998509884,
+        "p95": 17.17000000178814,
+        "min": 4.9799999967217445,
+        "max": 42.94500000029802
+      },
+      "totalCpuMs": {
+        "mean": 21.952300000029307,
+        "median": 21.61250000447035,
+        "p95": 27.05000000447035,
+        "min": 9.690000005066395,
+        "max": 75.66499999910593
+      },
+      "drawCalls": 320,
+      "triangles": 1121856,
+      "loadMs": 1620.9649999961257,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 16,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full"
+      },
+      "updateMs": {
+        "mean": 0.8493916666011015,
+        "median": 0.744999997317791,
+        "p95": 1.4450000002980232,
+        "min": 0.42499999701976776,
+        "max": 3.0200000032782555
+      },
+      "renderCpuMs": {
+        "mean": 1.8634583332265418,
+        "median": 1.4100000001490116,
+        "p95": 3.274999998509884,
+        "min": 0.760000005364418,
+        "max": 37.88000000268221
+      },
+      "totalCpuMs": {
+        "mean": 1.9918499998748302,
+        "median": 1.5249999985098839,
+        "p95": 3.6799999997019768,
+        "min": 0.8200000002980232,
+        "max": 37.94500000029802
+      },
+      "drawCalls": 320,
+      "triangles": 1121856,
+      "loadMs": 21119.47999999672,
+      "timerResolutionIsolated": true
+    }
+  ]
+}

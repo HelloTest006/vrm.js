@@ -11,6 +11,7 @@ set(VRMJS_CORE_SOURCES
   cpp/src/api.cpp
   cpp/src/world.cpp
   cpp/src/springs.cpp
+  cpp/src/rig.cpp
 )
 
 set(VRMJS_COMMON_FLAGS -Wall -Wextra -fno-exceptions -fno-rtti)

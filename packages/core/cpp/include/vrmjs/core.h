@@ -177,6 +177,7 @@ typedef struct vrm_primitive_desc {
   uint32_t morphTargetCount;
   const float* morphPositions;  // [target][vertex] x3 deltas, or null
   const float* morphNormals;    // [target][vertex] x3 deltas, or null
+  uint32_t firstPerson;         // VRM_FIRST_PERSON_*
 } vrm_primitive_desc;
 
 typedef struct vrm_expression_desc {
@@ -196,6 +197,109 @@ typedef struct vrm_expression_desc {
   const uint32_t* uvBindMaterials;     // material handles
   const float* uvBindScaleOffset;      // scale xy, offset xy per bind
 } vrm_expression_desc;
+
+// First-person annotations of a primitive (VRMC_vrm firstPerson), and the
+// avatar view modes that use them.
+enum {
+  VRM_FIRST_PERSON_BOTH = 0,
+  VRM_FIRST_PERSON_FIRST_ONLY = 1,
+  VRM_FIRST_PERSON_THIRD_ONLY = 2,
+  // Skinned: the first-person view drops triangles weighted to the head or
+  // below it. Not skinned: third person only when attached under the head.
+  // Needs the humanoid (vrm_avatar_set_humanoid) before the primitive.
+  VRM_FIRST_PERSON_AUTO = 3,
+};
+
+enum {
+  VRM_VIEW_ALL = 0,           // ignore annotations: draw everything (default)
+  VRM_VIEW_FIRST_PERSON = 1,  // the avatar is the camera's own body
+  VRM_VIEW_THIRD_PERSON = 2,
+};
+
+// Node constraints (VRMC_node_constraint 1.0).
+enum {
+  VRM_CONSTRAINT_ROLL = 0,
+  VRM_CONSTRAINT_AIM = 1,
+  VRM_CONSTRAINT_ROTATION = 2,
+};
+
+typedef struct vrm_constraint_desc {
+  uint32_t type;         // VRM_CONSTRAINT_*
+  uint32_t source;       // node
+  uint32_t destination;  // node
+  // Roll: 0 X, 1 Y, 2 Z. Aim: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z. Unused for rotation.
+  uint32_t axis;
+  float weight;
+} vrm_constraint_desc;
+
+// Look-at (VRMC_vrm lookAt).
+enum {
+  VRM_LOOK_AT_BONE = 0,        // rotates leftEye / rightEye
+  VRM_LOOK_AT_EXPRESSION = 1,  // drives lookUp / lookDown / lookLeft / lookRight
+};
+
+typedef struct vrm_look_at_desc {
+  uint32_t type;           // VRM_LOOK_AT_*
+  float offsetFromHeadBone[3];
+  float faceFront[3];      // (0, 0, 1) for VRM 1.0
+  // (inputMaxValue, outputScale) for horizontalInner, horizontalOuter,
+  // verticalDown, verticalUp.
+  float rangeMaps[8];
+  // Expression handles for lookUp, lookDown, lookLeft, lookRight (0 = none).
+  uint32_t expressions[4];
+} vrm_look_at_desc;
+
+// Look-at state view (vrm_avatar_look_at), degrees:
+//   [0] yaw, [1] pitch           input, used when [5] is 0
+//   [2..4] target xyz            world space, used when [5] is 1
+//   [5] use target               0 or 1
+//   [6] applied yaw, [7] applied pitch  output of the last frame
+#define VRM_LOOK_AT_FLOATS 8
+
+// Animation channels: humanoid bone rotations (normalized, as the pose
+// buffer), the normalized hips position, the look-at rotation (yaw from
+// Euler 'YXZ' y, pitch from x) and expression weights.
+enum {
+  VRM_CHANNEL_BONE = 0,  // + bone index (VRM_HUMAN_BONE_COUNT channels)
+  VRM_CHANNEL_HIPS_POSITION = VRM_HUMAN_BONE_COUNT,
+  VRM_CHANNEL_LOOK_AT = VRM_HUMAN_BONE_COUNT + 1,
+  VRM_CHANNEL_EXPRESSION = VRM_HUMAN_BONE_COUNT + 2,  // + clip expression index
+};
+
+enum {
+  VRM_INTERPOLATION_LINEAR = 0,
+  VRM_INTERPOLATION_STEP = 1,
+  VRM_INTERPOLATION_CUBICSPLINE = 2,
+};
+
+typedef struct vrm_track_desc {
+  uint32_t channel;        // VRM_CHANNEL_*
+  uint32_t interpolation;  // VRM_INTERPOLATION_*
+  uint32_t keyCount;
+  const float* times;      // ascending seconds
+  // Per key: 4 floats (quaternion) for rotations, 3 for the hips position, 1
+  // for expressions; three times that for cubic splines (in-tangent, value,
+  // out-tangent, as glTF stores them).
+  const float* values;
+} vrm_track_desc;
+
+typedef struct vrm_clip_desc {
+  uint32_t trackCount;
+  const vrm_track_desc* tracks;
+  // Rest hips height of the animation's rig: hips positions are scaled by
+  // the avatar's rest hips height over this (0 = no scaling).
+  float restHipsY;
+  // Expression channels the clip uses (bound to avatar expressions per action).
+  uint32_t expressionCount;
+  // Length in seconds (loops wrap at it); 0 = the end of the longest track.
+  float duration;
+} vrm_clip_desc;
+
+// Action state view (vrm_avatar_actions), per action:
+//   [0] time (s), [1] speed (0 = paused), [2] weight, [3] loop (1 repeat, 0 hold the end)
+//   [4] fade target weight, [5] fade rate (weight per second, 0 = no fade):
+//       the weight moves towards the target each frame, then the rate resets to 0
+#define VRM_ACTION_FLOATS 6
 
 // Version of the command protocol this build emits (protocol/commands.json).
 VRM_API uint32_t vrm_protocol_version(void);
@@ -291,6 +395,41 @@ VRM_API void vrm_world_set_spring_force(vrm_world* world, float x, float y, floa
 // sub-steps no longer than it. 0 (the default) steps once per frame, as
 // three-vrm does.
 VRM_API void vrm_world_set_spring_max_step(vrm_world* world, float maxStep);
+
+// Which primitives draw, by their first-person annotation (VRM_VIEW_*).
+VRM_API void vrm_avatar_set_view(vrm_world* world, uint32_t avatar, uint32_t view);
+
+// Node constraints, applied after the pose and look-at, before spring bones.
+// The rest state is the node transforms at the time of the call.
+VRM_API uint32_t vrm_avatar_add_constraint(vrm_world* world, uint32_t avatar, const vrm_constraint_desc* desc);
+// Live constraint weights, one per constraint in the order added. Writable.
+VRM_API float* vrm_avatar_constraint_weights(vrm_world* world, uint32_t avatar);
+VRM_API void vrm_avatar_set_constraints_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled);
+
+// Look-at. Needs the humanoid (and leftEye / rightEye for the bone type).
+// Returns 0 on invalid input.
+VRM_API uint32_t vrm_avatar_set_look_at(vrm_world* world, uint32_t avatar, const vrm_look_at_desc* desc);
+// The look-at state (VRM_LOOK_AT_FLOATS floats), writable.
+VRM_API float* vrm_avatar_look_at(vrm_world* world, uint32_t avatar);
+VRM_API void vrm_avatar_set_look_at_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled);
+
+// Animation clips are shared by every avatar in the world. Returns a clip
+// handle, or 0 on invalid input.
+VRM_API uint32_t vrm_world_add_clip(vrm_world* world, const vrm_clip_desc* desc);
+// Actions playing the clip stop affecting their avatars.
+VRM_API void vrm_world_remove_clip(vrm_world* world, uint32_t clip);
+VRM_API float vrm_world_clip_duration(vrm_world* world, uint32_t clip);
+// Plays a clip on an avatar. `expressionMap` maps each of the clip's
+// expression channels to an avatar expression handle (0 = unbound); it may
+// be null when the clip has none. Actions blend as three.js AnimationMixer
+// actions do, from the pose, expression weights and look-at the host set.
+// Returns an action handle (time 0, speed 1, weight 1, looping), or 0.
+VRM_API uint32_t vrm_avatar_add_action(vrm_world* world, uint32_t avatar, uint32_t clip, const uint32_t* expressionMap,
+                                       uint32_t expressionMapCount);
+VRM_API void vrm_avatar_remove_action(vrm_world* world, uint32_t avatar, uint32_t action);
+// Action states, VRM_ACTION_FLOATS per action handle (handle h at (h - 1) *
+// VRM_ACTION_FLOATS). Writable; time advances by dt * speed every frame.
+VRM_API float* vrm_avatar_actions(vrm_world* world, uint32_t avatar);
 
 // Advances the world by `dt` seconds and rebuilds the command stream for a
 // surface of `width` x `height` pixels. This is the single per-frame call.

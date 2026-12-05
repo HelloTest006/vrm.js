@@ -1,10 +1,11 @@
 // VRM.js side of the benchmark scenario. Same driver interface as
 // three-vrm.ts: `window.__runBench(options)`.
 //
-// Static, pose and springs modes are supported (full mode also needs
-// constraints and look-at: milestone M5). `renderCpuMs` is the single
-// per-frame call (core frame: pose, expressions, palette, morphs, draw list;
-// then command execution and submit); `totalCpuMs` adds writing the pose.
+// Every mode is supported. Outside full mode, constraints and look-at are
+// turned off to match the subset three-vrm runs. `renderCpuMs` is the single
+// per-frame call (core frame: pose, look-at, constraints, expressions,
+// springs, palette, morphs, draw list; then command execution and submit);
+// `totalCpuMs` adds writing the pose.
 import { protocol } from '@vrmjs/core';
 import { Engine, VRM } from '@vrmjs/vrm';
 import {
@@ -27,7 +28,6 @@ declare global {
 const log = document.querySelector<HTMLDivElement>('#log')!;
 
 async function runBench(options: BenchOptions): Promise<BenchResult> {
-  if (options.mode === 'full') throw new Error('VRM.js full mode needs constraints and look-at (milestone M5)');
   const canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
   const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
   const device = (engine.backend as unknown as { device: GPUDevice }).device;
@@ -45,6 +45,10 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     vrm.setPosition(x, 0, z);
     // Settle the springs at the grid position, not at the origin.
     vrm.springs.reset();
+    if (options.mode !== 'full') {
+      vrm.constraints.enabled = false;
+      if (vrm.lookAt) vrm.lookAt.enabled = false;
+    }
     avatars.push(vrm);
     log.textContent = `loading ${i + 1}/${options.avatars}`;
   }
@@ -62,7 +66,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
 
-  // The same motion as three-vrm.ts (minus look-at, which arrives in M5).
+  // The same motion as three-vrm.ts.
   const pose = emptyPose();
   const applyPose = (frame: number): void => {
     for (let i = 0; i < avatars.length; i++) {
@@ -79,6 +83,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
       humanoid.setEuler('rightUpperArm', 0, 0, pose.rightUpperArmZ);
       vrm.expressions.set('aa', pose.mouth);
       vrm.expressions.set('blink', pose.blink);
+      if (vrm.lookAt) vrm.lookAt.target = [x + pose.lookX, pose.lookY, z + 2];
     }
   };
 
@@ -146,7 +151,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
       colliders: 0,
       bones: Object.keys(avatars[0]?.humanoid?.bones ?? {}).length,
       expressions: avatars[0]?.expressions.names.length ?? 0,
-      constraints: 0,
+      constraints: avatars[0]?.constraints.count ?? 0,
     },
     updateMs: options.mode === 'static' ? null : summarize(cores),
     renderCpuMs: summarize(samples),

@@ -15,9 +15,9 @@ export interface BenchOptions {
   /**
    * - `static`: render only; no posing, expressions or simulation.
    * - `pose`: humanoid pose and expressions every frame, then render.
-   * - `springs`: pose, expressions and spring bones. No constraints or
-   *   look-at (VRM.js gains those in M5).
-   * - `full`: everything three-vrm's `vrm.update()` does (three-vrm only).
+   * - `springs`: pose, expressions and spring bones (no constraints or look-at).
+   * - `full`: everything three-vrm's `vrm.update()` does: pose, look-at at a
+   *   moving target, expressions, node constraints and spring bones.
    */
   mode: BenchMode;
 }

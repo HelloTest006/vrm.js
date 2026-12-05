@@ -33,6 +33,7 @@ export interface GltfNode {
   rotation?: number[];
   scale?: number[];
   weights?: number[];
+  extensions?: Record<string, unknown>;
 }
 
 export interface GltfPrimitive {
@@ -133,6 +134,12 @@ export interface GltfSampler {
   wrapT?: number;
 }
 
+export interface GltfAnimation {
+  name?: string;
+  channels: { sampler: number; target: { node?: number; path: string } }[];
+  samplers: { input: number; output: number; interpolation?: 'LINEAR' | 'STEP' | 'CUBICSPLINE' }[];
+}
+
 export interface Gltf {
   asset: { version: string };
   extensionsUsed?: string[];
@@ -149,5 +156,6 @@ export interface Gltf {
   textures?: GltfTexture[];
   images?: GltfImage[];
   samplers?: GltfSampler[];
+  animations?: GltfAnimation[];
   extensions?: Record<string, unknown>;
 }

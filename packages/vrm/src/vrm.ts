@@ -13,6 +13,11 @@ import {
   ExpressionGroup,
   ExpressionOverride,
   HUMAN_BONE_COUNT,
+  ConstraintType,
+  FirstPerson,
+  LookAtState,
+  LookAtType,
+  View,
   protocol,
   type World,
 } from '@vrmjs/core';
@@ -21,6 +26,7 @@ import {
   HUMAN_BONES,
   loadModel,
   type ExpressionOverrideMode,
+  type FirstPersonType,
   type HumanBoneName,
   type MaterialColorType,
   type ModelData,
@@ -30,8 +36,10 @@ import {
   type VrmMeta,
 } from '@vrmjs/loader';
 import type { Engine } from './engine.ts';
+import { playOn, type PlayOptions, type VRMAnimation, type VRMAnimationAction } from './animation.ts';
+import { CoreView, readSource, type VRMSource } from './view.ts';
 
-export type VRMSource = string | URL | ArrayBuffer | Uint8Array | Blob;
+export type { VRMSource } from './view.ts';
 
 export interface VRMLoadOptions {
   engine: Engine;
@@ -76,39 +84,10 @@ const COLOR_TYPE: Record<MaterialColorType, ColorBindType> = {
 const BONE_INDEX = new Map<string, number>(HUMAN_BONES.map((name, i) => [name, i]));
 const HIPS_POSITION = HUMAN_BONE_COUNT * 4;
 
-/**
- * Caches a zero-copy view into core memory, re-deriving it when the memory
- * grows (growth detaches the old buffer).
- */
-class CoreView {
-  #view: Float32Array | null = null;
-  readonly #memory: WebAssembly.Memory;
-  readonly #derive: () => Float32Array;
-
-  constructor(memory: WebAssembly.Memory, derive: () => Float32Array) {
-    this.#memory = memory;
-    this.#derive = derive;
-  }
-
-  get(): Float32Array {
-    if (this.#view === null || this.#view.buffer !== this.#memory.buffer) this.#view = this.#derive();
-    return this.#view;
-  }
-}
-
 function boneIndex(bone: HumanBoneName): number {
   const index = BONE_INDEX.get(bone);
   if (index === undefined) throw new Error(`VRM.js: unknown humanoid bone "${bone}"`);
   return index;
-}
-
-async function readSource(source: VRMSource, signal?: AbortSignal): Promise<Uint8Array> {
-  if (source instanceof Uint8Array) return source;
-  if (source instanceof ArrayBuffer) return new Uint8Array(source);
-  if (source instanceof Blob) return new Uint8Array(await source.arrayBuffer());
-  const response = await fetch(source, { signal });
-  if (!response.ok) throw new Error(`VRM.js: failed to fetch ${source} (${response.status})`);
-  return new Uint8Array(await response.arrayBuffer());
 }
 
 /**
@@ -365,6 +344,107 @@ export class VRMMaterials {
   }
 }
 
+/**
+ * Eye gaze (VRMC_vrm lookAt). Either follow a world-space target, or set
+ * yaw and pitch directly (degrees; positive yaw looks to the avatar's left,
+ * positive pitch looks down, as in three-vrm). Applied by the core each frame
+ * after the pose, rotating the eye bones or driving the look expressions.
+ */
+export class VRMLookAt {
+  readonly type: 'bone' | 'expression';
+  readonly #world: World;
+  readonly #avatar: number;
+  readonly #state: CoreView;
+  #enabled = true;
+
+  /** @internal */
+  constructor(world: World, avatar: number, type: 'bone' | 'expression', state: CoreView) {
+    this.#world = world;
+    this.#avatar = avatar;
+    this.type = type;
+    this.#state = state;
+  }
+
+  /** Degrees. Used while there is no target; animations blend over it. */
+  get yaw(): number {
+    return this.#state.get()[LookAtState.Yaw]!;
+  }
+  set yaw(value: number) {
+    this.#state.get()[LookAtState.Yaw] = value;
+  }
+
+  get pitch(): number {
+    return this.#state.get()[LookAtState.Pitch]!;
+  }
+  set pitch(value: number) {
+    this.#state.get()[LookAtState.Pitch] = value;
+  }
+
+  /** World-space point to look at every frame, or null to use yaw / pitch. */
+  get target(): [number, number, number] | null {
+    const s = this.#state.get();
+    if (s[LookAtState.UseTarget] === 0) return null;
+    return [s[LookAtState.Target]!, s[LookAtState.Target + 1]!, s[LookAtState.Target + 2]!];
+  }
+  set target(value: readonly [number, number, number] | null) {
+    const s = this.#state.get();
+    if (value) s.set(value, LookAtState.Target);
+    s[LookAtState.UseTarget] = value ? 1 : 0;
+  }
+
+  /** The yaw applied by the last frame (from the target, animations, or `yaw`). */
+  get appliedYaw(): number {
+    return this.#state.get()[LookAtState.AppliedYaw]!;
+  }
+
+  get appliedPitch(): number {
+    return this.#state.get()[LookAtState.AppliedPitch]!;
+  }
+
+  /** When false, the eyes (or look expressions) are left to the pose and expression weights. */
+  get enabled(): boolean {
+    return this.#enabled;
+  }
+  set enabled(value: boolean) {
+    this.#enabled = value;
+    this.#world.setLookAtEnabled(this.#avatar, value);
+  }
+}
+
+/** Node constraints (VRMC_node_constraint), applied by the core after the pose and look-at. */
+export class VRMConstraints {
+  readonly count: number;
+  readonly #world: World;
+  readonly #avatar: number;
+  readonly #weights: CoreView;
+  #enabled = true;
+
+  /** @internal */
+  constructor(world: World, avatar: number, count: number, weights: CoreView) {
+    this.#world = world;
+    this.#avatar = avatar;
+    this.count = count;
+    this.#weights = weights;
+  }
+
+  /** Live weights, one per constraint in file (node) order. Writable. */
+  get weights(): Float32Array {
+    return this.#weights.get();
+  }
+
+  get enabled(): boolean {
+    return this.#enabled;
+  }
+  set enabled(value: boolean) {
+    this.#enabled = value;
+    this.#world.setConstraintsEnabled(this.#avatar, value);
+  }
+}
+
+/** Which meshes an avatar draws, by their VRM first-person annotations. */
+export type VRMView = 'all' | 'firstPerson' | 'thirdPerson';
+const VIEW: Record<VRMView, View> = { all: View.All, firstPerson: View.FirstPerson, thirdPerson: View.ThirdPerson };
+
 export class VRM {
   readonly engine: Engine;
   /** VRM metadata, or null when the file is plain glTF. */
@@ -374,6 +454,9 @@ export class VRM {
   readonly expressions: VRMExpressions;
   readonly springs: VRMSpringBones;
   readonly materials: VRMMaterials;
+  /** Eye gaze, or null when the model has no lookAt settings. */
+  readonly lookAt: VRMLookAt | null;
+  readonly constraints: VRMConstraints;
   readonly nodeNames: readonly string[];
   /** Load-time notes about skipped or approximated content. */
   readonly warnings: readonly string[];
@@ -381,6 +464,10 @@ export class VRM {
   readonly handle: number;
   readonly #resources: Uploaded;
   readonly #nodeTrs: CoreView;
+  readonly #actionView: CoreView;
+  readonly #expressionHandles: Map<string, number>;
+  readonly #actions: VRMAnimationAction[] = [];
+  #view: VRMView = 'all';
   #disposed = false;
 
   private constructor(engine: Engine, model: ModelData, uploaded: Uploaded) {
@@ -416,6 +503,57 @@ export class VRM {
       ranges,
       new CoreView(memory, () => world.springParams(this.handle)),
     );
+    const lookAt = model.vrm?.lookAt;
+    this.lookAt =
+      lookAt && uploaded.lookAt
+        ? new VRMLookAt(world, this.handle, lookAt.type, new CoreView(memory, () => world.lookAtState(this.handle)))
+        : null;
+    this.constraints = new VRMConstraints(
+      world,
+      this.handle,
+      uploaded.constraints,
+      new CoreView(memory, () => world.constraintWeights(this.handle)),
+    );
+    this.#actionView = new CoreView(memory, () => world.actions(this.handle));
+    this.#expressionHandles = new Map(this.expressions.names.map((name, i) => [name, i + 1]));
+  }
+
+  /**
+   * Which meshes to draw: 'firstPerson' hides what the model marks as
+   * third-person only (and, for 'auto' meshes, the triangles skinned to the
+   * head), for a camera at the avatar's eyes; 'thirdPerson' hides
+   * first-person-only meshes; 'all' (the default) ignores the annotations.
+   */
+  get view(): VRMView {
+    return this.#view;
+  }
+  set view(value: VRMView) {
+    this.#view = value;
+    this.engine.world.setView(this.handle, VIEW[value]);
+  }
+
+  /**
+   * Plays an animation (see `VRMAnimation.load`) on this avatar. Actions blend
+   * over the pose, expression weights and look-at the application sets, so
+   * the humanoid and expression APIs keep working underneath.
+   */
+  play(animation: VRMAnimation, options: PlayOptions = {}): VRMAnimationAction {
+    // Actions that finished fading out free their slots first.
+    for (let i = this.#actions.length - 1; i >= 0; i--) {
+      const action = this.#actions[i]!;
+      if (action.finishedStopping) action.stop();
+      if (!action.active) this.#actions.splice(i, 1);
+    }
+    const { world } = this.engine;
+    const action = playOn(world, this.handle, animation, this.#expressionHandles, this.#actionView, options);
+    this.#actionView.invalidate();
+    this.#actions.push(action);
+    return action;
+  }
+
+  /** Actions started with `play` that have not been stopped. */
+  get actions(): readonly VRMAnimationAction[] {
+    return this.#actions.filter((a) => a.active);
   }
 
   /** Loads a .vrm (or .glb) file into `options.engine`'s world. */
@@ -479,6 +617,8 @@ interface Uploaded {
   materials: number[];
   textures: number[];
   samplers: number[];
+  lookAt: boolean;
+  constraints: number;
 }
 
 /** The texture slots of a material, in core slot order, with whether each holds colour (sRGB) data. */
@@ -504,6 +644,13 @@ function textureSlots(m: ModelMaterial, unlit: boolean): Array<[TextureSlot, Tex
 
 const OUTLINE_MODE = { none: OutlineMode.None, worldCoordinates: OutlineMode.World, screenCoordinates: OutlineMode.Screen } as const;
 const SHADING = { unlit: Shading.Unlit, mtoon: Shading.MToon, standard: Shading.Standard } as const;
+const FIRST_PERSON: Record<FirstPersonType, FirstPerson> = {
+  auto: FirstPerson.Auto,
+  both: FirstPerson.Both,
+  thirdPersonOnly: FirstPerson.ThirdOnly,
+  firstPersonOnly: FirstPerson.FirstOnly,
+};
+const CONSTRAINT = { roll: ConstraintType.Roll, aim: ConstraintType.Aim, rotation: ConstraintType.Rotation } as const;
 
 /** Creates the model's GPU resources and avatar in the world. */
 async function upload(world: World, backend: GpuBackend, model: ModelData, unlit: boolean, signal?: AbortSignal): Promise<Uploaded> {
@@ -613,6 +760,12 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
   });
   const avatar = world.createAvatar(parents, trs);
   const skins = model.skins.map((skin) => world.addSkin(avatar, skin.joints, skin.inverseBind));
+  // The humanoid comes first: 'auto' first-person primitives need its head.
+  if (model.vrm) {
+    const bones = new Int32Array(HUMAN_BONE_COUNT).fill(-1);
+    for (const [name, node] of Object.entries(model.vrm.humanBones)) bones[boneIndex(name as HumanBoneName)] = node;
+    world.setHumanoid(avatar, bones);
+  }
 
   for (const prim of model.primitives) {
     world.addPrimitive(avatar, {
@@ -628,16 +781,15 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
       morphTargetCount: prim.morphTargetCount,
       morphPositions: prim.morphPositions,
       morphNormals: prim.morphNormals,
+      firstPerson: model.vrm ? FIRST_PERSON[model.vrm.firstPerson.get(prim.node) ?? 'auto'] : FirstPerson.Both,
     });
   }
   model.nodes.forEach((node, index) => {
     node.morphWeights?.forEach((weight, target) => world.setMorphWeight(avatar, index, target, weight));
   });
 
+  let lookAt = false;
   if (model.vrm) {
-    const bones = new Int32Array(HUMAN_BONE_COUNT).fill(-1);
-    for (const [name, node] of Object.entries(model.vrm.humanBones)) bones[boneIndex(name as HumanBoneName)] = node;
-    world.setHumanoid(avatar, bones);
     for (const e of model.vrm.expressions) {
       world.addExpression(avatar, {
         group: GROUP[e.group],
@@ -650,6 +802,30 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
         uvBinds: e.textureTransformBinds.map((b) => ({ material: materials[b.material]!, scale: b.scale, offset: b.offset })),
       });
     }
+  }
+  if (model.vrm?.lookAt) {
+    const l = model.vrm.lookAt;
+    const names = model.vrm.expressions.map((e) => e.name);
+    const handle = (name: string): number => names.indexOf(name) + 1;
+    try {
+      world.setLookAt(avatar, {
+        type: l.type === 'expression' ? LookAtType.Expression : LookAtType.Bone,
+        offsetFromHeadBone: l.offsetFromHeadBone,
+        horizontalInner: l.rangeMapHorizontalInner,
+        horizontalOuter: l.rangeMapHorizontalOuter,
+        verticalDown: l.rangeMapVerticalDown,
+        verticalUp: l.rangeMapVerticalUp,
+        expressions: [handle('lookUp'), handle('lookDown'), handle('lookLeft'), handle('lookRight')],
+      });
+      lookAt = true;
+    } catch {
+      model.warnings.push('lookAt: the core rejected the settings; look-at is disabled');
+    }
+  }
+  let constraints = 0;
+  for (const c of model.constraints) {
+    world.addConstraint(avatar, { type: CONSTRAINT[c.type], source: c.source, destination: c.destination, axis: c.axis, weight: c.weight });
+    constraints++;
   }
   if (model.springBone) {
     const sb = model.springBone;
@@ -665,5 +841,5 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
       });
     }
   }
-  return { avatar, materials, textures: [...imageTextures.values()], samplers: [...samplers.values()] };
+  return { avatar, materials, textures: [...imageTextures.values()], samplers: [...samplers.values()], lookAt, constraints };
 }

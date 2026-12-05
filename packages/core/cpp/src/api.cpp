@@ -149,6 +149,47 @@ void vrm_world_set_spring_force(vrm_world* world, float x, float y, float z) {
 
 void vrm_world_set_spring_max_step(vrm_world* world, float maxStep) { world->impl.setSpringMaxStep(maxStep); }
 
+void vrm_avatar_set_view(vrm_world* world, uint32_t avatar, uint32_t view) { world->impl.setView(avatar, view); }
+
+uint32_t vrm_avatar_add_constraint(vrm_world* world, uint32_t avatar, const vrm_constraint_desc* desc) {
+  return desc ? world->impl.addConstraint(avatar, *desc) : 0;
+}
+
+float* vrm_avatar_constraint_weights(vrm_world* world, uint32_t avatar) {
+  return world->impl.constraintWeights(avatar);
+}
+
+void vrm_avatar_set_constraints_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled) {
+  world->impl.setConstraintsEnabled(avatar, enabled != 0);
+}
+
+uint32_t vrm_avatar_set_look_at(vrm_world* world, uint32_t avatar, const vrm_look_at_desc* desc) {
+  return desc && world->impl.setLookAt(avatar, *desc) ? 1 : 0;
+}
+
+float* vrm_avatar_look_at(vrm_world* world, uint32_t avatar) { return world->impl.lookAtState(avatar); }
+
+void vrm_avatar_set_look_at_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled) {
+  world->impl.setLookAtEnabled(avatar, enabled != 0);
+}
+
+uint32_t vrm_world_add_clip(vrm_world* world, const vrm_clip_desc* desc) { return desc ? world->impl.addClip(*desc) : 0; }
+
+void vrm_world_remove_clip(vrm_world* world, uint32_t clip) { world->impl.removeClip(clip); }
+
+float vrm_world_clip_duration(vrm_world* world, uint32_t clip) { return world->impl.clipDuration(clip); }
+
+uint32_t vrm_avatar_add_action(vrm_world* world, uint32_t avatar, uint32_t clip, const uint32_t* expressionMap,
+                               uint32_t expressionMapCount) {
+  return world->impl.addAction(avatar, clip, expressionMap, expressionMapCount);
+}
+
+void vrm_avatar_remove_action(vrm_world* world, uint32_t avatar, uint32_t action) {
+  world->impl.removeAction(avatar, action);
+}
+
+float* vrm_avatar_actions(vrm_world* world, uint32_t avatar) { return world->impl.actions(avatar); }
+
 void vrm_world_frame(vrm_world* world, float dt, uint32_t width, uint32_t height) {
   world->impl.frame(dt, width, height);
 }

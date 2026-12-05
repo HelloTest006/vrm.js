@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "generated/protocol.h"
@@ -796,6 +797,279 @@ void testSprings() {
     rig.world.setSpringForce(0, 0, 0);
   }
 }
+
+// Indexed draw counts of the last frame, in draw order.
+std::vector<uint32_t> drawCounts(const vrmjs::World& world) {
+  std::vector<uint32_t> counts;
+  const auto& cmds = world.commands();
+  const uint32_t* words = cmds.data();
+  for (uint32_t i = 0; i < cmds.size(); i += words[i] >> 16) {
+    if ((words[i] & 0xffffu) == Op::DrawIndexed) counts.push_back(words[i + 1]);
+  }
+  return counts;
+}
+
+vrmjs::math::Quat quatAt(const float* trs, uint32_t node) {
+  const float* q = trs + node * 10 + 3;
+  return {q[0], q[1], q[2], q[3]};
+}
+
+bool sameRotation(const vrmjs::math::Quat& a, const vrmjs::math::Quat& b, float eps = 1e-4f) {
+  return std::fabs(std::fabs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w) - 1) < eps;
+}
+
+void testRigMath() {
+  using namespace vrmjs::math;
+  const Quat a = axisAngle(0, 0, 1, 0), b = axisAngle(0, 0, 1, 1.0f);
+  CHECK(sameRotation(slerp(a, b, 0.5f), axisAngle(0, 0, 1, 0.5f)));
+  // The shortest path is taken even when the quaternions are on opposite hemispheres.
+  const Quat negB = {-b.x, -b.y, -b.z, -b.w};
+  CHECK(sameRotation(slerp(a, negB, 0.5f), axisAngle(0, 0, 1, 0.5f)));
+  const Quat q = fromEulerYXZ(0.3f, -0.7f, 0.2f);
+  const Vec3 e = eulerYXZ(q);
+  CHECK(near(e.x, 0.3f) && near(e.y, -0.7f) && near(e.z, 0.2f));
+  const Vec3 r = rotate(axisAngle(0, 1, 0, 1.5707963f), {1, 0, 0});
+  CHECK(near(r.x, 0) && near(r.z, -1));
+}
+
+void testConstraints() {
+  using namespace vrmjs::math;
+  vrmjs::World world;
+  // 0 root; 1 and 2 under it; 3 at (0, 0, 0) and 4 at (0, 0, 1) under it.
+  const int32_t parents[6] = {-1, 0, 0, 0, 0, 0};
+  float trs[60];
+  for (int n = 0; n < 6; ++n) std::memcpy(trs + n * 10, kIdentityTrs, sizeof kIdentityTrs);
+  trs[4 * 10 + 2] = 1;
+  const uint32_t avatar = world.createAvatar(6, parents, trs);
+
+  // Constraint 1 depends on node 5, which constraint 2 drives: 2 runs first.
+  vrm_constraint_desc follow{VRM_CONSTRAINT_ROTATION, 5, 2, 0, 1.0f};
+  vrm_constraint_desc half{VRM_CONSTRAINT_ROTATION, 1, 5, 0, 0.5f};
+  vrm_constraint_desc aim{VRM_CONSTRAINT_AIM, 4, 3, 0, 1.0f};  // +X towards node 4
+  vrm_constraint_desc roll{VRM_CONSTRAINT_ROLL, 1, 4, 1, 1.0f};
+  CHECK(world.addConstraint(avatar, follow) == 1);
+  CHECK(world.addConstraint(avatar, half) == 2);
+  CHECK(world.addConstraint(avatar, aim) == 3);
+  CHECK(world.addConstraint(avatar, roll) == 4);
+  vrm_constraint_desc bad{VRM_CONSTRAINT_AIM, 4, 3, 6, 1.0f};
+  CHECK(world.addConstraint(avatar, bad) == 0);
+  bad = {VRM_CONSTRAINT_ROTATION, 2, 2, 0, 1.0f};
+  CHECK(world.addConstraint(avatar, bad) == 0);
+
+  // Source: 90 degrees about Y, then 90 about X.
+  float* t = world.nodeTrs(avatar);
+  const Quat source = mul(axisAngle(0, 1, 0, 1.5707963f), axisAngle(1, 0, 0, 1.5707963f));
+  t[13] = source.x, t[14] = source.y, t[15] = source.z, t[16] = source.w;
+  world.frame(0, 10, 10);
+  const Quat halfway = slerp(Quat::identity(), source, 0.5f);
+  CHECK(sameRotation(quatAt(t, 5), halfway));
+  CHECK(sameRotation(quatAt(t, 2), halfway));  // in the same frame
+  // Roll about Y keeps only the twist: 90 degrees about Y.
+  CHECK(sameRotation(quatAt(t, 4), axisAngle(0, 1, 0, 1.5707963f)));
+  // Aim: node 3's +X points at node 4 (straight ahead, +Z).
+  const Vec3 x = rotate(quatAt(t, 3), {1, 0, 0});
+  CHECK(near(x.x, 0) && near(x.z, 1));
+
+  // Weights are live; disabled constraints leave the nodes alone.
+  world.constraintWeights(avatar)[1] = 0;
+  world.frame(0, 10, 10);
+  CHECK(sameRotation(quatAt(t, 2), Quat::identity()));
+  world.setConstraintsEnabled(avatar, false);
+  t[23] = 0.6f, t[26] = 0.8f;  // node 2 rotation
+  world.frame(0, 10, 10);
+  CHECK(near(t[23], 0.6f));
+}
+
+// hips at y = 1, head 0.5 above, eyes under the head.
+uint32_t makeHead(vrmjs::World& world) {
+  const int32_t parents[4] = {-1, 0, 1, 1};
+  float trs[40];
+  for (int n = 0; n < 4; ++n) std::memcpy(trs + n * 10, kIdentityTrs, sizeof kIdentityTrs);
+  trs[1] = 1, trs[11] = 0.5f, trs[20] = 0.03f, trs[30] = -0.03f;
+  const uint32_t avatar = world.createAvatar(4, parents, trs);
+  int32_t bones[VRM_HUMAN_BONE_COUNT];
+  for (int32_t& b : bones) b = -1;
+  bones[0] = 0, bones[5] = 1, bones[6] = 2, bones[7] = 3;
+  CHECK(world.setHumanoid(avatar, bones));
+  return avatar;
+}
+
+void testLookAt() {
+  using namespace vrmjs::math;
+  constexpr float kRad = 3.14159265f / 180.0f;
+  vrmjs::World world;
+  const uint32_t avatar = makeHead(world);
+  vrm_look_at_desc desc{};
+  desc.type = VRM_LOOK_AT_BONE;
+  desc.faceFront[2] = 1;
+  for (int i = 0; i < 8; i += 2) desc.rangeMaps[i] = 90, desc.rangeMaps[i + 1] = 10;
+  desc.rangeMaps[1] = 4;  // inner
+  CHECK(world.setLookAt(avatar, desc));
+  float* look = world.lookAtState(avatar);
+  look[0] = 45, look[1] = -45;  // left, and up
+  world.frame(0, 10, 10);
+  const float* t = world.nodeTrs(avatar);
+  // Left eye: outward (outer map, 5 degrees); right eye: inward (inner, 2).
+  CHECK(sameRotation(quatAt(t, 2), fromEulerYXZ(-5 * kRad, 5 * kRad, 0)));
+  CHECK(sameRotation(quatAt(t, 3), fromEulerYXZ(-5 * kRad, 2 * kRad, 0)));
+  CHECK(near(look[6], 45) && near(look[7], -45));
+
+  // A target ahead and to the avatar's left (+X), level with the head.
+  look[2] = 1, look[3] = 1.5f, look[4] = 1, look[5] = 1;
+  world.frame(0, 10, 10);
+  CHECK(near(look[6], 45, 1e-3f) && near(look[7], 0, 1e-3f));
+  // Disabled: the eyes follow the humanoid pose again.
+  world.setLookAtEnabled(avatar, false);
+  world.frame(0, 10, 10);
+  CHECK(sameRotation(quatAt(world.nodeTrs(avatar), 2), Quat::identity()));
+
+  // Expression type: drives the look expressions instead.
+  vrmjs::World world2;
+  const uint32_t avatar2 = makeHead(world2);
+  vrm_expression_desc e{};
+  e.group = VRM_EXPRESSION_GROUP_LOOKAT;
+  for (int i = 0; i < 4; ++i) CHECK(world2.addExpression(avatar2, e) == uint32_t(i + 1));
+  desc.type = VRM_LOOK_AT_EXPRESSION;
+  for (int i = 0; i < 8; i += 2) desc.rangeMaps[i] = 90, desc.rangeMaps[i + 1] = 1;
+  for (uint32_t i = 0; i < 4; ++i) desc.expressions[i] = i + 1;
+  CHECK(world2.setLookAt(avatar2, desc));
+  float* look2 = world2.lookAtState(avatar2);
+  look2[0] = -30, look2[1] = 45;  // right, down
+  world2.frame(0, 10, 10);
+  CHECK(near(world2.expressionInput(avatar2, 0), 0) && near(world2.expressionInput(avatar2, 1), 0.5f));
+  CHECK(near(world2.expressionInput(avatar2, 2), 0) && near(world2.expressionInput(avatar2, 3), 1.0f / 3));
+  CHECK(world2.expressionWeights(avatar2)[1] == 0);  // the host's weights are untouched
+  desc.rangeMaps[0] = 0;
+  CHECK(!world2.setLookAt(avatar2, desc));
+}
+
+void testAnimation() {
+  using namespace vrmjs::math;
+  vrmjs::World world;
+  const uint32_t avatar = makeHumanoid(world);
+  vrm_expression_desc e{};
+  CHECK(world.addExpression(avatar, e) == 1);
+
+  // Spine: identity to 90 degrees about Z over one second. Hips: a constant
+  // position from a rig twice as tall. Expression: a step from 0 to 1 at 0.5.
+  const float h = std::sqrt(0.5f);
+  const float spineTimes[2] = {0, 1};
+  const float spineValues[8] = {0, 0, 0, 1, 0, 0, h, h};
+  const float hipsTimes[1] = {0};
+  const float hipsValues[3] = {0.2f, 2, 0};
+  const float exprTimes[2] = {0, 0.5f};
+  const float exprValues[2] = {0, 1};
+  vrm_track_desc tracks[3] = {
+      {VRM_CHANNEL_BONE + 1, VRM_INTERPOLATION_LINEAR, 2, spineTimes, spineValues},
+      {VRM_CHANNEL_HIPS_POSITION, VRM_INTERPOLATION_LINEAR, 1, hipsTimes, hipsValues},
+      {VRM_CHANNEL_EXPRESSION + 0, VRM_INTERPOLATION_STEP, 2, exprTimes, exprValues},
+  };
+  vrm_clip_desc clip{3, tracks, 2.0f, 1, 0};
+  const uint32_t handle = world.addClip(clip);
+  CHECK(handle == 1 && near(world.clipDuration(handle), 1));
+  const uint32_t map[1] = {1};
+  const uint32_t action = world.addAction(avatar, handle, map, 1);
+  CHECK(action == 1);
+  float* state = world.actions(avatar);
+  CHECK(state[0] == 0 && state[1] == 1 && state[2] == 1 && state[3] == 1 && state[5] == 0);
+
+  world.frame(0.5f, 10, 10);
+  CHECK(near(state[0], 0.5f));
+  CHECK(sameRotation(quatAt(world.nodeTrs(avatar), 2), axisAngle(0, 0, 1, 0.7853982f)));
+  CHECK(near(world.nodeWorld(avatar, 1).m[12], 0.1f) && near(world.nodeWorld(avatar, 1).m[13], 1));
+  CHECK(near(world.expressionInput(avatar, 0), 1));
+  CHECK(world.pose(avatar)[4 + 3] == 1);  // the host's pose is untouched
+
+  // Half weight blends halfway back to the host's pose.
+  state[2] = 0.5f;
+  world.frame(0, 10, 10);
+  CHECK(sameRotation(quatAt(world.nodeTrs(avatar), 2), axisAngle(0, 0, 1, 0.3926991f)));
+
+  // Fades move the weight at a fixed rate, then stop.
+  state[4] = 1, state[5] = 2;
+  world.frame(0.125f, 10, 10);
+  CHECK(near(state[2], 0.75f) && state[5] == 2);
+  world.frame(0.25f, 10, 10);
+  CHECK(state[2] == 1 && state[5] == 0);
+  state[0] = 0.5f;
+
+  // Looping wraps; holding clamps at the end.
+  state[2] = 1;
+  world.frame(0.75f, 10, 10);
+  CHECK(near(state[0], 0.25f));
+  state[3] = 0;
+  world.frame(5, 10, 10);
+  CHECK(near(state[0], 1));
+  CHECK(sameRotation(quatAt(world.nodeTrs(avatar), 2), axisAngle(0, 0, 1, 1.5707963f)));
+
+  // Cubic spline with zero tangents: halfway is the average.
+  const float cubic[24] = {0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,  //
+                           0, 0, 0, 0, 0, 0, h, h, 0, 0, 0, 0};
+  vrm_track_desc cubicTrack{VRM_CHANNEL_BONE + 1, VRM_INTERPOLATION_CUBICSPLINE, 2, spineTimes, cubic};
+  vrm_clip_desc cubicClip{1, &cubicTrack, 0, 0, 0};
+  const uint32_t cubicHandle = world.addClip(cubicClip);
+  world.removeAction(avatar, action);
+  CHECK(world.addAction(avatar, cubicHandle, nullptr, 0) == 1);
+  state = world.actions(avatar);
+  state[0] = 0.5f, state[1] = 0;
+  world.frame(0.1f, 10, 10);
+  CHECK(near(state[0], 0.5f));
+  CHECK(sameRotation(quatAt(world.nodeTrs(avatar), 2), axisAngle(0, 0, 1, 0.7853982f), 1e-3f));
+
+  // Removing the clip stops the action: back to the host's pose.
+  world.removeClip(cubicHandle);
+  world.frame(0, 10, 10);
+  CHECK(sameRotation(quatAt(world.nodeTrs(avatar), 2), Quat::identity()));
+
+  // Invalid clips are rejected.
+  const float backwards[2] = {1, 0};
+  vrm_track_desc badTrack{VRM_CHANNEL_BONE, VRM_INTERPOLATION_LINEAR, 2, backwards, spineValues};
+  vrm_clip_desc bad{1, &badTrack, 0, 0, 0};
+  CHECK(world.addClip(bad) == 0);
+  badTrack = {VRM_CHANNEL_EXPRESSION + 1, VRM_INTERPOLATION_LINEAR, 2, spineTimes, spineValues};
+  bad = {1, &badTrack, 0, 1, 0};
+  CHECK(world.addClip(bad) == 0);
+}
+
+void testFirstPerson() {
+  vrmjs::World world;
+  const uint32_t avatar = makeHead(world);
+  const uint32_t joints[2] = {0, 1};  // hips, head
+  const uint32_t skin = world.addSkin(avatar, 2, joints, nullptr);
+  const float positions[12] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0};
+  const uint16_t jointIdx[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+  const float weights[16] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0.5f, 0.5f, 0, 0};  // vertex 3 uses the head
+  const uint16_t indices[6] = {0, 1, 2, 1, 3, 2};
+  vrm_primitive_desc desc{};
+  desc.skin = skin;
+  desc.vertexCount = 4;
+  desc.positions = positions;
+  desc.joints = jointIdx;
+  desc.weights = weights;
+  desc.indexCount = 6;
+  desc.indices = indices;
+  desc.indexSize = 2;
+  desc.firstPerson = VRM_FIRST_PERSON_AUTO;
+  CHECK(world.addPrimitive(avatar, desc) == 1);
+  desc.firstPerson = VRM_FIRST_PERSON_FIRST_ONLY;
+  CHECK(world.addPrimitive(avatar, desc) == 2);
+  desc.skin = 0;
+  desc.node = 2;  // an eye, under the head
+  desc.firstPerson = VRM_FIRST_PERSON_AUTO;
+  CHECK(world.addPrimitive(avatar, desc) == 3);
+  desc.firstPerson = 9;
+  CHECK(world.addPrimitive(avatar, desc) == 0);
+
+  world.frame(0, 10, 10);
+  CHECK((drawCounts(world) == std::vector<uint32_t>{6, 6, 6}));
+  CHECK(world.setView(avatar, VRM_VIEW_FIRST_PERSON));
+  world.frame(0, 10, 10);
+  CHECK((drawCounts(world) == std::vector<uint32_t>{3, 6}));  // headless, first-person only
+  world.setView(avatar, VRM_VIEW_THIRD_PERSON);
+  world.frame(0, 10, 10);
+  CHECK((drawCounts(world) == std::vector<uint32_t>{6, 6}));  // full, eye mesh
+  CHECK(!world.setView(avatar, 7));
+}
 }  // namespace
 
 int main() {
@@ -810,6 +1084,11 @@ int main() {
   testMaterials();
   testRemoval();
   testSprings();
+  testRigMath();
+  testConstraints();
+  testLookAt();
+  testAnimation();
+  testFirstPerson();
   if (failures == 0) std::printf("test_world: all checks passed\n");
   return failures == 0 ? 0 : 1;
 }
