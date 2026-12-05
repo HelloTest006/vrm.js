@@ -35,6 +35,13 @@ interface CoreExports {
   vrm_avatar_set_humanoid_enabled(world: number, avatar: number, enabled: number): void;
   vrm_avatar_add_expression(world: number, avatar: number, desc: number): number;
   vrm_avatar_expression_weights(world: number, avatar: number): number;
+  vrm_avatar_add_spring_collider(world: number, avatar: number, desc: number): number;
+  vrm_avatar_add_spring(world: number, avatar: number, desc: number): number;
+  vrm_avatar_spring_params(world: number, avatar: number): number;
+  vrm_avatar_reset_springs(world: number, avatar: number): void;
+  vrm_avatar_set_springs_enabled(world: number, avatar: number, enabled: number): void;
+  vrm_world_set_spring_force(world: number, x: number, y: number, z: number): void;
+  vrm_world_set_spring_max_step(world: number, maxStep: number): void;
   vrm_avatar_set_transform(world: number, avatar: number, matrix: number): void;
   vrm_avatar_add_skin(world: number, avatar: number, jointCount: number, joints: number, inverseBind: number): number;
   vrm_avatar_add_primitive(world: number, avatar: number, desc: number): number;
@@ -200,6 +207,44 @@ export type ExpressionOverride = (typeof ExpressionOverride)[keyof typeof Expres
 export const ColorBindType = { Color: 0, Emission: 1, Shade: 2, Matcap: 3, Rim: 4, Outline: 5 } as const;
 export type ColorBindType = (typeof ColorBindType)[keyof typeof ColorBindType];
 
+export const ColliderShape = { Sphere: 0, Capsule: 1, Plane: 2 } as const;
+export type ColliderShape = (typeof ColliderShape)[keyof typeof ColliderShape];
+
+/** Floats per joint in the spring parameter view. */
+export const SPRING_PARAM_FLOATS = 8;
+/** Offsets within one joint's parameters. */
+export const SpringParam = { HitRadius: 0, Stiffness: 1, GravityPower: 2, DragForce: 3, GravityDir: 4 } as const;
+
+export interface SpringColliderDesc {
+  node: number;
+  shape: ColliderShape;
+  offset: readonly [number, number, number];
+  /** Sphere and capsule. */
+  radius?: number;
+  /** Capsule tail (node space) or plane normal. */
+  tail?: readonly [number, number, number];
+  /** Sphere and capsule: keep joints inside. */
+  inside?: boolean;
+}
+
+export interface SpringJointDesc {
+  node: number;
+  hitRadius: number;
+  stiffness: number;
+  gravityPower: number;
+  gravityDir: readonly [number, number, number];
+  dragForce: number;
+}
+
+export interface SpringDesc {
+  /** At least two; every joint but the last is simulated. */
+  joints: readonly SpringJointDesc[];
+  /** Collider handles from `addSpringCollider`, collider groups expanded. */
+  colliders: readonly number[];
+  /** Node whose space the spring is simulated in, or -1. */
+  center: number;
+}
+
 export interface ExpressionDesc {
   group: ExpressionGroup;
   isBinary: boolean;
@@ -235,7 +280,7 @@ export class World {
   /** Persistent 64-byte block for per-frame parameters, so frames never allocate. */
   #params = 0;
   /** Sizes of each live avatar's zero-copy views. */
-  readonly #avatars = new Map<number, { nodes: number; expressions: number }>();
+  readonly #avatars = new Map<number, { nodes: number; expressions: number; springJoints: number }>();
 
   /** @internal Use `Core.createWorld()`. */
   constructor(core: Core, exports: unknown, handle: number) {
@@ -334,7 +379,7 @@ export class World {
         this.#scratch.copy(trs),
       );
       this.#check(handle, 'avatar (invalid node hierarchy)');
-      this.#avatars.set(handle, { nodes: parents.length, expressions: 0 });
+      this.#avatars.set(handle, { nodes: parents.length, expressions: 0, springJoints: 0 });
       return handle;
     } finally {
       this.#scratch.free();
@@ -421,7 +466,7 @@ export class World {
     this.#exports.vrm_avatar_destroy(this.#live(), avatar);
   }
 
-  #info(avatar: number): { nodes: number; expressions: number } {
+  #info(avatar: number): { nodes: number; expressions: number; springJoints: number } {
     const info = this.#avatars.get(avatar);
     if (!info) throw new Error(`VRM.js: no avatar ${avatar}`);
     return info;
@@ -506,6 +551,83 @@ export class World {
     if (expressions === 0) return new Float32Array(0);
     const ptr = this.#exports.vrm_avatar_expression_weights(this.#live(), avatar) >>> 0;
     return new Float32Array(this.core.memory.buffer, ptr, expressions);
+  }
+
+  addSpringCollider(avatar: number, desc: SpringColliderDesc): number {
+    this.#info(avatar);
+    const tail = desc.tail ?? [0, 0, 0];
+    try {
+      const ptr = this.#scratch.words([
+        ['u', desc.node],
+        ['u', desc.shape],
+        ['f', desc.offset[0]],
+        ['f', desc.offset[1]],
+        ['f', desc.offset[2]],
+        ['f', desc.radius ?? 0],
+        ['f', tail[0]],
+        ['f', tail[1]],
+        ['f', tail[2]],
+        ['u', desc.inside ? 1 : 0],
+      ]);
+      return this.#check(this.#exports.vrm_avatar_add_spring_collider(this.#live(), avatar, ptr), 'spring collider');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Adds a spring; its simulated joints (all but the last) append to the parameter view. */
+  addSpring(avatar: number, desc: SpringDesc): number {
+    const info = this.#info(avatar);
+    const n = desc.joints.length;
+    const nodes = new Uint32Array(n);
+    const params = new Float32Array(n * SPRING_PARAM_FLOATS);
+    desc.joints.forEach((j, i) => {
+      nodes[i] = j.node;
+      params.set([j.hitRadius, j.stiffness, j.gravityPower, j.dragForce, ...j.gravityDir, 0], i * SPRING_PARAM_FLOATS);
+    });
+    try {
+      const s = this.#scratch;
+      const ptr = s.words([
+        ['u', n],
+        ['u', s.copy(nodes)],
+        ['u', s.copy(params)],
+        ['u', desc.colliders.length],
+        ['u', s.copy(new Uint32Array(desc.colliders))],
+        ['i', desc.center],
+      ]);
+      const handle = this.#check(this.#exports.vrm_avatar_add_spring(this.#live(), avatar, ptr), 'spring');
+      info.springJoints += n - 1;
+      return handle;
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Zero-copy view of the live spring joint parameters (SPRING_PARAM_FLOATS per simulated joint). */
+  springParams(avatar: number): Float32Array {
+    const { springJoints } = this.#info(avatar);
+    if (springJoints === 0) return new Float32Array(0);
+    const ptr = this.#exports.vrm_avatar_spring_params(this.#live(), avatar) >>> 0;
+    return new Float32Array(this.core.memory.buffer, ptr, springJoints * SPRING_PARAM_FLOATS);
+  }
+
+  /** Settles every spring joint against the next frame's pose (after a teleport). */
+  resetSprings(avatar: number): void {
+    this.#exports.vrm_avatar_reset_springs(this.#live(), avatar);
+  }
+
+  setSpringsEnabled(avatar: number, enabled: boolean): void {
+    this.#exports.vrm_avatar_set_springs_enabled(this.#live(), avatar, enabled ? 1 : 0);
+  }
+
+  /** A force on every spring joint, like gravity: wind. */
+  setSpringForce(x: number, y: number, z: number): void {
+    this.#exports.vrm_world_set_spring_force(this.#live(), x, y, z);
+  }
+
+  /** Longest simulation step in seconds; longer frames are sub-stepped. 0 disables sub-stepping. */
+  setSpringMaxStep(seconds: number): void {
+    this.#exports.vrm_world_set_spring_max_step(this.#live(), seconds);
   }
 
   /** Steps the world by `dt` seconds and rebuilds its command stream. */

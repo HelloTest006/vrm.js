@@ -15,6 +15,7 @@ const canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
 const status = document.querySelector<HTMLDivElement>('#status')!;
 const picker = document.querySelector<HTMLSelectElement>('#model')!;
 const animate = document.querySelector<HTMLInputElement>('#animate')!;
+const wind = document.querySelector<HTMLInputElement>('#wind')!;
 const expressionPicker = document.querySelector<HTMLSelectElement>('#expression')!;
 const params = new URLSearchParams(location.search);
 
@@ -68,6 +69,9 @@ function installOrbitControls(engine: Engine): void {
 let clock = 0;
 
 function idle(dt: number): void {
+  // Gusty wind from the avatar's left, in gravity units.
+  const gust = wind.checked ? 0.6 + 0.4 * Math.sin(clock * 1.7) * Math.sin(clock * 0.6) : 0;
+  window.engine!.wind = [gust, 0, gust * 0.3];
   const vrm = loaded;
   if (!vrm?.humanoid) return;
   const h = vrm.humanoid;
@@ -75,8 +79,9 @@ function idle(dt: number): void {
   const moving = animate.checked && !params.has('paused');
   if (!moving) {
     h.resetPose();
-  } else {
-    clock += dt;
+  }
+  clock += dt;
+  if (moving) {
     const t = clock;
     h.setEuler('leftUpperArm', 0, 0, -1.2 + Math.sin(t * 1.3) * 0.05);
     h.setEuler('rightUpperArm', 0, 0, 1.2 - Math.sin(t * 1.3) * 0.05);

@@ -48,6 +48,15 @@ const POSED_VIEWS = {
   'emote-posed': { ...VIEWS.face, pose: { ...POSE, expressions: EXPRESSIONS } },
 };
 
+// Spring bones against three-vrm: the same swinging, turning motion on both
+// sides, simulated at a fixed step, rendered mid-swing.
+const SPRING_RUN = { frames: 50, dt: 1 / 60 };
+const SPRING_VIEWS = {
+  springs: { ...VIEWS.full, springs: SPRING_RUN },
+  'springs-back': { ...VIEWS.back, springs: SPRING_RUN },
+  'springs-posed': { ...VIEWS.full, pose: POSE, springs: { frames: 90, dt: 1 / 60 } },
+};
+
 // On the reference machine both renderers agree to the pixel (IoU >= 0.9999,
 // mean colour diff < 0.01). The margins allow for rasterization and
 // filtering differences between GPU vendors, not for real regressions.
@@ -72,7 +81,7 @@ console.log(`browser: ${channel} ${browser.version()}${headed ? '' : ' (headless
 let failed = false;
 try {
   for (const model of MODELS) {
-    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS })) {
+    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS })) {
       // A fresh page per comparison, so each starts from a clean GPU device.
       const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
       const errors = watchErrors(page);

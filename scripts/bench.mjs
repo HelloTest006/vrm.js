@@ -5,11 +5,12 @@
 // Modes (see BenchOptions in bench/src/scenario.ts):
 //   full   (default) pose, emote and simulate (three-vrm's vrm.update()); three-vrm only until M3.
 //   pose   normalized pose + expressions, then render; compares both implementations.
+//   springs pose + expressions + spring bones; compares both implementations.
 //   static render only; compares both implementations. `--static` is short for `--mode static`.
 //
 // Defaults to a single avatar. Multi-avatar runs are opt-in (pnpm bench:multi)
 // because loading many full avatars is slow and memory-heavy.
-// Writes bench/results/{three-vrm-baseline,pose,static}[-multi].json.
+// Writes bench/results/{three-vrm-baseline,pose,springs,static}[-multi].json.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +29,7 @@ const option = (name, fallback) => {
 const headed = args.includes('--headed');
 const render = !args.includes('--no-render');
 const mode = args.includes('--static') ? 'static' : option('mode', 'full');
-if (!['full', 'pose', 'static'].includes(mode)) throw new Error(`unknown mode "${mode}"`);
+if (!['full', 'pose', 'springs', 'static'].includes(mode)) throw new Error(`unknown mode "${mode}"`);
 const impls = option('impl', mode === 'full' ? 'three-vrm' : 'three-vrm,vrmjs').split(',');
 const avatarCounts = option('avatars', '1').split(',').map(Number);
 const frames = Number(option('frames', '600'));
@@ -38,7 +39,7 @@ const modelFile = option('model', 'VRM1_Constraint_Twist_Sample.vrm');
 const PAGES = { 'three-vrm': 'three-vrm.html', vrmjs: 'vrmjs.html' };
 for (const impl of impls) {
   if (!PAGES[impl]) throw new Error(`unknown implementation "${impl}" (known: ${Object.keys(PAGES).join(', ')})`);
-  if (impl === 'vrmjs' && mode === 'full') throw new Error('VRM.js full mode needs spring bones and constraints (M3); use --mode pose');
+  if (impl === 'vrmjs' && mode === 'full') throw new Error('VRM.js full mode needs constraints and look-at (M5); use --mode springs');
 }
 if (!existsSync(join(benchDir, 'public/models', modelFile))) {
   console.error(`Missing bench/public/models/${modelFile}. Run: pnpm bench:fetch`);
@@ -104,7 +105,7 @@ const report = {
   runs: runs.map(({ gpu, model, ...rest }) => rest),
 };
 const multi = avatarCounts.some((n) => n > 1);
-const outName = { full: 'three-vrm-baseline', pose: 'pose', static: 'static' }[mode];
+const outName = { full: 'three-vrm-baseline', pose: 'pose', springs: 'springs', static: 'static' }[mode];
 const outPath = join(benchDir, `results/${outName}${multi ? '-multi' : ''}.json`);
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n');

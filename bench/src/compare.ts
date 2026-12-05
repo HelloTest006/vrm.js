@@ -14,6 +14,11 @@
 // bones, constraints or look-at, which VRM.js does not have yet). Materials
 // are swapped to unlit after the expression update so colour binds carry
 // over; texture transform binds act on the (shared) texture objects.
+//
+// With `springs`, both sides run the same motion for a number of fixed-step
+// frames before rendering, and three-vrm also runs
+// springBoneManager.update(dt). Both settle the springs against the first
+// frame's pose (VRM.js does this on its first frame; three-vrm via reset()).
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, type VRM as ThreeVRM, type VRMHumanBoneName } from '@pixiv/three-vrm';
@@ -33,12 +38,41 @@ export interface PoseSpec {
   expressions?: Record<string, number>;
 }
 
+export interface SpringRun {
+  /** Frames simulated before rendering. */
+  frames: number;
+  /** Fixed step in seconds. */
+  dt: number;
+}
+
 export interface CompareOptions {
   model: string;
   width: number;
   height: number;
   camera: CompareCamera;
   pose?: PoseSpec;
+  /** Simulate spring bones under a swinging, turning motion (on top of `pose`). */
+  springs?: SpringRun;
+}
+
+/**
+ * The pose for `frame`: the static pose eased in over 0.4 s, plus a hips
+ * swing and turn that throws hair and skirts around.
+ */
+function poseAt(options: CompareOptions, frame: number): PoseSpec {
+  const base = options.pose ?? {};
+  if (!options.springs) return base;
+  const t = frame * options.springs.dt;
+  const ramp = Math.min(1, t / 0.4);
+  const bones: NonNullable<PoseSpec['bones']> = {};
+  for (const [bone, [x, y, z]] of Object.entries(base.bones ?? {})) bones[bone as HumanBoneName] = [x * ramp, y * ramp, z * ramp];
+  bones.hips = [0, 0.7 * Math.sin(t * 5), 0.1 * Math.sin(t * 3)];
+  const offset = base.hipsOffset ?? [0, 0, 0];
+  return {
+    bones,
+    hipsOffset: [offset[0] * ramp + 0.12 * Math.sin(t * 7), offset[1] * ramp + 0.04 * Math.abs(Math.sin(t * 7)), offset[2] * ramp],
+    expressions: base.expressions,
+  };
 }
 
 export interface CompareResult {
@@ -58,6 +92,7 @@ export interface CompareResult {
 declare global {
   interface Window {
     __compare?: (options: CompareOptions) => Promise<CompareResult>;
+    __springTrace?: (options: CompareOptions) => Promise<Array<{ frame: number; maxDeg: number; node: string }>>;
   }
 }
 
@@ -98,8 +133,8 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
   engine.background = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, 1];
   engine.camera = { ...options.camera, near: NEAR, far: FAR };
   const vrm = await VRM.load(options.model, { engine });
-  const pose = options.pose;
-  if (pose) {
+  const device = (engine.backend as unknown as { device: GPUDevice }).device;
+  const apply = (pose: PoseSpec): void => {
     for (const [bone, [x, y, z]] of Object.entries(pose.bones ?? {})) vrm.humanoid!.setEuler(bone as HumanBoneName, x, y, z);
     const rest = vrm.humanoid!.restHipsPosition;
     const offset = pose.hipsOffset ?? [0, 0, 0];
@@ -108,11 +143,23 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
       if (!vrm.expressions.has(name)) throw new Error(`model has no expression "${name}"`);
       vrm.expressions.set(name, weight);
     }
-  }
-  // Two frames: the first uploads resources; read back the second in the
-  // same task, before the browser presents and clears the WebGPU canvas.
+  };
+  // The first frame uploads resources.
   engine.renderFrame(0);
-  await (engine.backend as unknown as { device: GPUDevice }).device.queue.onSubmittedWorkDone();
+  await device.queue.onSubmittedWorkDone();
+  if (options.springs) {
+    vrm.springs.reset();
+    for (let f = 0; f < options.springs.frames; f++) {
+      apply(poseAt(options, f));
+      engine.renderFrame(options.springs.dt);
+      if (f % 30 === 29) await device.queue.onSubmittedWorkDone();
+    }
+    await device.queue.onSubmittedWorkDone();
+  } else if (options.pose) {
+    apply(options.pose);
+  }
+  // Read back in the same task as the render, before the browser presents
+  // and clears the WebGPU canvas. dt = 0 leaves the springs where they are.
   engine.renderFrame(0);
   const pixels = pixelsOf(canvas);
   return { pixels, warnings: vrm.warnings };
@@ -128,9 +175,26 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
   // the same sRGB value.
   scene.background = new THREE.Color().setRGB(BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, THREE.SRGBColorSpace);
   const loader = new GLTFLoader();
-  if (options.pose) loader.register((parser) => new VRMLoaderPlugin(parser));
+  const useVrm = options.pose !== undefined || options.springs !== undefined;
+  if (useVrm) loader.register((parser) => new VRMLoaderPlugin(parser));
   const gltf = await loader.loadAsync(options.model);
-  if (options.pose) applyThreePose(gltf.userData.vrm as ThreeVRM, options.pose);
+  if (useVrm) {
+    const vrm = gltf.userData.vrm as ThreeVRM;
+    const restHips = vrm.humanoid.getNormalizedBoneNode('hips')!.position.clone();
+    if (options.springs) {
+      const springs = vrm.springBoneManager!;
+      for (let f = 0; f < options.springs.frames; f++) {
+        applyThreePose(vrm, poseAt(options, f), restHips);
+        if (f === 0) {
+          gltf.scene.updateMatrixWorld(true);
+          springs.reset();
+        }
+        springs.update(options.springs.dt);
+      }
+    } else {
+      applyThreePose(vrm, options.pose!, restHips);
+    }
+  }
   gltf.scene.traverse((object) => {
     object.frustumCulled = false;
     const mesh = object as THREE.Mesh;
@@ -160,13 +224,13 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
   return pixelsOf(canvas);
 }
 
-function applyThreePose(vrm: ThreeVRM, pose: PoseSpec): void {
+function applyThreePose(vrm: ThreeVRM, pose: PoseSpec, restHips: THREE.Vector3): void {
   for (const [bone, [x, y, z]] of Object.entries(pose.bones ?? {})) {
     const node = vrm.humanoid.getNormalizedBoneNode(bone as VRMHumanBoneName);
     if (!node) throw new Error(`three-vrm: model has no bone "${bone}"`);
     node.rotation.set(x, y, z, 'XYZ');
   }
-  if (pose.hipsOffset) vrm.humanoid.getNormalizedBoneNode('hips')!.position.add(new THREE.Vector3(...pose.hipsOffset));
+  vrm.humanoid.getNormalizedBoneNode('hips')!.position.copy(restHips).add(new THREE.Vector3(...(pose.hipsOffset ?? [0, 0, 0])));
   for (const [name, weight] of Object.entries(pose.expressions ?? {})) vrm.expressionManager!.setValue(name, weight);
   vrm.humanoid.update();
   vrm.expressionManager!.update();
@@ -227,4 +291,57 @@ async function compare(options: CompareOptions): Promise<CompareResult> {
   return result;
 }
 
+/**
+ * Diagnostic: steps both implementations side by side (no rendering on the
+ * three.js side) and reports, per frame, the largest angle in degrees between
+ * corresponding spring joint rotations, and which joint it was.
+ */
+async function springTrace(options: CompareOptions): Promise<Array<{ frame: number; maxDeg: number; node: string }>> {
+  const canvas = document.querySelector<HTMLCanvasElement>('#ours')!;
+  sizeCanvas(canvas, 64, 64);
+  const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
+  const ours = await VRM.load(options.model, { engine });
+  const loader = new GLTFLoader();
+  loader.register((parser) => new VRMLoaderPlugin(parser));
+  const gltf = await loader.loadAsync(options.model);
+  const theirs = gltf.userData.vrm as ThreeVRM;
+  const nodes = (await gltf.parser.getDependencies('node')) as THREE.Object3D[];
+  const restHips = theirs.humanoid.getNormalizedBoneNode('hips')!.position.clone();
+  const jointNodes = new Set<number>();
+  for (const joint of theirs.springBoneManager!.joints) jointNodes.add(nodes.indexOf(joint.bone));
+
+  engine.renderFrame(0);
+  ours.springs.reset();
+  const run = options.springs!;
+  const out: Array<{ frame: number; maxDeg: number; node: string }> = [];
+  for (let f = 0; f < run.frames; f++) {
+    const pose = poseAt(options, f);
+    for (const [bone, [x, y, z]] of Object.entries(pose.bones ?? {})) ours.humanoid!.setEuler(bone as HumanBoneName, x, y, z);
+    const rest = ours.humanoid!.restHipsPosition;
+    const o = pose.hipsOffset ?? [0, 0, 0];
+    ours.humanoid!.setHipsPosition(rest[0] + o[0], rest[1] + o[1], rest[2] + o[2]);
+    engine.renderFrame(run.dt);
+    applyThreePose(theirs, pose, restHips);
+    if (f === 0) {
+      gltf.scene.updateMatrixWorld(true);
+      theirs.springBoneManager!.reset();
+    }
+    theirs.springBoneManager!.update(run.dt);
+
+    const trs = ours.nodeTransforms;
+    let maxDeg = 0;
+    let worst = -1;
+    for (const n of jointNodes) {
+      const q = nodes[n]!.quaternion;
+      const d = Math.abs(q.x * trs[n * 10 + 3]! + q.y * trs[n * 10 + 4]! + q.z * trs[n * 10 + 5]! + q.w * trs[n * 10 + 6]!);
+      const deg = (2 * Math.acos(Math.min(1, d)) * 180) / Math.PI;
+      if (deg > maxDeg) (maxDeg = deg), (worst = n);
+    }
+    out.push({ frame: f, maxDeg, node: worst >= 0 ? nodes[worst]!.name : '' });
+  }
+  engine.dispose();
+  return out;
+}
+
 window.__compare = compare;
+window.__springTrace = springTrace;

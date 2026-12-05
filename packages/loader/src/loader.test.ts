@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { decompose, isGlb, loadModel, parseGlb, readAccessor, readAccessorFloat, type Gltf } from './index.ts';
+import { decompose, isGlb, loadModel, parseGlb, readAccessor, readAccessorFloat, readSpringBone, type Gltf } from './index.ts';
 
 /** Packs a glTF document and binary chunk into a GLB. */
 function makeGlb(json: object, bin: Uint8Array): Uint8Array {
@@ -111,6 +111,48 @@ describe('matrix decomposition', () => {
     expect(out[7]).toBeCloseTo(2, 5);
     expect(out[8]).toBeCloseTo(3, 5);
     expect(out[9]).toBeCloseTo(4, 5);
+  });
+});
+
+describe('spring bones', () => {
+  it('reads springs, colliders and extended colliders with schema defaults', () => {
+    const gltf: Gltf = {
+      asset: { version: '2.0' },
+      nodes: [{}, {}, {}, {}],
+      extensions: {
+        VRMC_springBone: {
+          specVersion: '1.0',
+          colliders: [
+            { node: 0, shape: { sphere: { offset: [0, 1, 0], radius: 0.1 } } },
+            {
+              node: 1,
+              shape: { sphere: { radius: 0.2 } },
+              extensions: {
+                VRMC_springBone_extended_collider: { specVersion: '1.0', shape: { plane: { offset: [0, 0, 0], normal: [0, 1, 0] } } },
+              },
+            },
+            { node: 9, shape: { sphere: {} } }, // missing node
+            { node: 2, shape: { capsule: { radius: 0.05, tail: [0, 0.3, 0] } } },
+          ],
+          colliderGroups: [{ name: 'body', colliders: [0, 1, 2, 3] }],
+          springs: [
+            { name: 'hair', joints: [{ node: 1, stiffness: 2 }, { node: 2 }, { node: 3 }], colliderGroups: [0, 5], center: 0 },
+            { name: 'short', joints: [{ node: 3 }] },
+          ],
+        },
+      },
+    };
+    const warnings: string[] = [];
+    const info = readSpringBone(gltf, warnings)!;
+    expect(info.colliders.map((c) => c.shape)).toEqual(['sphere', 'plane', 'capsule']);
+    expect(info.colliders[1]!.tail).toEqual([0, 1, 0]); // plane normal
+    expect(info.colliderGroups[0]!.colliders).toEqual([0, 1, 2]); // re-indexed after the dropped collider
+    expect(info.springs).toHaveLength(1);
+    const hair = info.springs[0]!;
+    expect(hair.center).toBe(0);
+    expect(hair.colliderGroups).toEqual([0]);
+    expect(hair.joints[0]).toEqual({ node: 1, hitRadius: 0, stiffness: 2, gravityPower: 0, gravityDir: [0, -1, 0], dragForce: 0.5 });
+    expect(warnings).toHaveLength(4); // missing node, group ref, missing group, short spring
   });
 });
 
@@ -291,6 +333,8 @@ describe('loadModel', () => {
       expect(names).toContain('blink');
       expect(names).toContain('aa');
       expect(model.primitives.some((p) => p.morphTargetCount > 0)).toBe(true);
+      expect(model.springBone?.springs.length).toBeGreaterThan(0);
+      expect(model.springBone?.colliders.length).toBeGreaterThan(0);
     });
   }
 });

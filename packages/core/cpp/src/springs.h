@@ -1,0 +1,117 @@
+// Spring bones (VRMC_springBone 1.0, plus the extended collider shapes).
+//
+// The per-joint update reproduces three-vrm's VRMSpringBoneJoint.update step
+// for step, quirks included (see the bone length in springs.cpp), so the same
+// inputs give the same motion. On top
+// of that: lazy initialisation (the first simulated frame settles every joint
+// against the current pose), explicit reset for teleports, zero-copy joint
+// parameters for runtime tuning, an external force (wind) and optional
+// sub-stepping.
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "linalg.h"
+
+namespace vrmjs {
+
+// Per-joint parameters, exposed to the host as a float array (8 per joint).
+struct SpringParams {
+  float hitRadius;
+  float stiffness;
+  float gravityPower;
+  float dragForce;
+  float gravityDir[3];
+  float pad;
+};
+static_assert(sizeof(SpringParams) == 32);
+
+struct SpringCollider {
+  uint32_t node;
+  uint32_t shape;     // VRM_COLLIDER_*
+  float offset[3];
+  float radius;
+  float tail[3];      // capsule tail, or plane normal
+  bool inside;
+};
+
+// The node hierarchy the springs act on (owned by the avatar).
+struct SpringNodes {
+  const int32_t* parents;
+  float* trs;               // 10 floats per node; joint rotations are written here
+  math::Mat4* world;        // world matrices, updated in place
+  const math::Mat4* root;   // parent of root nodes (the avatar transform)
+  const uint32_t* order;    // parents before children
+  uint32_t count;
+};
+
+class SpringSystem {
+ public:
+  explicit SpringSystem(uint32_t nodeCount) : nodeCount_(nodeCount) {}
+
+  // Returns a 1-based collider handle, or 0 on invalid input.
+  uint32_t addCollider(const SpringCollider& collider);
+
+  // A chain of `jointCount` nodes; every node but the last is simulated, the
+  // next node being its tail (as in VRMC_springBone 1.0). `params` holds one
+  // entry per node (the last is unused). `colliders` are collider handles,
+  // already expanded from collider groups. `center` is a node or -1.
+  // `restTrs` is the rest pose. Returns a 1-based spring handle, or 0.
+  uint32_t addSpring(uint32_t jointCount, const uint32_t* jointNodes, const SpringParams* params,
+                     uint32_t colliderCount, const uint32_t* colliders, int32_t center, const int32_t* parents,
+                     const float* restTrs);
+
+  // Settles every joint against the pose of the next simulated frame.
+  void reset() { needsReset_ = true; }
+
+  // Runs after node world matrices are up to date. Writes joint rotations
+  // into `nodes.trs` and refreshes the world matrices of joints and of every
+  // node below them.
+  void update(float dt, const float force[3], float maxStep, const SpringNodes& nodes);
+
+  SpringParams* params() { return params_.empty() ? nullptr : params_.data(); }
+  uint32_t jointCount() const { return static_cast<uint32_t>(joints_.size()); }
+
+  // For tests: current tail of a joint, in world space when it has no center.
+  const float* tail(uint32_t joint) const { return joints_[joint].currentTail; }
+
+ private:
+  struct Joint {
+    uint32_t node;
+    uint32_t child;
+    int32_t center;
+    uint32_t colliderStart, colliderCount;  // into colliderRefs_
+    uint32_t chainStart, chainCount;        // into chains_: stale ancestors to refresh first
+    uint32_t depth;
+    bool active;                            // false for degenerate (zero-length) bones
+    math::Mat4 initialLocal;
+    math::Quat initialLocalRotation;
+    float childLocal[3];
+    float boneAxis[3];
+    float currentTail[3];
+    float prevTail[3];
+    float lastChildWorld[3];  // child position at the end of the previous update
+  };
+
+  void prepare(const SpringNodes& nodes);
+  void resetJoint(Joint& joint, const SpringNodes& nodes);
+  void stepJoint(Joint& joint, const SpringParams& params, float dt, const float force[3], const SpringNodes& nodes);
+  void refreshChain(const Joint& joint, const SpringNodes& nodes);
+  void refreshWorld(uint32_t node, const SpringNodes& nodes);
+
+  uint32_t nodeCount_;
+  std::vector<SpringCollider> colliders_;
+  std::vector<math::Mat4> colliderMatrices_;  // per frame
+  std::vector<Joint> joints_;                 // in add order; params_ is parallel
+  std::vector<SpringParams> params_;
+  std::vector<uint32_t> colliderRefs_;
+  std::vector<uint32_t> sorted_;              // joint indices, ancestors first
+  std::vector<uint32_t> chains_;
+  std::vector<uint32_t> downstream_;          // non-joint nodes below a joint, parents first
+  uint32_t springCount_ = 0;
+  bool prepared_ = false;
+  bool needsReset_ = true;
+};
+
+}  // namespace vrmjs

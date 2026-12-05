@@ -1,6 +1,9 @@
 import {
   AlphaMode,
   ColorBindType,
+  ColliderShape,
+  SPRING_PARAM_FLOATS,
+  SpringParam,
   ExpressionGroup,
   ExpressionOverride,
   HUMAN_BONE_COUNT,
@@ -232,6 +235,82 @@ export class VRMExpressions {
   }
 }
 
+export interface SpringSettings {
+  stiffness?: number;
+  dragForce?: number;
+  gravityPower?: number;
+  gravityDir?: readonly [number, number, number];
+  hitRadius?: number;
+}
+
+/**
+ * Spring bones (hair, cloth, accessories), simulated by the core every frame.
+ * Settings can be changed at any time; they apply from the next frame.
+ */
+export class VRMSpringBones {
+  /** Spring names in file order (VRMC_springBone `springs[].name`). */
+  readonly names: readonly string[];
+  readonly #ranges: ReadonlyArray<readonly [start: number, count: number]>;
+  readonly #params: CoreView;
+  readonly #world: World;
+  readonly #avatar: number;
+  #enabled = true;
+
+  /** @internal */
+  constructor(world: World, avatar: number, names: string[], ranges: Array<[number, number]>, params: CoreView) {
+    this.#world = world;
+    this.#avatar = avatar;
+    this.names = names;
+    this.#ranges = ranges;
+    this.#params = params;
+  }
+
+  /** Total simulated joints. */
+  get jointCount(): number {
+    return this.#ranges.reduce((n, [, count]) => n + count, 0);
+  }
+
+  /**
+   * Live joint parameters, SPRING_PARAM_FLOATS per joint (hitRadius,
+   * stiffness, gravityPower, dragForce, gravityDir xyz, padding), springs in
+   * file order. Writable; re-read after loading other models.
+   */
+  get params(): Float32Array {
+    return this.#params.get();
+  }
+
+  /** Changes settings of every joint of the named spring, or of all springs when `name` is omitted. */
+  set(settings: SpringSettings, name?: string): void {
+    const view = this.#params.get();
+    this.#ranges.forEach(([start, count], i) => {
+      if (name !== undefined && this.names[i] !== name) return;
+      for (let j = start; j < start + count; j++) {
+        const o = j * SPRING_PARAM_FLOATS;
+        if (settings.hitRadius !== undefined) view[o + SpringParam.HitRadius] = settings.hitRadius;
+        if (settings.stiffness !== undefined) view[o + SpringParam.Stiffness] = settings.stiffness;
+        if (settings.gravityPower !== undefined) view[o + SpringParam.GravityPower] = settings.gravityPower;
+        if (settings.dragForce !== undefined) view[o + SpringParam.DragForce] = settings.dragForce;
+        if (settings.gravityDir) view.set(settings.gravityDir, o + SpringParam.GravityDir);
+      }
+    });
+  }
+
+  /** Settles every joint against the next frame's pose. Call after teleporting the avatar. */
+  reset(): void {
+    this.#world.resetSprings(this.#avatar);
+  }
+
+  /** When false, joints keep their last rotation. Re-enabling settles them first. */
+  get enabled(): boolean {
+    return this.#enabled;
+  }
+
+  set enabled(value: boolean) {
+    this.#enabled = value;
+    this.#world.setSpringsEnabled(this.#avatar, value);
+  }
+}
+
 /** A loaded avatar in an engine's world. */
 export class VRM {
   readonly engine: Engine;
@@ -240,6 +319,7 @@ export class VRM {
   readonly specVersion: string | null;
   readonly humanoid: VRMHumanoid | null;
   readonly expressions: VRMExpressions;
+  readonly springs: VRMSpringBones;
   readonly nodeNames: readonly string[];
   /** Load-time notes about skipped or approximated content. */
   readonly warnings: readonly string[];
@@ -266,6 +346,20 @@ export class VRM {
     this.expressions = new VRMExpressions(
       model.vrm?.expressions.map((e) => e.name) ?? [],
       new CoreView(memory, () => world.expressionWeights(this.handle)),
+    );
+    const springs = model.springBone?.springs ?? [];
+    let start = 0;
+    const ranges = springs.map((s): [number, number] => {
+      const range: [number, number] = [start, s.joints.length - 1];
+      start += s.joints.length - 1;
+      return range;
+    });
+    this.springs = new VRMSpringBones(
+      world,
+      this.handle,
+      springs.map((s) => s.name),
+      ranges,
+      new CoreView(memory, () => world.springParams(this.handle)),
     );
   }
 
@@ -433,6 +527,20 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, signa
         morphBinds: e.morphBinds,
         colorBinds: e.colorBinds.map((b) => ({ material: materials[b.material]!, type: COLOR_TYPE[b.type], value: b.value })),
         uvBinds: e.textureTransformBinds.map((b) => ({ material: materials[b.material]!, scale: b.scale, offset: b.offset })),
+      });
+    }
+  }
+  if (model.springBone) {
+    const sb = model.springBone;
+    const shapes = { sphere: ColliderShape.Sphere, capsule: ColliderShape.Capsule, plane: ColliderShape.Plane } as const;
+    const colliders = sb.colliders.map((c) =>
+      world.addSpringCollider(avatar, { node: c.node, shape: shapes[c.shape], offset: c.offset, radius: c.radius, tail: c.tail, inside: c.inside }),
+    );
+    for (const spring of sb.springs) {
+      world.addSpring(avatar, {
+        joints: spring.joints,
+        colliders: spring.colliderGroups.flatMap((g) => sb.colliderGroups[g]!.colliders.map((c) => colliders[c]!)),
+        center: spring.center,
       });
     }
   }

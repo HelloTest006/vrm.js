@@ -837,6 +837,58 @@ void World::evaluateExpressions(Avatar& a) {
 }
 
 // ---------------------------------------------------------------------------
+// Spring bones
+
+uint32_t World::addSpringCollider(uint32_t handle, const vrm_spring_collider_desc& desc) {
+  Avatar* a = avatar(handle);
+  if (!a) return 0;
+  if (!a->springs) a->springs = std::make_unique<SpringSystem>(static_cast<uint32_t>(a->parents.size()));
+  SpringCollider c{};
+  c.node = desc.node;
+  c.shape = desc.shape;
+  std::memcpy(c.offset, desc.offset, sizeof c.offset);
+  c.radius = desc.radius;
+  std::memcpy(c.tail, desc.tail, sizeof c.tail);
+  c.inside = desc.inside != 0;
+  return a->springs->addCollider(c);
+}
+
+uint32_t World::addSpring(uint32_t handle, const vrm_spring_desc& desc) {
+  Avatar* a = avatar(handle);
+  if (!a || desc.jointCount < 2 || desc.jointCount > 4096 || !desc.jointNodes || !desc.jointParams) return 0;
+  if (!a->springs) a->springs = std::make_unique<SpringSystem>(static_cast<uint32_t>(a->parents.size()));
+  std::vector<SpringParams> params(desc.jointCount);
+  static_assert(sizeof(SpringParams) == VRM_SPRING_PARAM_FLOATS * sizeof(float));
+  std::memcpy(params.data(), desc.jointParams, params.size() * sizeof(SpringParams));
+  return a->springs->addSpring(desc.jointCount, desc.jointNodes, params.data(), desc.colliderCount, desc.colliders,
+                               desc.center, a->parents.data(), a->trs.data());
+}
+
+float* World::springParams(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  return a && a->springs ? reinterpret_cast<float*>(a->springs->params()) : nullptr;
+}
+
+void World::resetSprings(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  if (a && a->springs) a->springs->reset();
+}
+
+void World::setSpringsEnabled(uint32_t handle, bool enabled) {
+  Avatar* a = avatar(handle);
+  if (!a) return;
+  // Re-enabling settles the joints, so they do not snap from a stale state.
+  if (enabled && !a->springsEnabled && a->springs) a->springs->reset();
+  a->springsEnabled = enabled;
+}
+
+void World::updateSprings(Avatar& a, float dt) {
+  const SpringNodes nodes{a.parents.data(), a.trs.data(), a.worldMatrices.data(), &a.transform, a.order.data(),
+                          static_cast<uint32_t>(a.parents.size())};
+  a.springs->update(dt, springForce_, springMaxStep_, nodes);
+}
+
+// ---------------------------------------------------------------------------
 // Per frame
 
 void World::updateTransforms(Avatar& a) {
@@ -924,6 +976,7 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     if (!a) continue;
     if (a->humanoid && a->humanoid->enabled) applyHumanoid(*a);
     updateTransforms(*a);
+    if (a->springs && a->springsEnabled) updateSprings(*a, dt);
     evaluateExpressions(*a);
     updatePalette(*a);
     collectMorphs(*a);

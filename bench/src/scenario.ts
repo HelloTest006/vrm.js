@@ -14,14 +14,15 @@ export interface BenchOptions {
   render: boolean;
   /**
    * - `static`: render only; no posing, expressions or simulation.
-   * - `pose`: humanoid pose and expressions every frame, then render. No
-   *   spring bones, constraints or look-at (VRM.js gains those in M3).
+   * - `pose`: humanoid pose and expressions every frame, then render.
+   * - `springs`: pose, expressions and spring bones. No constraints or
+   *   look-at (VRM.js gains those in M5).
    * - `full`: everything three-vrm's `vrm.update()` does (three-vrm only).
    */
   mode: BenchMode;
 }
 
-export type BenchMode = 'static' | 'pose' | 'full';
+export type BenchMode = 'static' | 'pose' | 'springs' | 'full';
 
 export interface Stats {
   mean: number;
@@ -38,8 +39,9 @@ export interface BenchResult {
   model: { springJoints: number; colliders: number; bones: number; expressions: number; constraints: number };
   /**
    * Milliseconds per frame spent updating all avatars (pose, expressions and,
-   * in full mode, physics, constraints and lookAt); null when static, and for
-   * VRM.js, whose update runs inside its single per-frame call.
+   * in full mode, physics, constraints and lookAt); null when static. For
+   * VRM.js this is the core's whole per-frame call, a superset: pose,
+   * expressions, springs, joint palette, morphs, draw list and command stream.
    */
   updateMs: Stats | null;
   /** Milliseconds per frame of CPU time for everything: writing the pose, updating and rendering. */

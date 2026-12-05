@@ -1,6 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { AlphaMode, Core, ExpressionGroup, ExpressionOverride, HUMAN_BONE_COUNT, POSE_FLOATS } from './index.ts';
+import {
+  AlphaMode,
+  ColliderShape,
+  Core,
+  ExpressionGroup,
+  ExpressionOverride,
+  HUMAN_BONE_COUNT,
+  POSE_FLOATS,
+  SPRING_PARAM_FLOATS,
+  SpringParam,
+} from './index.ts';
 import { COMMANDS, Op } from './protocol.ts';
 
 const wasm = readFileSync(new URL('../dist/vrmjs_core.wasm', import.meta.url));
@@ -160,6 +170,37 @@ describe('core wasm', () => {
     expect(() => world.pose(avatar)).toThrow();
     world.frame(0, 10, 10);
     expect(count(decode(world.commands()), Op.DrawIndexed)).toBe(0);
+    world.destroy();
+  });
+
+  it('simulates spring bones with live parameters', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    // root -> joint (y = 1) -> tail one unit along +X.
+    const trs = new Float32Array([...IDENTITY_TRS, ...IDENTITY_TRS, ...IDENTITY_TRS]);
+    trs[10 + 1] = 1;
+    trs[20 + 0] = 1;
+    const avatar = world.createAvatar(new Int32Array([-1, 0, 1]), trs);
+    const collider = world.addSpringCollider(avatar, { node: 0, shape: ColliderShape.Sphere, offset: [0, -5, 0], radius: 0.1 });
+    expect(collider).toBe(1);
+    const joint = { hitRadius: 0, stiffness: 0, gravityPower: 2, gravityDir: [0, -1, 0] as const, dragForce: 1 };
+    world.addSpring(avatar, { joints: [{ node: 1, ...joint }, { node: 2, ...joint }], colliders: [collider], center: -1 });
+    expect(() => world.addSpring(avatar, { joints: [{ node: 1, ...joint }], colliders: [], center: -1 })).toThrow(/spring/);
+
+    const params = world.springParams(avatar);
+    expect(params.length).toBe(SPRING_PARAM_FLOATS);
+    expect(params[SpringParam.GravityPower]).toBe(2);
+
+    for (let f = 0; f < 300; f++) world.frame(1 / 60, 10, 10);
+    const q = world.nodeTrs(avatar).subarray(13, 17);
+    // Hanging straight down: a -90 degree turn about Z.
+    expect(Math.abs(q[2]!)).toBeCloseTo(Math.SQRT1_2, 2);
+
+    // Zero gravity and full stiffness bring it back up after a reset.
+    world.springParams(avatar)[SpringParam.GravityPower] = 0;
+    world.resetSprings(avatar);
+    world.frame(1 / 60, 10, 10);
+    expect(world.nodeTrs(avatar)[15]).toBeCloseTo(0, 5);
     world.destroy();
   });
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -7,6 +8,7 @@
 #include "arena.h"
 #include "command_stream.h"
 #include "linalg.h"
+#include "springs.h"
 #include "vrmjs/core.h"
 
 namespace vrmjs {
@@ -96,6 +98,15 @@ class World {
 
   uint32_t addExpression(uint32_t avatar, const vrm_expression_desc& desc);
   float* expressionWeights(uint32_t avatar);
+
+  uint32_t addSpringCollider(uint32_t avatar, const vrm_spring_collider_desc& desc);
+  uint32_t addSpring(uint32_t avatar, const vrm_spring_desc& desc);
+  float* springParams(uint32_t avatar);
+  void resetSprings(uint32_t avatar);
+  void setSpringsEnabled(uint32_t avatar, bool enabled);
+  void setSpringForce(float x, float y, float z) { springForce_[0] = x, springForce_[1] = y, springForce_[2] = z; }
+  void setSpringMaxStep(float step) { springMaxStep_ = std::isfinite(step) && step > 0 ? step : 0; }
+  const float* springTail(uint32_t avatar, uint32_t joint) const { return avatars_[avatar - 1]->springs->tail(joint); }
 
   void frame(float dt, uint32_t width, uint32_t height);
 
@@ -197,6 +208,8 @@ class World {
     std::vector<float> expressionWeights;
     std::vector<float> expressionOutput;  // scratch: weights after binary + overrides
     std::vector<uint32_t> boundMaterials;  // materials driven by expressions
+    std::unique_ptr<SpringSystem> springs;
+    bool springsEnabled = true;
     math::Mat4 transform = math::Mat4::identity();
   };
   struct DrawItem {
@@ -218,6 +231,7 @@ class World {
   void recreateBindGroups();
   void applyHumanoid(Avatar& avatar);
   void updateTransforms(Avatar& avatar);
+  void updateSprings(Avatar& avatar, float dt);
   void evaluateExpressions(Avatar& avatar);
   void updatePalette(Avatar& avatar);
   void collectMorphs(Avatar& avatar);
@@ -294,6 +308,8 @@ class World {
 
   float camera_[9] = {0.0f, 1.0f, 3.0f, 0.0f, 1.0f, 0.0f, 0.5236f, 0.1f, 100.0f};
   float clear_[4] = {0.07f, 0.08f, 0.11f, 1.0f};
+  float springForce_[3] = {0, 0, 0};
+  float springMaxStep_ = 0;
   float time_ = 0.0f;
 };
 

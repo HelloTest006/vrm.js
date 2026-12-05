@@ -16,6 +16,14 @@ export {
 } from './model.ts';
 export { decompose } from './matrix.ts';
 export {
+  readSpringBone,
+  type SpringBoneInfo,
+  type Spring,
+  type SpringJoint,
+  type SpringCollider,
+  type ColliderShapeName,
+} from './springs.ts';
+export {
   readVrm,
   HUMAN_BONES,
   EXPRESSION_PRESETS,

@@ -62,6 +62,34 @@ enum {
   VRM_COLOR_BIND_OUTLINE = 5,
 };
 
+enum {
+  VRM_COLLIDER_SPHERE = 0,
+  VRM_COLLIDER_CAPSULE = 1,
+  VRM_COLLIDER_PLANE = 2,  // VRMC_springBone_extended_collider
+};
+
+// Floats per spring joint in the parameter view (vrm_avatar_spring_params):
+// hitRadius, stiffness, gravityPower, dragForce, gravityDir xyz, padding.
+#define VRM_SPRING_PARAM_FLOATS 8
+
+typedef struct vrm_spring_collider_desc {
+  uint32_t node;
+  uint32_t shape;       // VRM_COLLIDER_*
+  float offset[3];      // in node space
+  float radius;         // sphere and capsule
+  float tail[3];        // capsule tail (node space), or plane normal
+  uint32_t inside;      // sphere and capsule: keep joints inside instead of outside
+} vrm_spring_collider_desc;
+
+typedef struct vrm_spring_desc {
+  uint32_t jointCount;          // at least 2; every joint but the last is simulated
+  const uint32_t* jointNodes;
+  const float* jointParams;     // VRM_SPRING_PARAM_FLOATS per joint (the last joint's are unused)
+  uint32_t colliderCount;
+  const uint32_t* colliders;    // collider handles, collider groups already expanded
+  int32_t center;               // node whose space the simulation runs in, or -1 for world space
+} vrm_spring_desc;
+
 typedef struct vrm_material_desc {
   float baseColor[4];      // linear RGBA multiplier
   float uvTransform[6];    // 2x3 affine, row-major: u' = r0 . (u, v, 1), v' = r1 . (u, v, 1)
@@ -168,6 +196,23 @@ VRM_API void vrm_avatar_set_humanoid_enabled(vrm_world* world, uint32_t avatar, 
 VRM_API uint32_t vrm_avatar_add_expression(vrm_world* world, uint32_t avatar, const vrm_expression_desc* desc);
 // One weight per expression, in the order they were added.
 VRM_API float* vrm_avatar_expression_weights(vrm_world* world, uint32_t avatar);
+
+// Spring bones. Colliders first, then springs that reference them. The rest
+// pose is the node transforms at the time of the call.
+VRM_API uint32_t vrm_avatar_add_spring_collider(vrm_world* world, uint32_t avatar, const vrm_spring_collider_desc* desc);
+VRM_API uint32_t vrm_avatar_add_spring(vrm_world* world, uint32_t avatar, const vrm_spring_desc* desc);
+// Live joint parameters, VRM_SPRING_PARAM_FLOATS per simulated joint, in the
+// order springs were added (jointCount - 1 per spring). Writable.
+VRM_API float* vrm_avatar_spring_params(vrm_world* world, uint32_t avatar);
+// Settles every joint against the pose of the next frame (use after teleporting).
+VRM_API void vrm_avatar_reset_springs(vrm_world* world, uint32_t avatar);
+VRM_API void vrm_avatar_set_springs_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled);
+// A force applied to every spring joint, like gravity (world units / s): wind.
+VRM_API void vrm_world_set_spring_force(vrm_world* world, float x, float y, float z);
+// When > 0, frames longer than `maxStep` seconds are simulated in equal
+// sub-steps no longer than it. 0 (the default) steps once per frame, as
+// three-vrm does.
+VRM_API void vrm_world_set_spring_max_step(vrm_world* world, float maxStep);
 
 // Advances the world by `dt` seconds and rebuilds the command stream for a
 // surface of `width` x `height` pixels. This is the single per-frame call.

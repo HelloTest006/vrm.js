@@ -16,7 +16,8 @@
     "bench:baseline": "node scripts/bench.mjs",
     "bench:multi": "node scripts/bench.mjs --avatars 1,4,16",
     "bench:static": "node scripts/bench.mjs --static",
-    "bench:pose": "node scripts/bench.mjs --mode pose"
+    "bench:pose": "node scripts/bench.mjs --mode pose",
+    "bench:springs": "node scripts/bench.mjs --mode springs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -30,6 +30,14 @@ export class Engine {
   camera: Camera = { position: [0, 1.3, 2.5], target: [0, 1.0, 0], fov: 30, near: 0.05, far: 100 };
   /** Clear colour, sRGB 0-1 RGBA. */
   background: [number, number, number, number] = [0.07, 0.08, 0.11, 1];
+  /** A force on every spring joint, in the same units as gravity: wind. */
+  wind: [number, number, number] = [0, 0, 0];
+  /**
+   * Longest spring simulation step in seconds. Longer frames are split into
+   * equal sub-steps, which keeps springs stable at low frame rates. 0 (the
+   * default) steps once per frame, exactly like three-vrm.
+   */
+  springMaxStep = 0;
   /** Called at the start of every frame with the step in seconds: the place to pose avatars. */
   onFrame: ((dt: number) => void) | null = null;
 
@@ -61,6 +69,8 @@ export class Engine {
     this.world.setCamera({ position: c.position, target: c.target, fovY: (c.fov * Math.PI) / 180, near: c.near, far: c.far });
     const [r, g, b, a] = this.background;
     this.world.setClearColor(r, g, b, a);
+    this.world.setSpringForce(this.wind[0], this.wind[1], this.wind[2]);
+    this.world.setSpringMaxStep(this.springMaxStep);
 
     this.world.frame(dt, this.canvas.width, this.canvas.height);
     this.backend.execute(this.core.memory.buffer, this.world.commandPtr, this.world.commandWords);

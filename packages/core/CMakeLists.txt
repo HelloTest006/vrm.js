@@ -10,6 +10,7 @@ option(VRMJS_BUILD_TESTS "Build the native unit tests" OFF)
 set(VRMJS_CORE_SOURCES
   cpp/src/api.cpp
   cpp/src/world.cpp
+  cpp/src/springs.cpp
 )
 
 set(VRMJS_COMMON_FLAGS -Wall -Wextra -fno-exceptions -fno-rtti)

@@ -96,6 +96,9 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     const [x, z] = gridPosition(i, avatars.length);
     vrm.scene.position.set(x, 0, z);
     scene.add(vrm.scene);
+    // Settle the springs at the grid position, as the VRM.js side does.
+    vrm.scene.updateMatrixWorld(true);
+    vrm.springBoneManager?.reset();
     const target = new THREE.Object3D();
     scene.add(target);
     if (vrm.lookAt) vrm.lookAt.target = target;
@@ -149,9 +152,10 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
         if (options.mode === 'full') {
           vrm.update(DT);
         } else {
-          // What VRM.js does per frame in M2: normalized pose and expressions.
+          // The subset VRM.js implements so far, in vrm.update()'s order.
           vrm.humanoid.update();
           vrm.expressionManager?.update();
+          if (options.mode === 'springs') vrm.springBoneManager?.update(DT);
         }
       }
       const t1 = performance.now();

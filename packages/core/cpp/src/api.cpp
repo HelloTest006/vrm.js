@@ -1,5 +1,6 @@
 #include "vrmjs/core.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <new>
 
@@ -100,6 +101,28 @@ uint32_t vrm_avatar_add_expression(vrm_world* world, uint32_t avatar, const vrm_
 float* vrm_avatar_expression_weights(vrm_world* world, uint32_t avatar) {
   return world->impl.expressionWeights(avatar);
 }
+
+uint32_t vrm_avatar_add_spring_collider(vrm_world* world, uint32_t avatar, const vrm_spring_collider_desc* desc) {
+  return desc ? world->impl.addSpringCollider(avatar, *desc) : 0;
+}
+
+uint32_t vrm_avatar_add_spring(vrm_world* world, uint32_t avatar, const vrm_spring_desc* desc) {
+  return desc ? world->impl.addSpring(avatar, *desc) : 0;
+}
+
+float* vrm_avatar_spring_params(vrm_world* world, uint32_t avatar) { return world->impl.springParams(avatar); }
+
+void vrm_avatar_reset_springs(vrm_world* world, uint32_t avatar) { world->impl.resetSprings(avatar); }
+
+void vrm_avatar_set_springs_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled) {
+  world->impl.setSpringsEnabled(avatar, enabled != 0);
+}
+
+void vrm_world_set_spring_force(vrm_world* world, float x, float y, float z) {
+  if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) world->impl.setSpringForce(x, y, z);
+}
+
+void vrm_world_set_spring_max_step(vrm_world* world, float maxStep) { world->impl.setSpringMaxStep(maxStep); }
 
 void vrm_world_frame(vrm_world* world, float dt, uint32_t width, uint32_t height) {
   world->impl.frame(dt, width, height);

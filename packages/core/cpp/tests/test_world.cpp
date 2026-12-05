@@ -498,6 +498,216 @@ void testRemoval() {
   CHECK(walk(world.commands().data(), world.commands().size()).wellFormed);
 }
 
+
+// A horizontal bone: root (node 0) -> joint (node 1) at y = 1 -> tail (node 2)
+// one unit along +X. Optional collider on node 0.
+struct SpringRig {
+  vrmjs::World world;
+  uint32_t avatar = 0;
+  uint32_t spring = 0;
+
+  explicit SpringRig(float gravity, float stiffness, float drag, int32_t center = -1,
+                     const vrm_spring_collider_desc* collider = nullptr, float hitRadius = 0) {
+    const int32_t parents[3] = {-1, 0, 1};
+    const float trs[30] = {
+        0, 0, 0, 0, 0, 0, 1, 1, 1, 1,  //
+        0, 1, 0, 0, 0, 0, 1, 1, 1, 1,  //
+        1, 0, 0, 0, 0, 0, 1, 1, 1, 1,  //
+    };
+    avatar = world.createAvatar(3, parents, trs);
+    uint32_t colliderHandle = 0;
+    if (collider) colliderHandle = world.addSpringCollider(avatar, *collider);
+    const uint32_t nodes[2] = {1, 2};
+    float params[16] = {};
+    params[0] = hitRadius, params[1] = stiffness, params[2] = gravity, params[3] = drag;
+    params[4] = 0, params[5] = -1, params[6] = 0;
+    vrm_spring_desc desc{};
+    desc.jointCount = 2;
+    desc.jointNodes = nodes;
+    desc.jointParams = params;
+    desc.colliderCount = colliderHandle ? 1 : 0;
+    desc.colliders = &colliderHandle;
+    desc.center = center;
+    spring = world.addSpring(avatar, desc);
+  }
+
+  void run(int frames, float dt = 1.0f / 60.0f) {
+    for (int i = 0; i < frames; ++i) world.frame(dt, 64, 64);
+  }
+  // Tail position (node 2) in world space.
+  void tail(float out[3]) const {
+    const vrmjs::math::Mat4& m = world.nodeWorld(avatar, 2);
+    out[0] = m.m[12], out[1] = m.m[13], out[2] = m.m[14];
+  }
+};
+
+float distance3(const float* a, const float* b) {
+  return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
+
+void testSprings() {
+  const float joint[3] = {0, 1, 0};
+  float t[3];
+
+  // Validation.
+  {
+    SpringRig rig(1, 0, 0.4f);
+    CHECK(rig.spring == 1);
+    const uint32_t nodes[2] = {1, 9};
+    float params[16] = {};
+    vrm_spring_desc bad{};
+    bad.jointCount = 2;
+    bad.jointNodes = nodes;
+    bad.jointParams = params;
+    CHECK(rig.world.addSpring(rig.avatar, bad) == 0);  // node out of range
+    bad.jointCount = 1;
+    CHECK(rig.world.addSpring(rig.avatar, bad) == 0);  // too short
+    vrm_spring_collider_desc c{};
+    c.node = 7;
+    CHECK(rig.world.addSpringCollider(rig.avatar, c) == 0);
+    c.node = 0;
+    c.shape = 9;
+    CHECK(rig.world.addSpringCollider(rig.avatar, c) == 0);
+  }
+
+  // The first frame settles the joint at rest, even with dt = 0.
+  {
+    SpringRig rig(1, 0, 0.4f);
+    rig.world.frame(0, 64, 64);
+    rig.tail(t);
+    CHECK(near(t[0], 1) && near(t[1], 1) && near(t[2], 0));
+  }
+
+  // Gravity with full drag: the bone swings down and hangs, keeping its length.
+  {
+    SpringRig rig(2, 0, 1.0f);
+    rig.run(600);
+    rig.tail(t);
+    CHECK(near(distance3(t, joint), 1, 1e-3f));
+    CHECK(near(t[0], 0, 0.02f) && near(t[1], 0, 0.02f));
+    // The simulated tail and the posed child agree.
+    const float* sim = rig.world.springTail(rig.avatar, 0);
+    CHECK(near(sim[0], t[0], 1e-3f) && near(sim[1], t[1], 1e-3f));
+  }
+
+  // Stiffness alone holds the rest direction.
+  {
+    SpringRig rig(0, 1, 0.4f);
+    rig.run(120);
+    rig.tail(t);
+    CHECK(near(t[0], 1, 1e-3f) && near(t[1], 1, 1e-3f));
+  }
+
+  // A sphere collider under the swing path keeps the tail outside it.
+  {
+    vrm_spring_collider_desc sphere{};
+    sphere.node = 0;
+    sphere.shape = VRM_COLLIDER_SPHERE;
+    sphere.offset[0] = 0.8f, sphere.offset[1] = 0.2f;
+    sphere.radius = 0.3f;
+    SpringRig rig(2, 0, 1.0f, -1, &sphere, 0.05f);
+    rig.run(600);
+    rig.tail(t);
+    const float c[3] = {0.8f, 0.2f, 0};
+    // One push-and-renormalize pass per collider (as three-vrm) leaves a
+    // few millimetres of penetration at equilibrium.
+    CHECK(distance3(t, c) >= 0.34f);
+    CHECK(near(distance3(t, joint), 1, 1e-3f));
+    CHECK(t[1] > 0.3f);  // held up by the sphere, not hanging at y = 0
+  }
+
+  // A capsule lying across the path does the same.
+  {
+    vrm_spring_collider_desc capsule{};
+    capsule.node = 0;
+    capsule.shape = VRM_COLLIDER_CAPSULE;
+    capsule.offset[0] = 0.8f, capsule.offset[1] = 0.2f, capsule.offset[2] = -1;
+    capsule.tail[0] = 0.8f, capsule.tail[1] = 0.2f, capsule.tail[2] = 1;
+    capsule.radius = 0.3f;
+    SpringRig rig(2, 0, 1.0f, -1, &capsule, 0.05f);
+    rig.run(600);
+    rig.tail(t);
+    CHECK(std::sqrt((t[0] - 0.8f) * (t[0] - 0.8f) + (t[1] - 0.2f) * (t[1] - 0.2f)) >= 0.34f);
+    CHECK(t[1] > 0.3f);
+  }
+
+  // A plane (extended collider) at y = 0.5 facing up: the tail stays above it.
+  {
+    vrm_spring_collider_desc plane{};
+    plane.node = 0;
+    plane.shape = VRM_COLLIDER_PLANE;
+    plane.offset[1] = 0.5f;
+    plane.tail[1] = 1;  // normal
+    SpringRig rig(2, 0, 1.0f, -1, &plane, 0.0f);
+    rig.run(600);
+    rig.tail(t);
+    CHECK(t[1] >= 0.48f);
+  }
+
+  // Moving the avatar: in world space the tail lags behind; with the root as
+  // center it moves rigidly with the avatar.
+  for (int32_t center : {-1, 0}) {
+    SpringRig rig(0, 0.5f, 0.4f, center);
+    rig.run(1);
+    float moved[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0.5f, 1};
+    rig.world.setAvatarTransform(rig.avatar, moved);
+    rig.run(1);
+    rig.tail(t);
+    if (center < 0) CHECK(t[2] < 0.45f);  // lags behind the move along +Z
+    // Rigid move (three-vrm's previous-frame bone length stretches it a little).
+    else CHECK(near(t[2], 0.5f, 1e-4f) && near(t[1], 1, 1e-4f) && t[0] > 0.99f);
+  }
+
+  // Reset after a teleport settles at rest instead of whipping.
+  {
+    SpringRig rig(0, 0.5f, 0.4f);
+    rig.run(1);
+    float moved[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 50, 0, 0, 1};
+    rig.world.setAvatarTransform(rig.avatar, moved);
+    rig.world.resetSprings(rig.avatar);
+    rig.run(1);
+    rig.tail(t);
+    CHECK(near(t[0], 51, 1e-3f) && near(t[1], 1, 1e-3f));
+  }
+
+  // Sub-stepping: one 0.1 s frame with a 0.025 s max step equals four frames.
+  {
+    SpringRig a(3, 0.2f, 0.3f), b(3, 0.2f, 0.3f);
+    a.run(1, 0), b.run(1, 0);
+    a.world.setSpringMaxStep(0.025f);
+    a.run(1, 0.1f);
+    b.run(4, 0.025f);
+    float ta[3], tb[3];
+    a.tail(ta), b.tail(tb);
+    CHECK(near(ta[0], tb[0], 1e-5f) && near(ta[1], tb[1], 1e-5f));
+  }
+
+  // Live parameters and wind.
+  {
+    SpringRig rig(0, 0, 1.0f);
+    float* params = rig.world.springParams(rig.avatar);
+    CHECK(params != nullptr);
+    rig.world.setSpringForce(0, 0, 3);
+    rig.run(600);
+    rig.tail(t);
+    CHECK(t[2] > 0.95f);  // blown along +Z
+    rig.world.setSpringForce(0, 0, 0);
+    params[2] = 3;  // gravityPower
+    rig.run(600);
+    rig.tail(t);
+    CHECK(t[1] < 0.05f);  // now hangs
+
+    // Disabled springs leave the joint as it is.
+    rig.world.setSpringsEnabled(rig.avatar, false);
+    params[2] = 0;
+    rig.world.setSpringForce(5, 0, 0);
+    rig.run(10);
+    float still[3];
+    rig.tail(still);
+    CHECK(near(still[1], t[1], 1e-5f));
+    rig.world.setSpringForce(0, 0, 0);
+  }
+}
 }  // namespace
 
 int main() {
@@ -510,6 +720,7 @@ int main() {
   testHumanoid();
   testMorphsAndExpressions();
   testRemoval();
+  testSprings();
   if (failures == 0) std::printf("test_world: all checks passed\n");
   return failures == 0 ? 0 : 1;
 }

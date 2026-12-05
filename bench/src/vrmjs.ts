@@ -1,8 +1,8 @@
 // VRM.js side of the benchmark scenario. Same driver interface as
 // three-vrm.ts: `window.__runBench(options)`.
 //
-// Static and pose modes are supported (full mode needs spring bones,
-// constraints and look-at: milestone M3). `renderCpuMs` is the single
+// Static, pose and springs modes are supported (full mode also needs
+// constraints and look-at: milestone M5). `renderCpuMs` is the single
 // per-frame call (core frame: pose, expressions, palette, morphs, draw list;
 // then command execution and submit); `totalCpuMs` adds writing the pose.
 import { protocol } from '@vrmjs/core';
@@ -27,7 +27,7 @@ declare global {
 const log = document.querySelector<HTMLDivElement>('#log')!;
 
 async function runBench(options: BenchOptions): Promise<BenchResult> {
-  if (options.mode === 'full') throw new Error('VRM.js full mode needs spring bones and constraints (milestone M3)');
+  if (options.mode === 'full') throw new Error('VRM.js full mode needs constraints and look-at (milestone M5)');
   const canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
   const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
   const device = (engine.backend as unknown as { device: GPUDevice }).device;
@@ -43,6 +43,8 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     const vrm = await VRM.load(data, { engine });
     const [x, z] = gridPosition(i, options.avatars);
     vrm.setPosition(x, 0, z);
+    // Settle the springs at the grid position, not at the origin.
+    vrm.springs.reset();
     avatars.push(vrm);
     log.textContent = `loading ${i + 1}/${options.avatars}`;
   }
@@ -60,7 +62,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
 
-  // The same motion as three-vrm.ts (minus look-at, which arrives in M3).
+  // The same motion as three-vrm.ts (minus look-at, which arrives in M5).
   const pose = emptyPose();
   const applyPose = (frame: number): void => {
     for (let i = 0; i < avatars.length; i++) {
@@ -80,19 +82,36 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     }
   };
 
-  const step = (frame: number, renderOut: Float64Array | null, totalOut: Float64Array | null, slot: number): void => {
+  // Time the core's frame call on its own (simulation + render preparation).
+  const world = engine.world;
+  const coreFrame = world.frame.bind(world);
+  let coreMs = 0;
+  world.frame = (dt, width, height) => {
+    const t = performance.now();
+    coreFrame(dt, width, height);
+    coreMs = performance.now() - t;
+  };
+
+  const step = (
+    frame: number,
+    renderOut: Float64Array | null,
+    totalOut: Float64Array | null,
+    coreOut: Float64Array | null,
+    slot: number,
+  ): void => {
     const start = performance.now();
-    if (options.mode === 'pose') applyPose(frame);
+    if (options.mode !== 'static') applyPose(frame);
     const t0 = performance.now();
     engine.renderFrame(DT);
     const end = performance.now();
     if (renderOut) renderOut[slot] = end - t0;
     if (totalOut) totalOut[slot] = end - start;
+    if (coreOut) coreOut[slot] = coreMs;
   };
 
   log.textContent = 'warming up';
   for (let f = 0; f < options.warmup; f++) {
-    step(f, null, null, 0);
+    step(f, null, null, null, 0);
     if (f % 30 === 29) await yieldToBrowser();
   }
 
@@ -100,8 +119,9 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
   await yieldToBrowser();
   const samples = new Float64Array(options.frames);
   const totals = new Float64Array(options.frames);
+  const cores = new Float64Array(options.frames);
   for (let f = 0; f < options.frames; f++) {
-    step(options.warmup + f, samples, totals, f);
+    step(options.warmup + f, samples, totals, cores, f);
     if (f % 30 === 29) await yieldToBrowser();
   }
 
@@ -122,13 +142,13 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     implementation: `VRM.js (${engine.backend.kind})`,
     options,
     model: {
-      springJoints: 0,
+      springJoints: avatars[0]?.springs.jointCount ?? 0,
       colliders: 0,
       bones: Object.keys(avatars[0]?.humanoid?.bones ?? {}).length,
       expressions: avatars[0]?.expressions.names.length ?? 0,
       constraints: 0,
     },
-    updateMs: null,
+    updateMs: options.mode === 'static' ? null : summarize(cores),
     renderCpuMs: summarize(samples),
     totalCpuMs: summarize(totals),
     drawCalls,
