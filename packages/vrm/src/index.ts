@@ -1,4 +1,4 @@
-export { Engine, type EngineOptions, type Camera, type DirectionalLight, type AmbientLight } from './engine.ts';
+export { Engine, type EngineOptions, type Camera, type DirectionalLight, type AmbientLight, type Shadow } from './engine.ts';
 export {
   VRM,
   VRMHumanoid,
@@ -17,3 +17,4 @@ export { VRMAnimation, VRMAnimationAction, type VRMAnimationLoadOptions, type Pl
 export type { WasmSource } from '@vrmjs/core';
 export type { GpuBackend } from '@vrmjs/gpu';
 export { LoaderError, HUMAN_BONES, EXPRESSION_PRESETS, type HumanBoneName, type ExpressionPreset, type VrmMeta } from '@vrmjs/loader';
+export { SpringLod, type ShadowCamera, type SpringLodDesc } from '@vrmjs/core';

@@ -1,0 +1,126 @@
+{
+  "recordedAt": "2026-12-05T17:50:34.267Z",
+  "environment": {
+    "browser": "chrome 158.0.8127.91",
+    "headless": true,
+    "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+    "cores": 4,
+    "os": "Windows_NT 10.0.22631",
+    "gpu": {
+      "VRM.js (webgpu)": "intel gen-11 Intel(R) UHD Graphics"
+    },
+    "three": "0.187.0",
+    "threeVrm": "3.6.1"
+  },
+  "model": {
+    "file": "Name.vrm",
+    "perAvatar": {
+      "springJoints": 83,
+      "colliders": 0,
+      "bones": 54,
+      "expressions": 681,
+      "constraints": 0
+    }
+  },
+  "runs": [
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/Name.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 300,
+        "render": true,
+        "mode": "full",
+        "shadows": true,
+        "springLod": false,
+        "merge": true,
+        "gpuTiming": true
+      },
+      "updateMs": {
+        "mean": 0.3731833339234193,
+        "median": 0.24500000476837158,
+        "p95": 1.1900000125169754,
+        "min": 0.07999999821186066,
+        "max": 3.820000007748604
+      },
+      "renderCpuMs": {
+        "mean": 1.600933334082365,
+        "median": 1.094999998807907,
+        "p95": 3.769999995827675,
+        "min": 0.24500000476837158,
+        "max": 7.580000013113022
+      },
+      "totalCpuMs": {
+        "mean": 1.7732000000774861,
+        "median": 1.2899999991059303,
+        "p95": 3.9649999886751175,
+        "min": 0.26500000059604645,
+        "max": 7.695000007748604
+      },
+      "drawCalls": 20,
+      "triangles": 173888,
+      "loadMs": 10511.189999997616,
+      "loadEachMs": [
+        3428.6349999904633
+      ],
+      "frameLatencyMs": {
+        "mean": 8.265875000382463,
+        "median": 8.317499995231628,
+        "p95": 10.280000001192093,
+        "min": 6.1500000059604645,
+        "max": 12.71000000834465
+      },
+      "gpuMs": {
+        "compute": {
+          "mean": 0.6595570249999998,
+          "median": 0.6431469999999999,
+          "p95": 0.743641,
+          "min": 0.492445,
+          "max": 2.784202
+        },
+        "shadow": {
+          "mean": 0.3463103333333332,
+          "median": 0.341613,
+          "p95": 0.408122,
+          "min": 0.236977,
+          "max": 0.462966
+        },
+        "main": {
+          "mean": 1.1118524416666662,
+          "median": 1.0837694999999998,
+          "p95": 1.171347,
+          "min": 0.893275,
+          "max": 3.264824
+        },
+        "computePasses": [
+          {
+            "mean": 0.028744550000000004,
+            "median": 0.027916,
+            "p95": 0.034062,
+            "min": 0.024947,
+            "max": 0.037969
+          },
+          {
+            "mean": 0.03259139166666668,
+            "median": 0.030286,
+            "p95": 0.045989,
+            "min": 0.02474,
+            "max": 0.053646
+          },
+          {
+            "mean": 0.5982210833333333,
+            "median": 0.5750485000000001,
+            "p95": 0.680256,
+            "min": 0.434633,
+            "max": 2.718369
+          }
+        ]
+      },
+      "firstFrameMs": 7080.4150000065565,
+      "firstFrameCpuMs": 4111.1500000059605,
+      "wasmHeapMiB": 27,
+      "timerResolutionIsolated": true
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-import { Core, type WasmSource, type World } from '@vrmjs/core';
+import { Core, type ShadowCamera, type SpringLodDesc, type WasmSource, type World } from '@vrmjs/core';
 import { WebGPUBackend, type GpuBackend } from '@vrmjs/gpu';
 import type { Shader } from './vrm.ts';
 
@@ -7,6 +7,11 @@ export interface EngineOptions {
   wasm?: WasmSource;
   /** Cap on `devicePixelRatio` used for the drawing buffer. Default 2. */
   maxPixelRatio?: number;
+  /**
+   * Profile GPU passes with timestamp queries (needs the adapter's
+   * 'timestamp-query' feature); read `backend.gpuTimings`. Off by default.
+   */
+  gpuTiming?: boolean;
 }
 
 export interface Camera {
@@ -32,6 +37,31 @@ export interface AmbientLight {
   intensity: number;
 }
 
+/**
+ * The key light's shadow, as three.js DirectionalLightShadow with
+ * PCFShadowMap. Avatars cast and receive it unless `vrm.castShadow` /
+ * `vrm.receiveShadow` say otherwise.
+ */
+export interface Shadow {
+  enabled: boolean;
+  /** Texels per side. Default 1024. */
+  mapSize?: number;
+  /** Added to the receiver's depth (0-1 range); small and negative against acne. Default -0.0005. */
+  bias?: number;
+  /** Receiver offset along its normal, in metres. Default 0. */
+  normalBias?: number;
+  /** Softness: the filter radius in texels. Default 1. */
+  radius?: number;
+  /** 0 = no darkening, 1 = full. Default 1. */
+  intensity?: number;
+  /**
+   * A fixed light camera, as three.js `light.shadow.camera` with the light
+   * `distance` back from `target`. By default the light's view is fitted to
+   * the casting avatars every frame.
+   */
+  camera?: ShadowCamera;
+}
+
 /** Longest step handed to the simulation, so a background tab does not explode physics. */
 const MAX_DT = 0.1;
 
@@ -54,12 +84,28 @@ export class Engine {
    */
   springMaxStep = 0;
   /**
+   * Spring bone level of detail: avatars that look small simulate every 2nd
+   * or 4th frame, tiny ones freeze, off-screen ones slow down. Off by default
+   * (every avatar simulates every frame, exactly like three-vrm). Read every
+   * frame; mutate it freely. See `vrm.springs.lod`.
+   */
+  springLod: SpringLodDesc = { enabled: false };
+  /**
+   * Primitive merging (on by default): each avatar's opaque and masked
+   * primitives that share pipelines and textures draw as one draw call,
+   * and copies of a model still instance together. Set false for one draw
+   * per primitive. Read every frame.
+   */
+  merging = true;
+  /**
    * The key light. The default matches three-vrm's examples: white,
    * intensity pi, shining from the front right, above.
    */
   light: DirectionalLight = { direction: [-1, -1, -1], color: [1, 1, 1], intensity: Math.PI };
   /** Ambient light (none by default). */
   ambient: AmbientLight = { color: [1, 1, 1], intensity: 0 };
+  /** The key light's shadow (off by default). Read every frame; mutate it freely. */
+  shadow: Shadow = { enabled: false };
   /** Called at the start of every frame with the step in seconds: the place to pose avatars. */
   onFrame: ((dt: number) => void) | null = null;
 
@@ -68,6 +114,9 @@ export class Engine {
   #lastTime = 0;
   #disposed = false;
   #lightKey = '';
+  #shadowKey = '';
+  #springLodKey = '';
+  #merging = true;
 
   private constructor(canvas: HTMLCanvasElement, core: Core, backend: GpuBackend, options: EngineOptions) {
     this.canvas = canvas;
@@ -78,7 +127,7 @@ export class Engine {
   }
 
   static async create(canvas: HTMLCanvasElement, options: EngineOptions = {}): Promise<Engine> {
-    const [core, backend] = await Promise.all([Core.create({ wasm: options.wasm }), WebGPUBackend.create(canvas)]);
+    const [core, backend] = await Promise.all([Core.create({ wasm: options.wasm }), WebGPUBackend.create(canvas, { gpuTiming: options.gpuTiming })]);
     return new Engine(canvas, core, backend, options);
   }
 
@@ -94,12 +143,27 @@ export class Engine {
     this.world.setClearColor(r, g, b, a);
     this.world.setSpringForce(this.wind[0], this.wind[1], this.wind[2]);
     this.world.setSpringMaxStep(this.springMaxStep);
+    if (this.merging !== this.#merging) {
+      this.#merging = this.merging;
+      this.world.setMerging(this.merging);
+    }
+    const springLodKey = JSON.stringify(this.springLod);
+    if (springLodKey !== this.#springLodKey) {
+      this.#springLodKey = springLodKey;
+      this.world.setSpringLod(this.springLod);
+    }
     const { light: l, ambient: am } = this;
     const key = `${l.direction}|${l.color}|${l.intensity}|${am.color}|${am.intensity}`;
     if (key !== this.#lightKey) {
       this.#lightKey = key;
       this.world.setLight(l.direction, [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity]);
       this.world.setAmbient([am.color[0] * am.intensity, am.color[1] * am.intensity, am.color[2] * am.intensity]);
+    }
+
+    const shadowKey = JSON.stringify(this.shadow);
+    if (shadowKey !== this.#shadowKey) {
+      this.#shadowKey = shadowKey;
+      this.world.setShadow(this.shadow);
     }
 
     this.world.frame(dt, this.canvas.width, this.canvas.height);

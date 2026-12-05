@@ -12,12 +12,15 @@ cameraPosition: vec4f,
 lightDirection: vec4f,
 lightColor: vec4f,
 ambient: vec4f,
+lightViewProj: mat4x4f,
+shadow: vec4f,
+shadowInfo: vec4f,
 };
 struct Draw {
 material: u32,
-_pad0: u32,
-_pad1: u32,
-_pad2: u32,
+receiveShadow: u32,
+vertexBase: u32,
+_pad: u32,
 };
 struct Material {
 baseColor: vec4f,
@@ -32,6 +35,7 @@ uvAnimation: vec4f,
 flags: vec4u,
 uv: array<vec4f, 18>,
 user: array<vec4f, 4>,
+layers: array<vec4u, 3>,
 };
 const ALPHA_OPAQUE: u32 = 0u;
 const ALPHA_MASK: u32 = 1u;
@@ -49,18 +53,21 @@ const SLOT_MATCAP: u32 = 5u;
 const SLOT_EMISSIVE: u32 = 6u;
 const SLOT_OUTLINE_WIDTH: u32 = 7u;
 const SLOT_UV_MASK: u32 = 8u;
+const SLOT_METALLIC_ROUGHNESS: u32 = 1u;
+const SLOT_OCCLUSION: u32 = 2u;
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> draws: array<Draw>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
-@group(1) @binding(0) var baseTexture: texture_2d<f32>;
-@group(1) @binding(1) var shadeTexture: texture_2d<f32>;
-@group(1) @binding(2) var shadingShiftTexture: texture_2d<f32>;
-@group(1) @binding(3) var normalTexture: texture_2d<f32>;
-@group(1) @binding(4) var rimTexture: texture_2d<f32>;
-@group(1) @binding(5) var matcapTexture: texture_2d<f32>;
-@group(1) @binding(6) var emissiveTexture: texture_2d<f32>;
-@group(1) @binding(7) var outlineWidthTexture: texture_2d<f32>;
-@group(1) @binding(8) var uvMaskTexture: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read> vertices: array<vec4f>;
+@group(1) @binding(0) var baseTexture: texture_2d_array<f32>;
+@group(1) @binding(1) var shadeTexture: texture_2d_array<f32>;
+@group(1) @binding(2) var shadingShiftTexture: texture_2d_array<f32>;
+@group(1) @binding(3) var normalTexture: texture_2d_array<f32>;
+@group(1) @binding(4) var rimTexture: texture_2d_array<f32>;
+@group(1) @binding(5) var matcapTexture: texture_2d_array<f32>;
+@group(1) @binding(6) var emissiveTexture: texture_2d_array<f32>;
+@group(1) @binding(7) var outlineWidthTexture: texture_2d_array<f32>;
+@group(1) @binding(8) var uvMaskTexture: texture_2d_array<f32>;
 @group(1) @binding(9) var baseSampler: sampler;
 @group(1) @binding(10) var shadeSampler: sampler;
 @group(1) @binding(11) var shadingShiftSampler: sampler;
@@ -70,6 +77,8 @@ const SLOT_UV_MASK: u32 = 8u;
 @group(1) @binding(15) var emissiveSampler: sampler;
 @group(1) @binding(16) var outlineWidthSampler: sampler;
 @group(1) @binding(17) var uvMaskSampler: sampler;
+@group(2) @binding(0) var shadowMap: texture_depth_2d;
+@group(2) @binding(1) var shadowSampler: sampler_comparison;
 struct VertexData {
 position: vec3f,
 normal: vec3f,
@@ -83,9 +92,13 @@ normal: vec3f,
 viewDir: vec3f,
 material: u32,
 outline: bool,
+shadow: f32,
 };
 fn hasTexture(m: Material, slot: u32) -> bool {
 return (m.flags.w & (1u << slot)) != 0u;
+}
+fn slotLayer(m: Material, slot: u32) -> u32 {
+return m.layers[slot / 4u][slot % 4u];
 }
 fn slotUv(m: Material, slot: u32, uv: vec2f) -> vec2f {
 let h = vec3f(uv, 1.0);
@@ -141,32 +154,45 @@ fn finalHook(s: Surface, color: vec4f) -> vec4f {
 return color;
 }
 //#end
+fn octDecode(e: vec2f) -> vec3f {
+var n = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
+let t = max(-n.z, 0.0);
+n.x += select(t, -t, n.x >= 0.0);
+n.y += select(t, -t, n.y >= 0.0);
+return normalize(n);
+}
+fn fetchVertex(drawIndex: u32, vertexIndex: u32) -> VertexData {
+let o = (draws[drawIndex].vertexBase + vertexIndex) * 2u;
+let a = vertices[o];
+let b = vertices[o + 1u];
+return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, bitcast<u32>(b.w));
+}
 struct VertexOut {
 @builtin(position) position: vec4f,
 @location(0) worldPosition: vec3f,
 @location(1) normal: vec3f,
 @location(2) uv: vec2f,
 @location(3) @interpolate(flat) material: u32,
+@location(4) shadowCoord: vec4f,
+@location(5) @interpolate(flat) receiveShadow: u32,
 };
 @vertex
-fn vs(
-@location(0) position: vec3f,
-@location(1) normal: vec3f,
-@location(2) uv: vec2f,
-@builtin(instance_index) drawIndex: u32,
-) -> VertexOut {
-let materialIndex = draws[drawIndex].material;
-let v = vertexHook(VertexData(position, normal, uv, materialIndex));
+fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> VertexOut {
+let v = vertexHook(fetchVertex(drawIndex, vertexIndex));
+let materialIndex = v.material;
 var out: VertexOut;
 out.worldPosition = v.position;
 out.normal = v.normal;
 out.uv = v.uv;
 out.material = materialIndex;
+out.receiveShadow = draws[drawIndex].receiveShadow;
+let shadowNormal = select(1.0, -1.0, VARIANT == 1u) * normalize(v.normal);
+out.shadowCoord = frame.lightViewProj * vec4f(v.position + shadowNormal * frame.shadow.y, 1.0);
 if (VARIANT == 1u) {
 let m = materials[materialIndex];
 var offset = m.misc.x * normalize(v.normal);
 let widthUv = slotUv(m, SLOT_OUTLINE_WIDTH, v.uv);
-offset *= textureSampleLevel(outlineWidthTexture, outlineWidthSampler, widthUv, 0.0).g;
+offset *= textureSampleLevel(outlineWidthTexture, outlineWidthSampler, widthUv, slotLayer(m, SLOT_OUTLINE_WIDTH), 0.0).g;
 if (m.flags.z == OUTLINE_SCREEN) {
 let viewZ = -(frame.view * vec4f(v.position, 1.0)).z;
 offset *= viewZ / frame.lightDirection.w;
@@ -177,6 +203,51 @@ out.position.z += 5e-7 * out.position.w;
 out.position = frame.viewProj * vec4f(v.position, 1.0);
 }
 return out;
+}
+struct ShadowOut {
+@builtin(position) position: vec4f,
+@location(0) uv: vec2f,
+@location(1) @interpolate(flat) material: u32,
+};
+@vertex
+fn vsShadow(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> ShadowOut {
+let v = vertexHook(fetchVertex(drawIndex, vertexIndex));
+let materialIndex = v.material;
+var out: ShadowOut;
+out.position = frame.lightViewProj * vec4f(v.position, 1.0);
+out.uv = v.uv;
+out.material = materialIndex;
+return out;
+}
+@fragment
+fn fsShadow(in: ShadowOut) {
+let m = materials[in.material];
+let alpha = textureSample(baseTexture, baseSampler, slotUv(m, SLOT_BASE, in.uv), slotLayer(m, SLOT_BASE)).a;
+if (alpha < m.misc.y) {
+discard;
+}
+}
+fn interleavedGradientNoise(position: vec2f) -> f32 {
+return fract(52.9829189 * fract(dot(position, vec2f(0.06711056, 0.00583715))));
+}
+fn vogelDiskSample(index: i32, count: i32, phi: f32) -> vec2f {
+let goldenAngle = 2.399963229728653;
+let r = sqrt((f32(index) + 0.5) / f32(count));
+let theta = f32(index) * goldenAngle + phi;
+return vec2f(cos(theta), sin(theta)) * r;
+}
+fn shadowAt(coord: vec4f, fragCoord: vec2f) -> f32 {
+var c = coord.xyz / coord.w;
+c = vec3f(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5, c.z + frame.shadow.x);
+let inFrustum = all(c.xy >= vec2f(0.0)) && all(c.xy <= vec2f(1.0)) && c.z <= 1.0;
+let radius = frame.shadow.z / frame.shadowInfo.x * vec2f(1.0, -1.0);
+let phi = interleavedGradientNoise(vec2f(fragCoord.x, frame.shadowInfo.z - fragCoord.y)) * 2.0 * PI;
+var sum = 0.0;
+for (var i = 0; i < 5; i++) {
+sum += textureSampleCompareLevel(shadowMap, shadowSampler, c.xy + vogelDiskSample(i, 5, phi) * radius, c.z);
+}
+let shadow = select(1.0, sum * 0.2, inFrustum);
+return mix(1.0, shadow, frame.shadow.w);
 }
 fn tangentFrame(position: vec3f, n: vec3f, uv: vec2f) -> mat3x3f {
 let q0 = dpdx(position);
@@ -195,9 +266,11 @@ fn fresnelSchlick(f0: vec3f, f90: f32, dotVH: f32) -> vec3f {
 let fresnel = exp2((-5.55473 * dotVH - 6.98316) * dotVH);
 return f0 * (1.0 - fresnel) + f90 * fresnel;
 }
-fn shadeStandard(m: Material, base: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32) -> vec3f {
-let metallic = m.misc.z;
-let roughness = clamp(max(m.misc.w, 0.045) + geometryRoughness, 0.045, 1.0);
+fn shadeStandard(m: Material, base: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32, shadow: f32, mr: vec3f,
+occlusion: f32) -> vec3f {
+let hasMr = hasTexture(m, SLOT_METALLIC_ROUGHNESS);
+let metallic = m.misc.z * select(1.0, mr.b, hasMr);
+let roughness = clamp(max(m.misc.w * select(1.0, mr.g, hasMr), 0.045) + geometryRoughness, 0.045, 1.0);
 let diffuse = base * (1.0 - metallic);
 let f0 = mix(vec3f(0.04), base, metallic);
 let l = frame.lightDirection.xyz;
@@ -214,9 +287,10 @@ let gl = dotNV * sqrt(a2 + (1.0 - a2) * dotNL * dotNL);
 let visibility = 0.5 / max(gv + gl, 1e-6);
 let denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
 let distribution = a2 / (PI * denom * denom);
-let irradiance = dotNL * frame.lightColor.rgb;
+let irradiance = dotNL * frame.lightColor.rgb * shadow;
 let direct = irradiance * (f * (visibility * distribution) + diffuse / PI * (1.0 - f));
-return direct + frame.ambient.rgb * diffuse / PI;
+let ao = select(1.0, (occlusion - 1.0) * m.shading.w + 1.0, hasTexture(m, SLOT_OCCLUSION));
+return direct + frame.ambient.rgb * diffuse / PI * ao;
 }
 @fragment
 fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4f {
@@ -225,7 +299,7 @@ let outline = VARIANT == 1u;
 let t = time();
 var uv = in.uv;
 var mask = 1.0;
-let maskSample = textureSample(uvMaskTexture, uvMaskSampler, slotUv(m, SLOT_UV_MASK, uv)).b;
+let maskSample = textureSample(uvMaskTexture, uvMaskSampler, slotUv(m, SLOT_UV_MASK, uv), slotLayer(m, SLOT_UV_MASK)).b;
 if (hasTexture(m, SLOT_UV_MASK)) {
 mask = maskSample;
 }
@@ -234,13 +308,13 @@ let c = cos(phase);
 let s = sin(phase);
 uv = mat2x2f(c, -s, s, c) * (uv - 0.5) + 0.5;
 uv += m.uvAnimation.xy * t * mask;
-let baseSample = textureSample(baseTexture, baseSampler, slotUv(m, SLOT_BASE, uv));
-let shadeSample = textureSample(shadeTexture, shadeSampler, slotUv(m, SLOT_SHADE, uv)).rgb;
-let shiftSample = textureSample(shadingShiftTexture, shadingShiftSampler, slotUv(m, SLOT_SHADING_SHIFT, uv)).r;
+let baseSample = textureSample(baseTexture, baseSampler, slotUv(m, SLOT_BASE, uv), slotLayer(m, SLOT_BASE));
+let shadeSample = textureSample(shadeTexture, shadeSampler, slotUv(m, SLOT_SHADE, uv), slotLayer(m, SLOT_SHADE)).rgb;
+let shiftSample = textureSample(shadingShiftTexture, shadingShiftSampler, slotUv(m, SLOT_SHADING_SHIFT, uv), slotLayer(m, SLOT_SHADING_SHIFT)).r;
 let normalUv = slotUv(m, SLOT_NORMAL, uv);
-let normalSample = textureSample(normalTexture, normalSampler, normalUv).xyz;
-let rimSample = textureSample(rimTexture, rimSampler, slotUv(m, SLOT_RIM, uv)).rgb;
-let emissiveSample = textureSample(emissiveTexture, emissiveSampler, slotUv(m, SLOT_EMISSIVE, uv)).rgb;
+let normalSample = textureSample(normalTexture, normalSampler, normalUv, slotLayer(m, SLOT_NORMAL)).xyz;
+let rimSample = textureSample(rimTexture, rimSampler, slotUv(m, SLOT_RIM, uv), slotLayer(m, SLOT_RIM)).rgb;
+let emissiveSample = textureSample(emissiveTexture, emissiveSampler, slotUv(m, SLOT_EMISSIVE, uv), slotLayer(m, SLOT_EMISSIVE)).rgb;
 let geometric = normalize(in.normal);
 var n = geometric;
 let doubleSided = (m.flags.w & FLAG_DOUBLE_SIDED) != 0u && !outline;
@@ -262,8 +336,12 @@ let viewView = (frame.view * vec4f(viewDir, 0.0)).xyz;
 let mx = normalize(vec3f(viewView.z, 0.0, -viewView.x));
 let my = cross(viewView, mx);
 let sphereUv = 0.5 + 0.5 * vec2f(dot(mx, viewNormal), -dot(my, viewNormal));
-let matcapSample = textureSample(matcapTexture, matcapSampler, slotUv(m, SLOT_MATCAP, sphereUv)).rgb;
-let surface = Surface(uv, in.worldPosition, n, viewDir, in.material, outline);
+let matcapSample = textureSample(matcapTexture, matcapSampler, slotUv(m, SLOT_MATCAP, sphereUv), slotLayer(m, SLOT_MATCAP)).rgb;
+var shadow = 1.0;
+if (frame.shadowInfo.y != 0.0 && in.receiveShadow != 0u) {
+shadow = shadowAt(in.shadowCoord, in.position.xy);
+}
+let surface = Surface(uv, in.worldPosition, n, viewDir, in.material, outline, shadow);
 var base = baseColorHook(surface, m.baseColor * baseSample);
 if (m.flags.x == ALPHA_MASK && base.a < m.misc.y) {
 discard;
@@ -279,7 +357,7 @@ let shiftScale = select(0.0, m.shading.w, hasTexture(m, SLOT_SHADING_SHIFT));
 let shift = m.shadeColor.w + shiftSample * shiftScale;
 let l = frame.lightDirection.xyz;
 let dotNL = clamp(dot(n, l), -1.0, 1.0);
-let shading = shadingHook(surface, dotNL, shift, m.shading.x);
+let shading = shadingHook(surface, dotNL, shift, m.shading.x) * shadow;
 let lightColor = frame.lightColor.rgb;
 let ambient = frame.ambient.rgb;
 color = lightColor * mix(shadeColor, base.rgb, shading) / PI + ambient * base.rgb / PI;
@@ -296,7 +374,7 @@ if (outline) {
 color = outlineHook(surface, color);
 }
 } else if (model == SHADING_STANDARD) {
-color = shadeStandard(m, base.rgb, n, viewDir, geometryRoughness);
+color = shadeStandard(m, base.rgb, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample);
 color += emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample);
 } else {
 color = base.rgb;
@@ -306,8 +384,43 @@ return vec4f(linearToSrgb(clamp(result.rgb, vec3f(0.0), vec3f(1.0))), result.a);
 }
 )wgsl";
 
+inline constexpr char palette_wgsl[] = R"wgsl(struct Params {
+chunkCount: u32,
+entryTotal: u32,
+activeCount: u32,
+paletteCount: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> palette: array<vec4f>;
+@group(0) @binding(2) var<storage, read> worlds: array<f32>;
+@group(0) @binding(3) var<storage, read> inverseBinds: array<vec4f>;
+const ROW: u32 = 4194240u;
+@compute @workgroup_size(64)
+fn computePalette(@builtin(global_invocation_id) id: vec3u) {
+let s = id.x + id.y * ROW;
+if (s >= params.paletteCount) {
+return;
+}
+let o = s * 12u;
+let c0 = vec3f(worlds[o], worlds[o + 1u], worlds[o + 2u]);
+let c1 = vec3f(worlds[o + 3u], worlds[o + 4u], worlds[o + 5u]);
+let c2 = vec3f(worlds[o + 6u], worlds[o + 7u], worlds[o + 8u]);
+let c3 = vec3f(worlds[o + 9u], worlds[o + 10u], worlds[o + 11u]);
+let b0 = inverseBinds[s * 3u];
+let b1 = inverseBinds[s * 3u + 1u];
+let b2 = inverseBinds[s * 3u + 2u];
+let m0 = c0 * b0.x + c1 * b1.x + c2 * b2.x;
+let m1 = c0 * b0.y + c1 * b1.y + c2 * b2.y;
+let m2 = c0 * b0.z + c1 * b1.z + c2 * b2.z;
+let m3 = c0 * b0.w + c1 * b1.w + c2 * b2.w + c3;
+palette[s * 3u] = vec4f(m0.x, m1.x, m2.x, m3.x);
+palette[s * 3u + 1u] = vec4f(m0.y, m1.y, m2.y, m3.y);
+palette[s * 3u + 2u] = vec4f(m0.z, m1.z, m2.z, m3.z);
+}
+)wgsl";
+
 inline constexpr char skinning_wgsl[] = R"wgsl(struct Params {
-vertexCount: u32,
+chunkCount: u32,
 entryTotal: u32,
 activeCount: u32,
 _pad: u32,
@@ -317,18 +430,30 @@ entryStart: u32,
 entryCount: u32,
 prefix: u32,
 weight: f32,
+accumBase: u32,
+};
+struct Chunk {
+source: u32,
+output: u32,
+count: u32,
+paletteBase: u32,
+accumBase: u32,
+material: u32,
+morphSlot: u32,
 };
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> palette: array<mat4x4f>;
-@group(0) @binding(2) var<storage, read> source: array<u32>;
+@group(0) @binding(1) var<storage, read> palette: array<vec4f>;
+@group(0) @binding(2) var<storage, read> source: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> accum: array<atomic<i32>>;
-@group(0) @binding(4) var<storage, read_write> skinned: array<f32>;
+@group(0) @binding(4) var<storage, read_write> skinned: array<vec4f>;
 @group(0) @binding(5) var<storage, read> entries: array<u32>;
 @group(0) @binding(6) var<storage, read> activeTargets: array<ActiveTarget>;
-const SOURCE_STRIDE: u32 = 14u;
+@group(0) @binding(7) var<storage, read> chunks: array<Chunk>;
+@group(0) @binding(8) var<storage, read> morphed: array<u32>;
 const NO_MORPH: u32 = 0xffffffffu;
 const MORPH_SCALE: f32 = 1048576.0;
 const ROW: u32 = 4194240u;
+const CHUNK_ROW: u32 = 65535u;
 @compute @workgroup_size(64)
 fn morph(@builtin(global_invocation_id) id: vec3u) {
 let i = id.x + id.y * ROW;
@@ -347,14 +472,11 @@ hi = mid - 1u;
 }
 let morphTarget = activeTargets[lo];
 let e = (morphTarget.entryStart + (i - morphTarget.prefix)) * 7u;
-let slot = entries[e] * 6u;
+let slot = (morphTarget.accumBase + entries[e]) * 6u;
 for (var c = 0u; c < 6u; c++) {
 let delta = bitcast<f32>(entries[e + 1u + c]) * morphTarget.weight;
 atomicAdd(&accum[slot + c], i32(round(delta * MORPH_SCALE)));
 }
-}
-fn readVec3(base: u32) -> vec3f {
-return vec3f(bitcast<f32>(source[base]), bitcast<f32>(source[base + 1u]), bitcast<f32>(source[base + 2u]));
 }
 fn readAccum(base: u32) -> vec3f {
 return vec3f(
@@ -363,35 +485,52 @@ f32(atomicLoad(&accum[base + 1u])),
 f32(atomicLoad(&accum[base + 2u])),
 ) / MORPH_SCALE;
 }
+fn octEncode(n: vec3f) -> vec2f {
+let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+if (n.z >= 0.0) {
+return p;
+}
+return (1.0 - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+}
 @compute @workgroup_size(64)
-fn skin(@builtin(global_invocation_id) id: vec3u) {
-let v = id.x + id.y * ROW;
-if (v >= params.vertexCount) {
+fn skin(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+let c = group.x + group.y * CHUNK_ROW;
+if (c >= params.chunkCount) {
 return;
 }
-let s = v * SOURCE_STRIDE;
-var position = readVec3(s);
-var normal = readVec3(s + 3u);
-let slot = source[s + 12u];
-if (slot != NO_MORPH) {
-position += readAccum(slot * 6u);
-normal += readAccum(slot * 6u + 3u);
+let chunk = chunks[c];
+if (lane >= chunk.count) {
+return;
 }
-let joints = vec4u(source[s + 6u], source[s + 7u], source[s + 8u], source[s + 9u]);
-let w01 = unpack2x16unorm(source[s + 10u]);
-let w23 = unpack2x16unorm(source[s + 11u]);
-let m = palette[joints.x] * w01.x + palette[joints.y] * w01.y + palette[joints.z] * w23.x + palette[joints.w] * w23.y;
-let p = m * vec4f(position, 1.0);
-var n = (m * vec4f(normal, 0.0)).xyz;
+let s = (chunk.source + lane) * 3u;
+let row0 = bitcast<vec4f>(source[s]);
+let row1 = bitcast<vec4f>(source[s + 1u]);
+let skinData = source[s + 2u];
+var position = row0.xyz;
+var normal = row1.xyz;
+if (chunk.accumBase != NO_MORPH && morphed[chunk.morphSlot] != 0u) {
+let slot = (chunk.accumBase + lane) * 6u;
+position += readAccum(slot);
+normal += readAccum(slot + 3u);
+}
+let j01 = skinData.x;
+let j23 = skinData.y;
+let joints = vec4u(j01 & 0xffffu, j01 >> 16u, j23 & 0xffffu, j23 >> 16u) + chunk.paletteBase;
+let w01 = unpack2x16unorm(skinData.z);
+let w23 = unpack2x16unorm(skinData.w);
+let j = joints * 3u;
+let r0 = palette[j.x] * w01.x + palette[j.y] * w01.y + palette[j.z] * w23.x + palette[j.w] * w23.y;
+let r1 = palette[j.x + 1u] * w01.x + palette[j.y + 1u] * w01.y + palette[j.z + 1u] * w23.x + palette[j.w + 1u] * w23.y;
+let r2 = palette[j.x + 2u] * w01.x + palette[j.y + 2u] * w01.y + palette[j.z + 2u] * w23.x + palette[j.w + 2u] * w23.y;
+let h = vec4f(position, 1.0);
+let p = vec3f(dot(r0, h), dot(r1, h), dot(r2, h));
+var n = vec3f(dot(r0.xyz, normal), dot(r1.xyz, normal), dot(r2.xyz, normal));
 let len = length(n);
 n = select(vec3f(0.0, 1.0, 0.0), n / len, len > 1e-12);
-let o = v * 6u;
-skinned[o] = p.x;
-skinned[o + 1u] = p.y;
-skinned[o + 2u] = p.z;
-skinned[o + 3u] = n.x;
-skinned[o + 4u] = n.y;
-skinned[o + 5u] = n.z;
+let o = (chunk.output + lane) * 2u;
+let e = octEncode(n);
+skinned[o] = vec4f(p, e.x);
+skinned[o + 1u] = vec4f(e.y, row0.w, row1.w, bitcast<f32>(chunk.material));
 }
 )wgsl";
 

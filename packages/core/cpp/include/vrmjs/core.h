@@ -114,6 +114,9 @@ enum {
   VRM_TEXTURE_OUTLINE_WIDTH = 7,   // MToon outlineWidthMultiplyTexture (green)
   VRM_TEXTURE_UV_ANIMATION_MASK = 8,  // blue
   VRM_TEXTURE_SLOTS = 9,
+  // VRM_SHADING_STANDARD reuses the MToon-only slots.
+  VRM_TEXTURE_METALLIC_ROUGHNESS = 1,  // glTF: roughness green, metallic blue
+  VRM_TEXTURE_OCCLUSION = 2,           // glTF: red
 };
 
 // Floats of free per-material data that custom shaders read as `user`.
@@ -159,6 +162,7 @@ typedef struct vrm_material_desc {
   // VRM_SHADING_STANDARD.
   float metallic;
   float roughness;
+  float occlusionStrength;  // scales the occlusion texture's effect on ambient light
 } vrm_material_desc;
 
 typedef struct vrm_primitive_desc {
@@ -248,6 +252,51 @@ typedef struct vrm_look_at_desc {
   // Expression handles for lookUp, lookDown, lookLeft, lookRight (0 = none).
   uint32_t expressions[4];
 } vrm_look_at_desc;
+
+// Directional light shadows, as three.js DirectionalLightShadow with
+// PCFShadowMap: an orthographic depth map rendered from the light, sampled
+// with filtered comparisons (shadowRadius in texels). MToon multiplies the
+// shadow into its shading term; the standard model into its direct light.
+typedef struct vrm_shadow_desc {
+  uint32_t enabled;
+  uint32_t mapSize;     // texels per side (clamped to 16..8192)
+  float bias;           // added to the receiver's depth (0..1 depth units), usually small and negative
+  float normalBias;     // receiver offset along its normal, world units
+  float radius;         // filter radius in texels
+  float intensity;      // 0 = no darkening, 1 = full
+  // 1: fit the light's view to the casting avatars every frame (the
+  // camera fields below are ignored). 0: use the camera fields.
+  uint32_t fit;
+  float target[3];      // the light camera looks at this point...
+  float distance;       // ...from this far back along the light direction
+  float bounds[4];      // orthographic left, right, bottom, top
+  float near;
+  float far;
+} vrm_shadow_desc;
+
+// Spring bone level of detail. Each frame an avatar gets a level from how
+// large it appears (its bounding sphere's radius over the camera distance
+// times tan(fovY / 2), roughly the fraction of the screen height it covers):
+//   0  simulated every frame          (size >= thresholds[0])
+//   1  every 2nd frame                (size >= thresholds[1])
+//   2  every 4th frame                (size >= thresholds[2])
+//   3  frozen: joints keep their last rotation and follow their parents
+// Skipped frames bank their time for the next step. Avatars on the same
+// level are staggered across frames. A frozen avatar's joints settle
+// against the pose when it simulates again.
+enum {
+  VRM_SPRING_LOD_FULL = 0,
+  VRM_SPRING_LOD_HALF = 1,
+  VRM_SPRING_LOD_QUARTER = 2,
+  VRM_SPRING_LOD_FROZEN = 3,
+  VRM_SPRING_LOD_AUTO = -1,  // per-avatar override: use the world's rule
+};
+
+typedef struct vrm_spring_lod_desc {
+  uint32_t enabled;       // 0: every avatar simulates every frame (the default)
+  float thresholds[3];    // decreasing screen sizes for levels 0, 1 and 2
+  uint32_t offscreen;     // 1: avatars outside the view use at most level 2
+} vrm_spring_lod_desc;
 
 // Look-at state view (vrm_avatar_look_at), degrees:
 //   [0] yaw, [1] pitch           input, used when [5] is 0
@@ -346,13 +395,21 @@ VRM_API void vrm_world_set_material_color(vrm_world* world, uint32_t material, u
 // intensity). `direction` is the way the light travels.
 VRM_API void vrm_world_set_light(vrm_world* world, const float* direction3, const float* color3);
 VRM_API void vrm_world_set_ambient(vrm_world* world, const float* color3);
+// Configures the light's shadow map. Returns 0 on invalid input.
+VRM_API uint32_t vrm_world_set_shadow(vrm_world* world, const vrm_shadow_desc* desc);
+// The light's view-projection of the last frame (16 floats, column-major,
+// WebGPU clip space), or null when no shadow map was rendered.
+VRM_API const float* vrm_world_shadow_matrix(vrm_world* world);
+// Whether the avatar's meshes cast and receive shadows (both by default).
+VRM_API void vrm_avatar_set_shadow(vrm_world* world, uint32_t avatar, uint32_t cast, uint32_t receive);
 
 // An avatar is a node hierarchy plus the skins and primitives attached to it.
 // `parents` holds -1 for roots; `trs` holds 10 floats per node:
 // translation xyz, rotation quaternion xyzw, scale xyz.
 VRM_API uint32_t vrm_avatar_create(vrm_world* world, uint32_t nodeCount, const int32_t* parents, const float* trs);
 VRM_API void vrm_avatar_destroy(vrm_world* world, uint32_t avatar);
-// Places the whole avatar in the world (column-major 4x4).
+// Places the whole avatar in the world (column-major 4x4). It must be affine
+// (bottom row 0 0 0 1), as any translation, rotation and scale is.
 VRM_API void vrm_avatar_set_transform(vrm_world* world, uint32_t avatar, const float* matrix16);
 // The avatar's local node transforms, 10 floats per node (see vrm_avatar_create).
 VRM_API float* vrm_avatar_node_trs(vrm_world* world, uint32_t avatar);
@@ -395,6 +452,24 @@ VRM_API void vrm_world_set_spring_force(vrm_world* world, float x, float y, floa
 // sub-steps no longer than it. 0 (the default) steps once per frame, as
 // three-vrm does.
 VRM_API void vrm_world_set_spring_max_step(vrm_world* world, float maxStep);
+// Primitive merging, on by default: an avatar's opaque and masked primitives
+// whose materials share pipelines and textures (texture arrays make that
+// common) draw as one indexed draw, each vertex carrying its own material.
+// Avatars loaded from the same model share the merged index lists, so
+// merged draws still instance across avatars. Turn it off to keep one draw
+// per primitive (e.g. to sort or cull primitives individually).
+VRM_API void vrm_world_set_merging(vrm_world* world, uint32_t enabled);
+// Profiling aid: puts the joint palette, morph and skin dispatches in
+// separate compute passes, so GPU pass timestamps attribute each. Off by
+// default (one pass is cheaper).
+VRM_API void vrm_world_set_profiling(vrm_world* world, uint32_t enabled);
+// Spring level of detail (see vrm_spring_lod_desc). Returns 0 on invalid input.
+VRM_API uint32_t vrm_world_set_spring_lod(vrm_world* world, const vrm_spring_lod_desc* desc);
+// Pins an avatar to a level (VRM_SPRING_LOD_*), or VRM_SPRING_LOD_AUTO.
+// Applies whether or not the world's LOD is enabled.
+VRM_API void vrm_avatar_set_spring_lod(vrm_world* world, uint32_t avatar, int32_t level);
+// The level the avatar's springs ran at in the last frame.
+VRM_API uint32_t vrm_avatar_spring_lod(vrm_world* world, uint32_t avatar);
 
 // Which primitives draw, by their first-person annotation (VRM_VIEW_*).
 VRM_API void vrm_avatar_set_view(vrm_world* world, uint32_t avatar, uint32_t view);

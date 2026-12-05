@@ -55,12 +55,21 @@ if (native) {
     }
   }
 
-  const buildDir = join(root, 'build/wasm');
+  // --profile: the same optimized build plus a function name section, for
+  // CPU profiles (node --cpu-prof bench/core-cpu.ts --wasm ...). Written to
+  // build/vrmjs_core.profile.wasm; dist/ is left alone.
+  // --scalar-math: the hand-written SIMD kernels replaced by their scalar
+  // versions, to measure what they buy. Written to build/vrmjs_core.scalar.wasm.
+  const profile = process.argv.includes('--profile');
+  const scalar = process.argv.includes('--scalar-math');
+  const variant = profile ? 'profile' : scalar ? 'scalar' : '';
+  const buildDir = join(root, variant ? `build/wasm-${variant}` : 'build/wasm');
   const toolchain = join(emsdk, 'upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake');
-  run('cmake', ['-S', coreDir, '-B', buildDir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', `-DCMAKE_TOOLCHAIN_FILE=${toolchain}`], env);
+  run('cmake', ['-S', coreDir, '-B', buildDir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', `-DCMAKE_TOOLCHAIN_FILE=${toolchain}`,
+    `-DVRMJS_PROFILING=${profile ? 'ON' : 'OFF'}`, `-DVRMJS_SCALAR_MATH=${scalar ? 'ON' : 'OFF'}`], env);
   run('cmake', ['--build', buildDir], env);
 
-  const out = join(coreDir, 'dist/vrmjs_core.wasm');
+  const out = variant ? join(root, `build/vrmjs_core.${variant}.wasm`) : join(coreDir, 'dist/vrmjs_core.wasm');
   mkdirSync(dirname(out), { recursive: true });
   copyFileSync(join(buildDir, 'vrmjs_core.wasm'), out);
   const bytes = readFileSync(out);

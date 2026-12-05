@@ -1,0 +1,70 @@
+{
+  "recordedAt": "2026-12-05T12:25:03.489Z",
+  "environment": {
+    "browser": "chrome 158.0.8127.91",
+    "headless": true,
+    "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+    "cores": 4,
+    "os": "Windows_NT 10.0.22631",
+    "gpu": {
+      "VRM.js (webgpu)": "intel gen-11"
+    },
+    "three": "0.187.0",
+    "threeVrm": "3.6.1"
+  },
+  "model": {
+    "file": "Name.vrm",
+    "perAvatar": {
+      "springJoints": 83,
+      "colliders": 0,
+      "bones": 54,
+      "expressions": 681,
+      "constraints": 0
+    }
+  },
+  "runs": [
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/Name.vrm",
+        "avatars": 1,
+        "warmup": 5,
+        "frames": 30,
+        "render": true,
+        "mode": "full",
+        "shadows": false
+      },
+      "updateMs": {
+        "mean": 0.29983333324392636,
+        "median": 0.1900000013411045,
+        "p95": 1.2549999952316284,
+        "min": 0.11499999463558197,
+        "max": 1.2849999964237213
+      },
+      "renderCpuMs": {
+        "mean": 1.3161666663984457,
+        "median": 0.6600000001490116,
+        "p95": 3.2049999982118607,
+        "min": 0.25999999791383743,
+        "max": 8.945000000298023
+      },
+      "totalCpuMs": {
+        "mean": 1.5964999991158644,
+        "median": 0.8225000016391277,
+        "p95": 6.240000002086163,
+        "min": 0.3049999997019768,
+        "max": 9.019999995827675
+      },
+      "drawCalls": 35,
+      "triangles": 86944,
+      "loadMs": 8239.065000005066,
+      "loadEachMs": [
+        4194.659999996424
+      ],
+      "firstFrameMs": 4042.97500000149,
+      "firstFrameCpuMs": 1534.4800000041723,
+      "wasmHeapMiB": 21.6875,
+      "timerResolutionIsolated": true
+    }
+  ]
+}

@@ -100,12 +100,12 @@ void testEmptyWorld() {
   vrm_world_frame(world, 1.0f / 60.0f, 800, 600);
   Counts first = walk(world);
   CHECK(first.wellFormed);
-  CHECK(first.byOp[Op::CreateShader] == 2);           // render + skinning
-  CHECK(first.byOp[Op::CreateBindGroupLayout] == 3);  // frame, material, compute
-  CHECK(first.byOp[Op::CreatePipelineLayout] == 2);
-  CHECK(first.byOp[Op::CreateComputePipeline] == 2);  // morph + skin
-  CHECK(first.byOp[Op::CreatePipeline] == 1);         // for the default material
-  CHECK(first.byOp[Op::CreateTexture] == 1);          // white fallback
+  CHECK(first.byOp[Op::CreateShader] == 3);           // render, skinning, palette
+  CHECK(first.byOp[Op::CreateBindGroupLayout] == 5);  // frame, material, shadow map, compute, palette
+  CHECK(first.byOp[Op::CreatePipelineLayout] == 4);   // main, shadow caster, compute, palette
+  CHECK(first.byOp[Op::CreateComputePipeline] == 3);  // morph, skin, palette
+  CHECK(first.byOp[Op::CreatePipeline] == 2);         // the default material, and its shadow caster
+  CHECK(first.byOp[Op::CreateTexture] == 2);          // white fallback, 1x1 stand-in shadow map
   CHECK(first.byOp[Op::BeginComputePass] == 0);       // nothing to skin
   CHECK(first.byOp[Op::BeginPass] == 1);
   CHECK(first.byOp[Op::DrawIndexed] == 0);
@@ -220,40 +220,51 @@ void testSkinnedAvatar() {
   CHECK(world.addPrimitive(avatar, desc) == 1);  // blended, added first
   desc.material = 0;
   CHECK(world.addPrimitive(avatar, desc) == 2);  // opaque default material
-  CHECK(world.vertexHighWater() == 6);
 
   world.frame(1.0f / 60.0f, 640, 480);
+  CHECK(world.vertexHighWater() == 6);  // output vertices are laid out per frame
   Counts counts = walk(world.commands().data(), world.commands().size());
   CHECK(counts.wellFormed);
   CHECK(counts.byOp[Op::DrawIndexed] == 2);
   CHECK(counts.byOp[Op::BeginComputePass] == 1);
-  CHECK(counts.byOp[Op::Dispatch] == 1);  // skin only: no morph targets
+  CHECK(counts.byOp[Op::Dispatch] == 2);  // palette + skin: no morph targets
   CHECK(world.lastDrawCount() == 2);
-  // Both primitives share one skin, so its two matrices are written once.
-  CHECK(world.palette().size() == 32);
-  for (int i = 0; i < 32; ++i) CHECK(near(world.palette()[i], (i % 16) % 5 == 0 ? 1.0f : 0.0f));
+  // Both primitives share one skin, so its two joint worlds (4 packed
+  // columns of 3; the GPU applies the inverse binds) are written once:
+  // joint 2 sits at y = 1.
+  CHECK(world.jointWorlds().size() == 24);
+  for (int i = 0; i < 24; ++i) {
+    CHECK(near(world.jointWorlds()[i], i == 12 + 10 ? 1.0f : (i % 12) % 4 == 0 && i % 12 < 9 ? 1.0f : 0.0f));
+  }
 
   // The opaque draw must come first even though it was added second: find
-  // the material bind groups in draw order.
+  // the pipelines in draw order (the opaque one was created first). Both
+  // materials bind no textures, so they share one bind group.
   {
     const uint32_t* w = world.commands().data();
-    std::vector<uint32_t> materialGroups;
+    std::vector<uint32_t> materialGroups, pipelines;
     std::vector<uint32_t> baseVertices;
     for (uint32_t i = 0; i < world.commands().size(); i += w[i] >> 16) {
       if ((w[i] & 0xffff) == Op::SetBindGroup && w[i + 1] == 1) materialGroups.push_back(w[i + 2]);
+      if ((w[i] & 0xffff) == Op::SetPipeline) pipelines.push_back(w[i + 1]);
       if ((w[i] & 0xffff) == Op::DrawIndexed) baseVertices.push_back(w[i + 4]);
     }
-    CHECK(materialGroups.size() == 2);
-    if (materialGroups.size() == 2) CHECK(materialGroups[0] < materialGroups[1]);  // default material created first
+    CHECK(materialGroups.size() == 1);
+    CHECK(pipelines.size() == 4);  // palette, skin, opaque, blended
+    if (pipelines.size() == 4) CHECK(pipelines[2] < pipelines[3]);
     CHECK(baseVertices.size() == 2);
-    if (baseVertices.size() == 2) CHECK(baseVertices[0] == 3 && baseVertices[1] == 0);
+    // Vertices are pulled through the draw record, not the base vertex.
+    if (baseVertices.size() == 2) CHECK(baseVertices[0] == 0 && baseVertices[1] == 0);
   }
+  // Same geometry, different materials: one shared mesh, two output ranges.
+  CHECK(world.meshCount() == 1);
+  CHECK(world.sourceVertexHighWater() == 3);
 
   // Moving the avatar moves every joint matrix by the same transform.
   float moved[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1};
   CHECK(world.setAvatarTransform(avatar, moved));
   world.frame(1.0f / 60.0f, 640, 480);
-  CHECK(near(world.palette()[12], 5) && near(world.palette()[16 + 12], 5));
+  CHECK(near(world.jointWorlds()[9], 5) && near(world.jointWorlds()[12 + 9], 5));
   CHECK(countOp(world, Op::CreateBuffer) == 0);
   CHECK(countOp(world, Op::CreateBindGroup) == 0);
 }
@@ -271,21 +282,48 @@ void testBufferGrowth() {
   world.frame(0.0f, 100, 100);
   Counts counts = walk(world.commands().data(), world.commands().size());
   CHECK(counts.wellFormed);
-  CHECK(counts.byOp[Op::DrawIndexed] == 300);
+  // One avatar, one material: the 300 primitives merge into one draw.
+  CHECK(counts.byOp[Op::DrawIndexed] == 1);
+  CHECK(world.lastDrawCount() == 1 && world.lastDrawCallCount() == 1);
+  CHECK(world.mergedIndexListCount() == 1);
+  {
+    const uint32_t* w = world.commands().data();
+    for (uint32_t i = 0; i < world.commands().size(); i += w[i] >> 16) {
+      if ((w[i] & 0xffff) == Op::DrawIndexed) CHECK(w[i + 1] == 900 && w[i + 2] == 1);
+    }
+  }
   CHECK(counts.byOp[Op::Destroy] >= 2);  // old palette + draw buffers
-  CHECK(world.palette().size() == 300 * 16);
+  CHECK(world.jointWorlds().size() == 300 * 12);
   world.frame(0.0f, 100, 100);
   counts = walk(world.commands().data(), world.commands().size());
   CHECK(counts.byOp[Op::Destroy] == 0 && counts.byOp[Op::CreateBuffer] == 0);
 
-  // Growing the vertex arena past its initial capacity copies the preserved
-  // buffers (source, uv) into the new ones.
+  // Unmerged: one mesh, one material, a single draw of 300 instances.
+  world.setMerging(false);
+  world.frame(0.0f, 100, 100);
+  CHECK(world.lastDrawCount() == 300 && world.lastDrawCallCount() == 1);
+  CHECK(world.mergedIndexListCount() == 0);
+  {
+    const uint32_t* w = world.commands().data();
+    for (uint32_t i = 0; i < world.commands().size(); i += w[i] >> 16) {
+      if ((w[i] & 0xffff) == Op::DrawIndexed) CHECK(w[i + 2] == 300 && w[i + 5] == 0);
+    }
+  }
+  world.setMerging(true);
+
+  // All 300 share one mesh.
+  CHECK(world.meshCount() == 1);
+  CHECK(world.sourceVertexHighWater() == 3);
+
+  // Growing the vertex arenas past their initial capacity copies the
+  // preserved source buffer into the new one.
   std::vector<float> big(5000 * 3, 0.0f);
   desc.vertexCount = 5000;
   desc.positions = big.data();
   CHECK(world.addPrimitive(avatar, desc) != 0);
   world.frame(0.0f, 100, 100);
-  CHECK(countOp(world, Op::CopyBuffer) >= 2);
+  CHECK(countOp(world, Op::CopyBuffer) >= 1);
+  CHECK(world.meshCount() == 2);
 }
 
 // Builds a two-bone humanoid: hips at y = 1 under a root rotated 90 degrees
@@ -413,7 +451,7 @@ void testMorphsAndExpressions() {
   // Nothing active: no morph dispatch, no clears.
   world.frame(0, 100, 100);
   CHECK(world.lastActiveTargetCount() == 0);
-  CHECK(countOp(world, Op::Dispatch) == 1);
+  CHECK(countOp(world, Op::Dispatch) == 2);  // palette + skin
   CHECK(countOp(world, Op::ClearBuffer) == 0);
 
   // Blink at 0.4 snaps to 0; at 0.6 snaps to 1.
@@ -424,7 +462,7 @@ void testMorphsAndExpressions() {
   world.frame(0, 100, 100);
   CHECK(near(world.morphWeight(avatar, 0, 1), 1));
   CHECK(world.lastActiveTargetCount() == 2);  // one target, two primitives
-  CHECK(countOp(world, Op::Dispatch) == 2);
+  CHECK(countOp(world, Op::Dispatch) == 3);
   CHECK(countOp(world, Op::ClearBuffer) == 2);
 
   // Happy at 0.5 blocks blink entirely and tints the material halfway.
@@ -452,7 +490,7 @@ void testMorphsAndExpressions() {
   CHECK(near(world.gpuMaterial(material).baseColor[1], 1));
   world.frame(0, 100, 100);
   CHECK(countOp(world, Op::ClearBuffer) == 0);
-  CHECK(countOp(world, Op::WriteBuffer) == 4);  // frame, params, palette, draws
+  CHECK(countOp(world, Op::WriteBuffer) == 3);  // frame, params, joint worlds (draws are unchanged)
 }
 
 void testMaterials() {
@@ -504,9 +542,12 @@ void testMaterials() {
   world.frame(0, 100, 100);
   CHECK(world.lastDrawCount() == 3);
   CHECK(world.lastOutlineCount() == 1);
-  CHECK(countOp(world, Op::DrawIndexed) == 3);
+  // The two surfaces share mesh, pipeline and bind group: one instanced
+  // draw (each instance reads its own material record), then the outline.
+  CHECK(countOp(world, Op::DrawIndexed) == 2);
+  CHECK(world.lastDrawCallCount() == 2);
   // Surface pipelines for both materials are shared; the outline has its own.
-  CHECK(countOp(world, Op::SetPipeline) == 3);  // skin + surface + outline
+  CHECK(countOp(world, Op::SetPipeline) == 4);  // palette + skin + surface + outline
 
   // Custom shaders: a hook replaces its default, the rest stay.
   const char hooks[] = "fn shadingHook(s: Surface, dotNL: f32, shift: f32, toony: f32) -> f32 { return 1.0; }";
@@ -521,7 +562,7 @@ void testMaterials() {
   CHECK(!world.setMaterialShader(plain, 5));
   world.frame(0, 100, 100);
   CHECK(countOp(world, Op::CreateShader) == 1);
-  CHECK(countOp(world, Op::SetPipeline) == 4);
+  CHECK(countOp(world, Op::SetPipeline) == 5);
 
   // Colours: set directly, and blended by expressions from the new value.
   const float red[4] = {1, 0, 0, 1};
@@ -632,6 +673,112 @@ struct SpringRig {
 
 float distance3(const float* a, const float* b) {
   return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
+
+void testSpringLod() {
+  // Pinned levels. Gravity with full drag (no inertia), so each step moves
+  // the tail and skipped frames do not.
+  {
+    SpringRig rig(2, 0, 1.0f);
+    rig.world.setAvatarSpringLod(rig.avatar, VRM_SPRING_LOD_HALF);
+    rig.run(1);
+    float last[3];
+    std::memcpy(last, rig.world.springTail(rig.avatar, 0), sizeof last);
+    int moved = 0;
+    for (int i = 0; i < 8; ++i) {
+      rig.run(1);
+      const float* now = rig.world.springTail(rig.avatar, 0);
+      if (distance3(now, last) > 1e-6f) ++moved;
+      std::memcpy(last, now, sizeof last);
+    }
+    CHECK(moved == 4);  // every other frame
+    CHECK(rig.world.avatarSpringLod(rig.avatar) == VRM_SPRING_LOD_HALF);
+    // Banked steps still get there: the bone hangs down.
+    rig.run(600);
+    float t[3];
+    rig.tail(t);
+    CHECK(near(t[0], 0, 0.02f) && near(t[1], 0, 0.02f));
+
+    // Frozen: the simulation stops, the joint keeps its rotation and
+    // follows the avatar rigidly.
+    rig.world.setAvatarSpringLod(rig.avatar, VRM_SPRING_LOD_FROZEN);
+    rig.run(1);
+    float before[3];
+    std::memcpy(before, rig.world.springTail(rig.avatar, 0), sizeof before);
+    const float moveBy[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1};
+    rig.world.setAvatarTransform(rig.avatar, moveBy);
+    rig.run(10);
+    const float* sim = rig.world.springTail(rig.avatar, 0);
+    CHECK(distance3(sim, before) < 1e-6f);
+    rig.tail(t);
+    CHECK(near(t[0], 5, 0.02f) && near(t[1], 0, 0.02f));
+    CHECK(rig.world.avatarSpringLod(rig.avatar) == VRM_SPRING_LOD_FROZEN);
+
+    // Back to full rate: the joints settle against the pose (no snap from
+    // the stale tail), then simulate every frame.
+    rig.world.setAvatarSpringLod(rig.avatar, VRM_SPRING_LOD_FULL);
+    rig.run(1);
+    rig.tail(t);
+    // Near the rest pose at the new place (one gravity step of 0.03 m), not hanging.
+    CHECK(near(t[0], 6, 0.05f) && near(t[1], 1, 0.05f));
+  }
+
+  // Reduced rates track the full-rate swing: banked steps scale drag and
+  // forces by the frames they cover. (Without the force scaling, half rate
+  // drifted 0.53 m here.)
+  for (const auto& [level, limit] : {std::pair{VRM_SPRING_LOD_HALF, 0.15f}, std::pair{VRM_SPRING_LOD_QUARTER, 0.3f}}) {
+    float full[3], reduced[3];
+    SpringRig a(2, 0.2f, 0.15f), b(2, 0.2f, 0.15f);
+    b.world.setAvatarSpringLod(b.avatar, level);
+    float worst = 0;
+    for (int f = 0; f < 120; ++f) {  // 2 s of a 1 m bone swinging down from horizontal
+      a.run(1), b.run(1);
+      a.tail(full), b.tail(reduced);
+      worst = std::max(worst, distance3(full, reduced));
+    }
+    std::printf("spring LOD %d: worst deviation from full rate over 2 s: %.3f m on a 1 m bone\n", level, worst);
+    CHECK(worst < limit);
+  }
+
+  // Automatic levels from on-screen size.
+  {
+    SpringRig rig(2, 0, 1.0f);
+    const float positions[6] = {0, 0, 0, 0, 2, 0};  // reaches 2 m from the origin
+    vrm_primitive_desc desc{};
+    desc.vertexCount = 2;
+    desc.positions = positions;
+    CHECK(rig.world.addPrimitive(rig.avatar, desc) == 1);
+    vrm_spring_lod_desc lod{1, {0.25f, 0.1f, 0.03f}, 1};
+    CHECK(rig.world.setSpringLod(lod));
+    auto levelAt = [&](float z, float lookZ) {
+      const float camera[9] = {0, 0, z, 0, 0, lookZ, 0.5235988f, 0.1f, 2000};  // 30 degree fov
+      rig.world.setCamera(camera);
+      rig.run(1);
+      return rig.world.avatarSpringLod(rig.avatar);
+    };
+    // No humanoid: the bound is a 2 m sphere around the avatar origin.
+    // size = 2 / distance / tan(15 deg)
+    CHECK(levelAt(10, 0) == VRM_SPRING_LOD_FULL);       // 0.75
+    CHECK(levelAt(50, 0) == VRM_SPRING_LOD_HALF);       // 0.15
+    CHECK(levelAt(150, 0) == VRM_SPRING_LOD_QUARTER);   // 0.05
+    CHECK(levelAt(1000, 0) == VRM_SPRING_LOD_FROZEN);   // 0.0075
+    CHECK(levelAt(10, 20) == VRM_SPRING_LOD_QUARTER);   // close but behind the camera
+    lod.offscreen = 0;
+    CHECK(rig.world.setSpringLod(lod));
+    CHECK(levelAt(10, 20) == VRM_SPRING_LOD_FULL);
+    // A pinned level wins; disabling LOD simulates every frame.
+    rig.world.setAvatarSpringLod(rig.avatar, VRM_SPRING_LOD_HALF);
+    CHECK(levelAt(1000, 0) == VRM_SPRING_LOD_HALF);
+    rig.world.setAvatarSpringLod(rig.avatar, VRM_SPRING_LOD_AUTO);
+    lod.enabled = 0;
+    CHECK(rig.world.setSpringLod(lod));
+    CHECK(levelAt(1000, 0) == VRM_SPRING_LOD_FULL);
+
+    vrm_spring_lod_desc bad{1, {0.1f, 0.2f, 0.03f}, 1};  // not decreasing
+    CHECK(!rig.world.setSpringLod(bad));
+    bad = {1, {0.25f, 0.1f, NAN}, 1};
+    CHECK(!rig.world.setSpringLod(bad));
+  }
 }
 
 void testSprings() {
@@ -1060,6 +1207,8 @@ void testFirstPerson() {
   desc.firstPerson = 9;
   CHECK(world.addPrimitive(avatar, desc) == 0);
 
+  // One draw per primitive first, then merged (same material: one draw).
+  world.setMerging(false);
   world.frame(0, 10, 10);
   CHECK((drawCounts(world) == std::vector<uint32_t>{6, 6, 6}));
   CHECK(world.setView(avatar, VRM_VIEW_FIRST_PERSON));
@@ -1069,8 +1218,275 @@ void testFirstPerson() {
   world.frame(0, 10, 10);
   CHECK((drawCounts(world) == std::vector<uint32_t>{6, 6}));  // full, eye mesh
   CHECK(!world.setView(avatar, 7));
+  world.setMerging(true);
+  world.frame(0, 10, 10);
+  CHECK((drawCounts(world) == std::vector<uint32_t>{12}));
+  world.setView(avatar, VRM_VIEW_FIRST_PERSON);
+  world.frame(0, 10, 10);
+  CHECK((drawCounts(world) == std::vector<uint32_t>{9}));
+  world.setView(avatar, VRM_VIEW_ALL);
+  world.frame(0, 10, 10);
+  CHECK((drawCounts(world) == std::vector<uint32_t>{18}));
+  CHECK(world.mergedIndexListCount() == 1);  // lists for other views were freed
+}
+
+// Clip-space position of `p` under a column-major matrix.
+void project(const float* m, const float* p, float* out) {
+  float r[4];
+  for (int i = 0; i < 4; ++i) r[i] = m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i];
+  for (int i = 0; i < 3; ++i) out[i] = r[i] / r[3];
+}
+
+void testShadows() {
+  vrmjs::World world;
+  uint32_t passes[2];
+  auto beginPasses = [&]() {
+    return walk(world.commands().data(), world.commands().size()).byOp[vrmjs::protocol::Op::BeginPass];
+  };
+  const uint32_t avatar = makeHead(world);
+  const uint32_t joints[2] = {0, 1};  // hips, head
+  const uint32_t skin = world.addSkin(avatar, 2, joints, nullptr);
+  const float positions[12] = {0, 0, 0, 0.3f, 0, 0, 0, 1.6f, 0, 0.3f, 1.6f, 0.2f};
+  const uint16_t jointIdx[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0};
+  const float weights[16] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0.5f, 0.5f, 0, 0};
+  vrm_primitive_desc desc{};
+  desc.skin = skin;
+  desc.vertexCount = 4;
+  desc.positions = positions;
+  desc.joints = jointIdx;
+  desc.weights = weights;
+  CHECK(world.addPrimitive(avatar, desc) == 1);
+
+  world.frame(0, 10, 10);
+  passes[0] = beginPasses();
+  CHECK(passes[0] == 1);  // off by default
+  CHECK(world.shadowMatrix() == nullptr);
+
+  vrm_shadow_desc shadow{};
+  shadow.enabled = 1;
+  shadow.mapSize = 512;
+  shadow.radius = 1;
+  shadow.intensity = 1;
+  shadow.fit = 1;
+  CHECK(world.setShadow(shadow));
+  const float dir[3] = {-0.6f, -0.5f, -0.62f}, white[3] = {1, 1, 1};
+  world.setLight(dir, white);
+
+  // The fitted light frustum holds every skinned vertex, however the joints move.
+  float* trs = world.nodeTrs(avatar);
+  const float turns[3][4] = {{0, 0, 0, 1}, {0, 0, 0.7071068f, 0.7071068f}, {0.7071068f, 0, 0, -0.7071068f}};
+  for (const auto& q : turns) {
+    std::memcpy(trs + 13, q, sizeof q);  // the head joint (node 1)
+    trs[0] = q[2] * 3;                   // and move the whole avatar
+    world.frame(0, 10, 10);
+    CHECK(beginPasses() == 2);
+    const float* m = world.shadowMatrix();
+    CHECK(m != nullptr);
+    if (!m) break;
+    for (uint32_t v = 0; v < 4; ++v) {
+      float skinned[3] = {0, 0, 0};
+      for (int k = 0; k < 4; ++k) {
+        const float w = weights[v * 4 + k];
+        if (w == 0) continue;
+        float p[3];
+        vrmjs::math::transformPoint(world.nodeWorld(avatar, joints[jointIdx[v * 4 + k]]), positions + v * 3, p);
+        for (int c = 0; c < 3; ++c) skinned[c] += w * p[c];
+      }
+      float clip[3];
+      project(m, skinned, clip);
+      CHECK(std::fabs(clip[0]) < 1 && std::fabs(clip[1]) < 1 && clip[2] > 0 && clip[2] < 1);
+    }
+  }
+
+  // Nothing casts: no shadow pass.
+  world.setAvatarShadow(avatar, false, true);
+  world.frame(0, 10, 10);
+  CHECK(beginPasses() == 1 && world.shadowMatrix() == nullptr);
+  world.setAvatarShadow(avatar, true, true);
+
+  // A fixed light camera, as three.js: target (0, 1, 0) seen from 2 m back.
+  const float back[3] = {0, 0, -1};
+  world.setLight(back, white);
+  shadow.fit = 0;
+  shadow.target[1] = 1;
+  shadow.distance = 2;
+  shadow.bounds[0] = -1, shadow.bounds[1] = 1, shadow.bounds[2] = -0.5f, shadow.bounds[3] = 0.5f;
+  shadow.near = 1, shadow.far = 3;
+  CHECK(world.setShadow(shadow));
+  world.frame(0, 10, 10);
+  const float* m = world.shadowMatrix();
+  CHECK(m != nullptr);
+  if (m) {
+    const float a[3] = {0, 1, 0}, b[3] = {1, 1.5f, 1};
+    float clip[3];
+    project(m, a, clip);
+    CHECK(near(clip[0], 0) && near(clip[1], 0) && near(clip[2], 0.5f));
+    project(m, b, clip);
+    CHECK(near(clip[0], 1) && near(clip[1], 1) && near(clip[2], 0));
+  }
+
+  // Validation.
+  vrm_shadow_desc bad = shadow;
+  bad.bias = NAN;
+  CHECK(!world.setShadow(bad));
+  bad = shadow;
+  bad.bounds[1] = bad.bounds[0];
+  CHECK(!world.setShadow(bad));
+  shadow.enabled = 0;
+  CHECK(world.setShadow(shadow));
+  world.frame(0, 10, 10);
+  CHECK(beginPasses() == 1);
 }
 }  // namespace
+
+// Avatars loaded from the same model share their geometry; each keeps its
+// own output vertices, morph accumulator and weights.
+void testMeshSharing() {
+  vrmjs::World world;
+  const int32_t parent = -1;
+  const float positions[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+  const float other[9] = {0, 0, 0, 2, 0, 0, 0, 2, 0};
+  const float deltas[9] = {0, 0, 0, 0, 0, 0, 0, 0, 1};
+  vrm_primitive_desc desc{};
+  desc.vertexCount = 3;
+  desc.positions = positions;
+  desc.morphTargetCount = 1;
+  desc.morphPositions = deltas;
+  const uint32_t a = world.createAvatar(1, &parent, kIdentityTrs);
+  const uint32_t b = world.createAvatar(1, &parent, kIdentityTrs);
+  const uint32_t c = world.createAvatar(1, &parent, kIdentityTrs);
+  CHECK(world.addPrimitive(a, desc) == 1);
+  CHECK(world.addPrimitive(b, desc) == 1);
+  desc.positions = other;
+  CHECK(world.addPrimitive(c, desc) == 1);
+  CHECK(world.meshCount() == 2);
+  CHECK(world.sourceVertexHighWater() == 6);
+
+  // Weights are per avatar: only a's target is active.
+  CHECK(world.setMorphWeight(a, 0, 0, 1.0f));
+  world.frame(0.0f, 100, 100);
+  CHECK(world.vertexHighWater() == 9);
+  CHECK(world.lastActiveTargetCount() == 1);
+  CHECK(countOp(world, Op::Dispatch) == 3);  // palette, morph, skin
+  CHECK(world.setMorphWeight(b, 0, 0, 0.5f));
+  world.frame(0.0f, 100, 100);
+  CHECK(world.lastActiveTargetCount() == 2);
+  CHECK(world.lastDrawCount() == 3);
+
+  // The mesh lives while any avatar uses it; its ranges are then reused.
+  world.destroyAvatar(a);
+  CHECK(world.meshCount() == 2);
+  world.destroyAvatar(b);
+  CHECK(world.meshCount() == 1);
+  world.frame(0.0f, 100, 100);
+  CHECK(world.lastDrawCount() == 1);
+  const uint32_t d = world.createAvatar(1, &parent, kIdentityTrs);
+  desc.positions = positions;
+  CHECK(world.addPrimitive(d, desc) == 1);
+  CHECK(world.meshCount() == 2);
+  CHECK(world.sourceVertexHighWater() == 6);
+  CHECK(world.vertexHighWater() == 9);
+  world.frame(0.0f, 100, 100);
+  CHECK(countOp(world, Op::DrawIndexed) == 2);
+}
+
+// Textures are packed into texture arrays by size, format and mip count at
+// the next frame; materials binding the same arrays share a bind group.
+void testTextureArrays() {
+  vrmjs::World world;
+  world.frame(0, 10, 10);
+  std::vector<uint32_t> pixels(16, 0xff0000ffu);
+  const uint32_t a = world.addTexture(0, pixels.data(), 4, 4, TextureFormat::Rgba8UnormSrgb, TextureFlags::GenerateMips);
+  const uint32_t b = world.addTexture(0, pixels.data(), 4, 4, TextureFormat::Rgba8UnormSrgb, TextureFlags::GenerateMips);
+  const uint32_t c = world.addTexture(0, pixels.data(), 2, 2, TextureFormat::Rgba8UnormSrgb, TextureFlags::GenerateMips);
+  const uint32_t linear = world.addTexture(0, pixels.data(), 4, 4, TextureFormat::Rgba8Unorm, TextureFlags::GenerateMips);
+  vrm_material_desc desc = whiteMaterial();
+  desc.baseColorTexture = a;
+  desc.textures[VRM_TEXTURE_SHADE] = c;
+  const uint32_t first = world.addMaterial(desc);
+  desc.baseColorTexture = b;  // another layer of the same array
+  const uint32_t second = world.addMaterial(desc);
+  desc.textures[VRM_TEXTURE_NORMAL] = linear;
+  const uint32_t third = world.addMaterial(desc);
+  CHECK(first && second && third);
+  world.frame(0, 10, 10);
+  CHECK(countOp(world, Op::CreateTextureArray) == 3);  // 4x4 sRGB (2 layers), 2x2 sRGB, 4x4 linear
+  CHECK(countOp(world, Op::CopyTextureToLayer) == 4);
+  CHECK(countOp(world, Op::CreateBindGroup) == 2);     // first and second share one
+  CHECK(world.textureArrayCount() == 3);
+  CHECK(world.textureLayer(a) == 0 && world.textureLayer(b) == 1);
+  CHECK(world.gpuMaterial(second).layers[VRM_TEXTURE_BASE] == 1);
+
+  // A freed layer is reused by the next texture of that class; an array goes
+  // when its last layer does.
+  world.removeTexture(a);
+  const uint32_t d = world.addTexture(0, pixels.data(), 4, 4, TextureFormat::Rgba8UnormSrgb, TextureFlags::GenerateMips);
+  world.frame(0, 10, 10);
+  CHECK(countOp(world, Op::CreateTextureArray) == 0);
+  CHECK(world.textureLayer(d) == 0);
+  world.removeTexture(c);
+  world.frame(0, 10, 10);
+  CHECK(world.textureArrayCount() == 2);
+  // A texture removed before it was packed never reaches an array.
+  const uint32_t e = world.addTexture(0, pixels.data(), 8, 8, TextureFormat::Rgba8UnormSrgb, 0);
+  world.removeTexture(e);
+  world.frame(0, 10, 10);
+  CHECK(countOp(world, Op::CreateTextureArray) == 0);
+}
+
+// Opaque primitives with different materials but the same pipelines and
+// bind group merge per avatar; so do consecutive blended ones (keeping their
+// order); avatars from the same model share the merged lists and draw as
+// instances.
+void testPrimitiveMerging() {
+  vrmjs::World world;
+  vrm_material_desc red = whiteMaterial();
+  red.baseColor[1] = red.baseColor[2] = 0;
+  vrm_material_desc blue = whiteMaterial();
+  blue.baseColor[0] = blue.baseColor[1] = 0;
+  vrm_material_desc glass = whiteMaterial();
+  glass.alphaMode = VRM_ALPHA_BLEND;
+  vrm_material_desc tint = glass;
+  tint.baseColor[3] = 0.5f;
+  const uint32_t mats[4] = {world.addMaterial(red), world.addMaterial(blue), world.addMaterial(glass),
+                            world.addMaterial(tint)};
+  const int32_t parent = -1;
+  const float positions[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+  vrm_primitive_desc desc{};
+  desc.vertexCount = 3;
+  desc.positions = positions;
+  uint32_t avatars[2];
+  for (uint32_t& a : avatars) {
+    a = world.createAvatar(1, &parent, kIdentityTrs);
+    for (uint32_t m : mats) {
+      desc.material = m;
+      CHECK(world.addPrimitive(a, desc) != 0);
+    }
+  }
+  world.frame(0, 10, 10);
+  CHECK(world.lastDrawCount() == 4);  // per avatar: red + blue, glass + tint
+  CHECK(world.mergedIndexListCount() == 1);  // both pairs have the same layout
+  CHECK(world.vertexHighWater() == 24);
+  // The merged pair of both avatars is one instanced draw of 6 indices.
+  bool found = false;
+  const uint32_t* w = world.commands().data();
+  for (uint32_t i = 0; i < world.commands().size(); i += w[i] >> 16) {
+    if ((w[i] & 0xffff) == Op::DrawIndexed && w[i + 1] == 6) found = w[i + 2] == 2;
+  }
+  CHECK(found);
+
+  world.setMerging(false);
+  world.frame(0, 10, 10);
+  CHECK(world.lastDrawCount() == 8);
+  CHECK(world.mergedIndexListCount() == 0);
+
+  // A destroyed avatar's block is reused; the survivor keeps drawing merged.
+  world.setMerging(true);
+  world.destroyAvatar(avatars[0]);
+  world.frame(0, 10, 10);
+  CHECK(world.lastDrawCount() == 2);
+  CHECK(world.mergedIndexListCount() == 1);
+}
 
 int main() {
   CHECK(vrm_protocol_version() == kVersion);
@@ -1079,6 +1495,9 @@ int main() {
   testValidation();
   testSkinnedAvatar();
   testBufferGrowth();
+  testMeshSharing();
+  testTextureArrays();
+  testPrimitiveMerging();
   testHumanoid();
   testMorphsAndExpressions();
   testMaterials();
@@ -1089,6 +1508,8 @@ int main() {
   testLookAt();
   testAnimation();
   testFirstPerson();
+  testShadows();
+  testSpringLod();
   if (failures == 0) std::printf("test_world: all checks passed\n");
   return failures == 0 ? 0 : 1;
 }

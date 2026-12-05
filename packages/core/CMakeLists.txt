@@ -23,14 +23,32 @@ if(EMSCRIPTEN)
   set_target_properties(vrmjs_core PROPERTIES SUFFIX ".wasm")
   target_include_directories(vrmjs_core PRIVATE cpp/include cpp/src)
   target_compile_options(vrmjs_core PRIVATE ${VRMJS_COMMON_FLAGS} -O3 -msimd128 -flto)
+  option(VRMJS_PROFILING "Keep function names in the .wasm for CPU profiles" OFF)
+  if(VRMJS_PROFILING)
+    # Binaryen's inliner ignores noinline: link at -O1 (no Binaryen
+    # inlining) but keep LLVM's link-time optimization at -O3.
+    set(VRMJS_LINK_OPT -O1 -Wl,--lto-O3)
+  else()
+    set(VRMJS_LINK_OPT -O3)
+  endif()
   target_link_options(vrmjs_core PRIVATE
-    -O3 -flto
+    ${VRMJS_LINK_OPT} -flto
     --no-entry
     -sSTANDALONE_WASM=1
     -sALLOW_MEMORY_GROWTH=1
     -sINITIAL_MEMORY=2097152
     -sMALLOC=emmalloc
   )
+  option(VRMJS_SCALAR_MATH "Use the scalar math instead of the SIMD kernels (for comparison)" OFF)
+  if(VRMJS_SCALAR_MATH)
+    target_compile_definitions(vrmjs_core PRIVATE VRMJS_SCALAR_MATH)
+  endif()
+  if(VRMJS_PROFILING)
+    # The per-frame stages stay out of line (VRMJS_STAGE in world.cpp), so
+    # profiles attribute time to them; all else is inlined as in release.
+    target_compile_definitions(vrmjs_core PRIVATE VRMJS_PROFILING)
+    target_link_options(vrmjs_core PRIVATE --profiling-funcs)
+  endif()
 else()
   add_library(vrmjs_core STATIC ${VRMJS_CORE_SOURCES})
   target_include_directories(vrmjs_core PUBLIC cpp/include cpp/src)

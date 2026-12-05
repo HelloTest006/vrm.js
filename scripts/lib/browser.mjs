@@ -18,7 +18,11 @@ export async function launchBrowser({ headed = false } = {}) {
   let lastError;
   for (const channel of channels) {
     try {
-      const browser = await chromium.launch({ channel, headless: !headed, args: GPU_ARGS });
+      // VRMJS_JS_FLAGS passes V8 flags through, for engine experiments.
+      const jsFlags = process.env.VRMJS_JS_FLAGS ? [`--js-flags=${process.env.VRMJS_JS_FLAGS}`] : [];
+      // Full-resolution GPU timestamps (Chrome rounds them to 100 us otherwise).
+      if (process.env.VRMJS_GPU_TIMING) jsFlags.push('--enable-webgpu-developer-features');
+      const browser = await chromium.launch({ channel, headless: !headed, args: [...GPU_ARGS, ...jsFlags] });
       return { browser, channel };
     } catch (error) {
       lastError = error;

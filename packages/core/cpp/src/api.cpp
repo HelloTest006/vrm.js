@@ -84,6 +84,16 @@ void vrm_world_set_ambient(vrm_world* world, const float* color3) {
   if (color3) world->impl.setAmbient(color3);
 }
 
+uint32_t vrm_world_set_shadow(vrm_world* world, const vrm_shadow_desc* desc) {
+  return desc && world->impl.setShadow(*desc) ? 1 : 0;
+}
+
+const float* vrm_world_shadow_matrix(vrm_world* world) { return world->impl.shadowMatrix(); }
+
+void vrm_avatar_set_shadow(vrm_world* world, uint32_t avatar, uint32_t cast, uint32_t receive) {
+  world->impl.setAvatarShadow(avatar, cast != 0, receive != 0);
+}
+
 uint32_t vrm_avatar_create(vrm_world* world, uint32_t nodeCount, const int32_t* parents, const float* trs) {
   return world->impl.createAvatar(nodeCount, parents, trs);
 }
@@ -148,6 +158,20 @@ void vrm_world_set_spring_force(vrm_world* world, float x, float y, float z) {
 }
 
 void vrm_world_set_spring_max_step(vrm_world* world, float maxStep) { world->impl.setSpringMaxStep(maxStep); }
+
+void vrm_world_set_merging(vrm_world* world, uint32_t enabled) { world->impl.setMerging(enabled != 0); }
+
+void vrm_world_set_profiling(vrm_world* world, uint32_t enabled) { world->impl.setProfiling(enabled != 0); }
+
+uint32_t vrm_world_set_spring_lod(vrm_world* world, const vrm_spring_lod_desc* desc) {
+  return desc && world->impl.setSpringLod(*desc) ? 1 : 0;
+}
+
+void vrm_avatar_set_spring_lod(vrm_world* world, uint32_t avatar, int32_t level) {
+  world->impl.setAvatarSpringLod(avatar, level);
+}
+
+uint32_t vrm_avatar_spring_lod(vrm_world* world, uint32_t avatar) { return world->impl.avatarSpringLod(avatar); }
 
 void vrm_avatar_set_view(vrm_world* world, uint32_t avatar, uint32_t view) { world->impl.setView(avatar, view); }
 

@@ -4,7 +4,7 @@
 
 namespace vrmjs::protocol {
 
-inline constexpr uint32_t kVersion = 4;
+inline constexpr uint32_t kVersion = 6;
 
 namespace Op {
 enum : uint32_t {
@@ -32,6 +32,8 @@ enum : uint32_t {
   EndComputePass = 22,
   ClearBuffer = 23,
   CopyBuffer = 24,
+  CreateTextureArray = 25,
+  CopyTextureToLayer = 26,
 };
 }
 
@@ -77,6 +79,8 @@ enum : uint32_t {
   DepthTest = 1,
   DepthWrite = 2,
   AlphaBlend = 4,
+  ShadowCaster = 8,
+  ShadowAlphaTest = 16,
 };
 }
 
@@ -109,6 +113,9 @@ enum : uint32_t {
   StorageBuffer = 3,
   Texture2D = 4,
   FilteringSampler = 5,
+  DepthTexture2D = 6,
+  ComparisonSampler = 7,
+  Texture2DArray = 8,
 };
 }
 
@@ -124,6 +131,7 @@ namespace TextureFormat {
 enum : uint32_t {
   Rgba8Unorm = 1,
   Rgba8UnormSrgb = 2,
+  Depth32Float = 3,
 };
 }
 
@@ -165,6 +173,13 @@ enum : uint32_t {
 namespace Target {
 enum : uint32_t {
   Surface = 0,
+};
+}
+
+namespace CompareFunction {
+enum : uint32_t {
+  None = 0,
+  LessEqual = 1,
 };
 }
 

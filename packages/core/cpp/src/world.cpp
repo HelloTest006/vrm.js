@@ -4,10 +4,19 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string_view>
 
 #include "generated/protocol.h"
 #include "generated/shaders.h"
+
+// Profiling builds keep the per-frame stages out of line, so CPU profiles
+// attribute time to them; everything inside keeps release inlining.
+#ifdef VRMJS_PROFILING
+#define VRMJS_STAGE __attribute__((noinline))
+#else
+#define VRMJS_STAGE
+#endif
 
 namespace vrmjs {
 
@@ -15,7 +24,7 @@ using namespace protocol;
 
 namespace {
 
-constexpr uint32_t kFrameUniformBytes = 192;
+constexpr uint32_t kFrameUniformBytes = 288;
 constexpr uint32_t kParamsBytes = 16;
 constexpr uint32_t kNone = 0xffffffffu;
 constexpr uint32_t kNoMorph = 0xffffffffu;
@@ -24,8 +33,12 @@ constexpr uint32_t kMaxWorkgroupsPerDimension = 65535;
 const uint32_t kWhitePixel = 0xffffffffu;
 const char kMorphEntry[] = "morph";
 const char kSkinEntry[] = "skin";
+const char kPaletteEntry[] = "computePalette";
 constexpr uint32_t kFlagDoubleSided = 0x10000u;
 constexpr uint32_t kOutlineVariant = 1;
+constexpr float kShadowFitMargin = 0.05f;  // metres around the fitted casters
+constexpr float kShadowFitStep = 0.25f;    // the fitted extent grows in these steps
+constexpr float kMaxBankedStep = 0.25f;    // spring LOD: longer banked steps settle instead
 
 
 constexpr float kMorphEpsilon = 1e-7f;   // smaller deltas are dropped at load
@@ -38,6 +51,33 @@ void dispatchFor(CommandStream& out, uint32_t invocations) {
   const uint32_t y = (groups + kMaxWorkgroupsPerDimension - 1) / kMaxWorkgroupsPerDimension;
   out.emit(Op::Dispatch, x, y, 1);
 }
+
+// A 128-bit content hash (two independent 64-bit lanes) for sharing meshes.
+struct Hasher {
+  uint64_t a = 0x243F6A8885A308D3ull;
+  uint64_t b = 0x13198A2E03707344ull;
+  static uint64_t rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+  void word(uint64_t w) {
+    a = rotl(a ^ w, 29) * 0x9E3779B97F4A7C15ull;
+    b = rotl(b + w * 0xC2B2AE3D27D4EB4Full, 31) * 0x165667B19E3779F9ull;
+  }
+  void u32(uint32_t v) { word(v); }
+  void bytes(const void* data, size_t size) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    word(size);
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+      uint64_t w;
+      std::memcpy(&w, p + i, 8);
+      word(w);
+    }
+    if (i < size) {
+      uint64_t w = 0;
+      std::memcpy(&w, p + i, size - i);
+      word(w);
+    }
+  }
+};
 
 }  // namespace
 
@@ -97,15 +137,18 @@ std::string composeShader(const char* hooks, uint32_t length) {
 
 World::World() {
   sourceBuffer_.usage = BufferUsage::Storage | BufferUsage::CopySrc;
-  skinnedBuffer_.usage = BufferUsage::Vertex | BufferUsage::Storage;
-  uvBuffer_.usage = BufferUsage::Vertex | BufferUsage::CopySrc;
+  skinnedBuffer_.usage = BufferUsage::Storage;
   indexBuffer_.usage = BufferUsage::Index | BufferUsage::CopySrc;
   accumBuffer_.usage = BufferUsage::Storage;
   entryBuffer_.usage = BufferUsage::Storage | BufferUsage::CopySrc;
   paletteBuffer_.usage = BufferUsage::Storage;
+  jointWorldBuffer_.usage = BufferUsage::Storage;
+  inverseBindBuffer_.usage = BufferUsage::Storage | BufferUsage::CopySrc;
   drawBuffer_.usage = BufferUsage::Storage;
   materialBuffer_.usage = BufferUsage::Storage;
   activeBuffer_.usage = BufferUsage::Storage;
+  chunkBuffer_.usage = BufferUsage::Storage;
+  morphFlagBuffer_.usage = BufferUsage::Storage;
 
   createSharedResources();
 
@@ -145,10 +188,11 @@ void World::createSharedResources() {
               sizeof shaders::skinning_wgsl - 1);
 
   frameLayout_ = newId();
-  setup_.emit(Op::CreateBindGroupLayout, frameLayout_, 3,
+  setup_.emit(Op::CreateBindGroupLayout, frameLayout_, 4,
               0, ShaderStage::Vertex | ShaderStage::Fragment, BindingType::UniformBuffer,
               1, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer,
-              2, ShaderStage::Vertex | ShaderStage::Fragment, BindingType::ReadOnlyStorageBuffer);
+              2, ShaderStage::Vertex | ShaderStage::Fragment, BindingType::ReadOnlyStorageBuffer,
+              3, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer);
   // Group 1: one texture per slot (bindings 0-8), then their samplers (9-17).
   materialLayout_ = newId();
   {
@@ -159,22 +203,42 @@ void World::createSharedResources() {
     for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS * 2; ++i) {
       words[n++] = i;
       words[n++] = ShaderStage::Vertex | ShaderStage::Fragment;
-      words[n++] = i < VRM_TEXTURE_SLOTS ? BindingType::Texture2D : BindingType::FilteringSampler;
+      words[n++] = i < VRM_TEXTURE_SLOTS ? BindingType::Texture2DArray : BindingType::FilteringSampler;
     }
     std::memcpy(setup_.begin(Op::CreateBindGroupLayout, n), words, n * sizeof(uint32_t));
   }
+  // Group 2: the shadow map, read by the main pass only (the depth pass
+  // renders into it).
+  shadowLayout_ = newId();
+  setup_.emit(Op::CreateBindGroupLayout, shadowLayout_, 2,
+              0, ShaderStage::Fragment, BindingType::DepthTexture2D,
+              1, ShaderStage::Fragment, BindingType::ComparisonSampler);
   renderPipelineLayout_ = newId();
-  setup_.emit(Op::CreatePipelineLayout, renderPipelineLayout_, 2, frameLayout_, materialLayout_);
+  setup_.emit(Op::CreatePipelineLayout, renderPipelineLayout_, 3, frameLayout_, materialLayout_, shadowLayout_);
+  shadowPipelineLayout_ = newId();
+  setup_.emit(Op::CreatePipelineLayout, shadowPipelineLayout_, 2, frameLayout_, materialLayout_);
+  // three.js PCFShadowMap: linear filtering of less-equal comparisons.
+  shadowSampler_ = newId();
+  setup_.emit(Op::CreateSampler, shadowSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Nearest,
+              AddressMode::ClampToEdge, AddressMode::ClampToEdge, CompareFunction::LessEqual);
+  shadow_.mapSize = 1024;
+  shadow_.bias = -0.0005f;
+  shadow_.radius = 1.0f;
+  shadow_.intensity = 1.0f;
+  shadow_.fit = 1;
+  ensureShadowMap();
 
   computeLayout_ = newId();
-  setup_.emit(Op::CreateBindGroupLayout, computeLayout_, 7,
+  setup_.emit(Op::CreateBindGroupLayout, computeLayout_, 9,
               0, ShaderStage::Compute, BindingType::UniformBuffer,
               1, ShaderStage::Compute, BindingType::ReadOnlyStorageBuffer,
               2, ShaderStage::Compute, BindingType::ReadOnlyStorageBuffer,
               3, ShaderStage::Compute, BindingType::StorageBuffer,
               4, ShaderStage::Compute, BindingType::StorageBuffer,
               5, ShaderStage::Compute, BindingType::ReadOnlyStorageBuffer,
-              6, ShaderStage::Compute, BindingType::ReadOnlyStorageBuffer);
+              6, ShaderStage::Compute, BindingType::ReadOnlyStorageBuffer,
+              7, ShaderStage::Compute, BindingType::ReadOnlyStorageBuffer,
+              8, ShaderStage::Compute, BindingType::ReadOnlyStorageBuffer);
   computePipelineLayout_ = newId();
   setup_.emit(Op::CreatePipelineLayout, computePipelineLayout_, 1, computeLayout_);
   morphPipeline_ = newId();
@@ -183,6 +247,22 @@ void World::createSharedResources() {
   skinPipeline_ = newId();
   setup_.emit(Op::CreateComputePipeline, skinPipeline_, skinShader_, computePipelineLayout_,
               CommandStream::ptr(kSkinEntry), sizeof kSkinEntry - 1);
+  // The palette kernel has its own bind group: it writes the palette the
+  // skin kernel reads, and the skin group has no storage slot to spare.
+  paletteShader_ = newId();
+  setup_.emit(Op::CreateShader, paletteShader_, CommandStream::ptr(shaders::palette_wgsl),
+              sizeof shaders::palette_wgsl - 1);
+  paletteLayout_ = newId();
+  setup_.emit(Op::CreateBindGroupLayout, paletteLayout_, 4,
+              0, ShaderStage::Compute, BindingType::UniformBuffer,
+              1, ShaderStage::Compute, BindingType::StorageBuffer,
+              2, ShaderStage::Compute, BindingType::ReadOnlyStorageBuffer,
+              3, ShaderStage::Compute, BindingType::ReadOnlyStorageBuffer);
+  palettePipelineLayout_ = newId();
+  setup_.emit(Op::CreatePipelineLayout, palettePipelineLayout_, 1, paletteLayout_);
+  palettePipeline_ = newId();
+  setup_.emit(Op::CreateComputePipeline, palettePipeline_, paletteShader_, palettePipelineLayout_,
+              CommandStream::ptr(kPaletteEntry), sizeof kPaletteEntry - 1);
 
   frameUniform_ = newId();
   setup_.emit(Op::CreateBuffer, frameUniform_, BufferUsage::Uniform, kFrameUniformBytes, 0);
@@ -190,21 +270,29 @@ void World::createSharedResources() {
   setup_.emit(Op::CreateBuffer, paramsUniform_, BufferUsage::Uniform, kParamsBytes, 0);
 
   // Arenas and per-frame buffers start small and grow on demand.
-  growArena(vertices_, {&sourceBuffer_, &skinnedBuffer_, &uvBuffer_}, 4096);
+  growArena(sourceVertices_, {&sourceBuffer_}, 4096);
+  growArena(outputVertices_, {&skinnedBuffer_}, 4096);
   growArena(indices_, {&indexBuffer_}, 16384);
   growArena(accum_, {&accumBuffer_}, 1024);
   growArena(entries_, {&entryBuffer_}, 1024);
-  growArena(paletteSlots_, {&paletteBuffer_}, 256);
+  growArena(paletteSlots_, {&paletteBuffer_, &jointWorldBuffer_, &inverseBindBuffer_}, 256);
   ensureCapacity(drawBuffer_, drawCapacity_, 64 * sizeof(GpuDraw));
   ensureCapacity(materialBuffer_, materialCapacity_, 16 * sizeof(GpuMaterial));
   ensureCapacity(activeBuffer_, activeCapacity_, 64 * sizeof(GpuActiveTarget));
+  ensureCapacity(chunkBuffer_, chunkCapacity_, 64 * sizeof(GpuChunk));
+  ensureCapacity(morphFlagBuffer_, morphFlagCapacity_, 64 * 4);
 
-  whiteTexture_ = newId();
-  setup_.emit(Op::CreateTexture, whiteTexture_, 0, CommandStream::ptr(&kWhitePixel), 1, 1,
-              TextureFormat::Rgba8UnormSrgb, 0);
+  {
+    const uint32_t white = newId();
+    setup_.emit(Op::CreateTexture, white, 0, CommandStream::ptr(&kWhitePixel), 1, 1, TextureFormat::Rgba8UnormSrgb, 0);
+    whiteTexture_ = newId();
+    setup_.emit(Op::CreateTextureArray, whiteTexture_, 1, 1, 1, TextureFormat::Rgba8UnormSrgb, 1);
+    setup_.emit(Op::CopyTextureToLayer, white, whiteTexture_, 0);
+    setup_.emit(Op::Destroy, ResourceKind::Texture, white);
+  }
   defaultSampler_ = newId();
   setup_.emit(Op::CreateSampler, defaultSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Linear,
-              AddressMode::Repeat, AddressMode::Repeat);
+              AddressMode::Repeat, AddressMode::Repeat, CompareFunction::None);
 }
 
 void World::growArena(RangeAllocator& arena, std::vector<ArenaBuffer*> buffers, uint32_t capacity) {
@@ -251,20 +339,31 @@ bool World::ensureCapacity(ArenaBuffer& buffer, uint32_t& capacityBytes, uint32_
 void World::recreateBindGroups() {
   if (frameBindGroup_) cmds_.emit(Op::Destroy, ResourceKind::BindGroup, frameBindGroup_);
   if (computeBindGroup_) cmds_.emit(Op::Destroy, ResourceKind::BindGroup, computeBindGroup_);
+  if (paletteBindGroup_) cmds_.emit(Op::Destroy, ResourceKind::BindGroup, paletteBindGroup_);
+  const uint32_t paletteSlots = paletteSlots_.capacity();
+  paletteBindGroup_ = newId();
+  cmds_.emit(Op::CreateBindGroup, paletteBindGroup_, paletteLayout_, 4,
+             0, BindingKind::Buffer, paramsUniform_, 0, kParamsBytes,
+             1, BindingKind::Buffer, paletteBuffer_.id, 0, paletteSlots * paletteBuffer_.elementBytes,
+             2, BindingKind::Buffer, jointWorldBuffer_.id, 0, paletteSlots * jointWorldBuffer_.elementBytes,
+             3, BindingKind::Buffer, inverseBindBuffer_.id, 0, paletteSlots * inverseBindBuffer_.elementBytes);
   frameBindGroup_ = newId();
-  cmds_.emit(Op::CreateBindGroup, frameBindGroup_, frameLayout_, 3,
+  cmds_.emit(Op::CreateBindGroup, frameBindGroup_, frameLayout_, 4,
              0, BindingKind::Buffer, frameUniform_, 0, kFrameUniformBytes,
              1, BindingKind::Buffer, drawBuffer_.id, 0, drawCapacity_,
-             2, BindingKind::Buffer, materialBuffer_.id, 0, materialCapacity_);
+             2, BindingKind::Buffer, materialBuffer_.id, 0, materialCapacity_,
+             3, BindingKind::Buffer, skinnedBuffer_.id, 0, outputVertices_.capacity() * skinnedBuffer_.elementBytes);
   computeBindGroup_ = newId();
-  cmds_.emit(Op::CreateBindGroup, computeBindGroup_, computeLayout_, 7,
+  cmds_.emit(Op::CreateBindGroup, computeBindGroup_, computeLayout_, 9,
              0, BindingKind::Buffer, paramsUniform_, 0, kParamsBytes,
              1, BindingKind::Buffer, paletteBuffer_.id, 0, paletteSlots_.capacity() * paletteBuffer_.elementBytes,
-             2, BindingKind::Buffer, sourceBuffer_.id, 0, vertices_.capacity() * sourceBuffer_.elementBytes,
+             2, BindingKind::Buffer, sourceBuffer_.id, 0, sourceVertices_.capacity() * sourceBuffer_.elementBytes,
              3, BindingKind::Buffer, accumBuffer_.id, 0, accum_.capacity() * accumBuffer_.elementBytes,
-             4, BindingKind::Buffer, skinnedBuffer_.id, 0, vertices_.capacity() * skinnedBuffer_.elementBytes,
+             4, BindingKind::Buffer, skinnedBuffer_.id, 0, outputVertices_.capacity() * skinnedBuffer_.elementBytes,
              5, BindingKind::Buffer, entryBuffer_.id, 0, entries_.capacity() * entryBuffer_.elementBytes,
-             6, BindingKind::Buffer, activeBuffer_.id, 0, activeCapacity_);
+             6, BindingKind::Buffer, activeBuffer_.id, 0, activeCapacity_,
+             7, BindingKind::Buffer, chunkBuffer_.id, 0, chunkCapacity_,
+             8, BindingKind::Buffer, morphFlagBuffer_.id, 0, morphFlagCapacity_);
   bindGroupsDirty_ = false;
 }
 
@@ -281,14 +380,24 @@ uint32_t World::pipelineFor(uint32_t shader, bool doubleSided, bool blend, bool 
   // The outline is the back faces of the pushed-out mesh (three-vrm: BackSide).
   const uint32_t cull = outline ? CullMode::Front : doubleSided ? CullMode::None : CullMode::Back;
 
-  // Slot 0: skinned position + normal (written by the skin kernel).
-  // Slot 1: texture coordinates (static).
+  // No vertex buffers: the shader pulls skinned vertices from storage.
   const uint32_t id = newId();
   out().emit(Op::CreatePipeline, id, shaders_[shader].gpuId, renderPipelineLayout_, Topology::TriangleList, cull,
-             flags, outline ? kOutlineVariant : 0u, 24, 8, 3,
-             0, 0, VertexFormat::Float32x3, 0,
-             0, 1, VertexFormat::Float32x3, 12,
-             1, 2, VertexFormat::Float32x2, 0);
+             flags, outline ? kOutlineVariant : 0u, 0u, 0u, 0u);
+  pipelines_.emplace_back(key, id);
+  return id;
+}
+
+uint32_t World::shadowPipelineFor(uint32_t shader, uint32_t cull, bool alphaTest) {
+  const uint64_t key = uint64_t(shader) << 8 | 0x10u | (cull << 5) | (alphaTest ? 0x80u : 0u);
+  for (const auto& [k, id] : pipelines_) {
+    if (k == key) return id;
+  }
+  uint32_t flags = PipelineFlags::DepthTest | PipelineFlags::DepthWrite | PipelineFlags::ShadowCaster;
+  if (alphaTest) flags |= PipelineFlags::ShadowAlphaTest;
+  const uint32_t id = newId();
+  out().emit(Op::CreatePipeline, id, shaders_[shader].gpuId, shadowPipelineLayout_, Topology::TriangleList, cull,
+             flags, 0u, 0u, 0u, 0u);
   pipelines_.emplace_back(key, id);
   return id;
 }
@@ -298,6 +407,13 @@ void World::assignPipelines(Material& material, const GpuMaterial& gpu) {
   const bool outline = gpu.flags[1] == VRM_SHADING_MTOON && gpu.flags[2] != VRM_OUTLINE_NONE && gpu.misc[0] > 0;
   material.outlinePipeline =
       outline ? pipelineFor(material.shader, false, material.blend, material.depthWrite, true) : 0;
+  // three.js renders casters with the opposite side (front-sided meshes
+  // write their back faces). An outline group is a back-sided material, so
+  // it adds the front faces: both together cull nothing. Every material
+  // casts, blended ones too; masked ones cut out with the base texture's
+  // alpha (MeshDepthMaterial with map and alphaTest).
+  const uint32_t cull = material.doubleSided || outline ? CullMode::None : CullMode::Front;
+  material.shadowPipeline = shadowPipelineFor(material.shader, cull, gpu.flags[0] == VRM_ALPHA_MASK);
 }
 
 // ---------------------------------------------------------------------------
@@ -325,28 +441,178 @@ uint32_t World::addTexture(uint32_t imageSlot, const void* data, uint32_t width,
   }
   const uint32_t id = newId();
   out().emit(Op::CreateTexture, id, imageSlot, dataPtr, width, height, format, flags);
+  Texture texture;
+  texture.alive = true;
+  texture.gpuId = id;
+  texture.width = width, texture.height = height, texture.format = format;
+  // As the backend: a full chain when asked for and larger than one texel.
+  const uint32_t largest = std::max(width, height);
+  texture.mips = (flags & TextureFlags::GenerateMips) && largest > 1 ? 32 - __builtin_clz(largest) : 1;
+  uint32_t handle;
   if (!freeTextures_.empty()) {
-    const uint32_t handle = freeTextures_.back();
+    handle = freeTextures_.back();
     freeTextures_.pop_back();
-    textures_[handle - 1] = {id};
-    return handle;
+    textures_[handle - 1] = texture;
+  } else {
+    textures_.push_back(texture);
+    handle = static_cast<uint32_t>(textures_.size());
   }
-  textures_.push_back({id});
-  return static_cast<uint32_t>(textures_.size());
+  pendingTextures_.push_back(handle);
+  return handle;
 }
 
 void World::removeTexture(uint32_t handle) {
-  if (handle == 0 || handle > textures_.size() || textures_[handle - 1].gpuId == 0) return;
-  out().emit(Op::Destroy, ResourceKind::Texture, textures_[handle - 1].gpuId);
-  textures_[handle - 1].gpuId = 0;
+  if (handle == 0 || handle > textures_.size() || !textures_[handle - 1].alive) return;
+  Texture& t = textures_[handle - 1];
+  if (t.array == 0) {
+    out().emit(Op::Destroy, ResourceKind::Texture, t.gpuId);
+    pendingTextures_.erase(std::find(pendingTextures_.begin(), pendingTextures_.end(), handle));
+  } else {
+    TextureArray& array = textureArrays_[t.array - 1];
+    array.used[t.layer] = 0;
+    if (--array.usedCount == 0) {
+      out().emit(Op::Destroy, ResourceKind::Texture, array.gpuId);
+      array.gpuId = 0;
+    }
+  }
+  t = Texture{};
   freeTextures_.push_back(handle);
+}
+
+uint32_t World::textureArrayCount() const {
+  uint32_t n = 0;
+  for (const TextureArray& array : textureArrays_) n += array.gpuId ? 1 : 0;
+  return n;
+}
+
+// Moves the textures added since the last frame into texture arrays: first
+// into free layers of live arrays of the same size, format and mip count,
+// then into new arrays sized exactly for the rest. A model's textures are
+// added together, so each of its size classes becomes one array and its
+// materials can share bind groups (and draws).
+void World::packTextures() {
+  if (pendingTextures_.empty()) return;
+  auto sameClass = [](const Texture& t, const TextureArray& a) {
+    return a.width == t.width && a.height == t.height && a.format == t.format && a.mips == t.mips;
+  };
+  auto place = [&](uint32_t handle, uint32_t arrayIndex, uint32_t layer) {
+    Texture& t = textures_[handle - 1];
+    TextureArray& array = textureArrays_[arrayIndex];
+    array.used[layer] = 1;
+    ++array.usedCount;
+    cmds_.emit(Op::CopyTextureToLayer, t.gpuId, array.gpuId, layer);
+    cmds_.emit(Op::Destroy, ResourceKind::Texture, t.gpuId);
+    t.gpuId = 0;
+    t.array = arrayIndex + 1;
+    t.layer = layer;
+  };
+  std::vector<uint32_t> rest;
+  for (uint32_t handle : pendingTextures_) {
+    const Texture& t = textures_[handle - 1];
+    bool placed = false;
+    for (uint32_t a = 0; a < textureArrays_.size() && !placed; ++a) {
+      TextureArray& array = textureArrays_[a];
+      if (!array.gpuId || !sameClass(t, array) || array.usedCount == array.used.size()) continue;
+      const auto free = std::find(array.used.begin(), array.used.end(), 0);
+      place(handle, a, static_cast<uint32_t>(free - array.used.begin()));
+      placed = true;
+    }
+    if (!placed) rest.push_back(handle);
+  }
+  while (!rest.empty()) {
+    const Texture first = textures_[rest.front() - 1];
+    std::vector<uint32_t> members, others;
+    for (uint32_t handle : rest) {
+      const Texture& t = textures_[handle - 1];
+      const bool same = t.width == first.width && t.height == first.height && t.format == first.format &&
+                        t.mips == first.mips;
+      (same ? members : others).push_back(handle);
+    }
+    TextureArray array;
+    array.gpuId = newId();
+    array.width = first.width, array.height = first.height, array.format = first.format, array.mips = first.mips;
+    array.used.assign(members.size(), 0);
+    cmds_.emit(Op::CreateTextureArray, array.gpuId, array.width, array.height,
+               static_cast<uint32_t>(members.size()), array.format, array.mips);
+    uint32_t index = 0;
+    while (index < textureArrays_.size() && textureArrays_[index].gpuId) ++index;
+    if (index == textureArrays_.size()) textureArrays_.emplace_back();
+    textureArrays_[index] = std::move(array);
+    for (uint32_t layer = 0; layer < members.size(); ++layer) place(members[layer], index, layer);
+    rest.swap(others);
+  }
+  pendingTextures_.clear();
+}
+
+// Gives every material created since the last frame its bind group (shared
+// by materials binding the same arrays and samplers) and texture layers.
+void World::resolveBindGroups() {
+  if (!bindGroupsUnresolved_) return;
+  bindGroupsUnresolved_ = false;
+  for (size_t m = 0; m < materials_.size(); ++m) {
+    Material& material = materials_[m];
+    if (!material.alive || material.bindGroup) continue;
+    GpuMaterial& gpu = gpuMaterials_[m];
+    SharedBindGroup wanted;
+    for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS; ++i) {
+      const uint32_t handle = material.textures[i];
+      const Texture* t = handle && textures_[handle - 1].alive ? &textures_[handle - 1] : nullptr;
+      wanted.key[i] = t ? textureArrays_[t->array - 1].gpuId : whiteTexture_;
+      gpu.layers[i] = t ? t->layer : 0;
+      const uint32_t sampler = material.samplers[i];
+      wanted.key[VRM_TEXTURE_SLOTS + i] = sampler ? samplers_[sampler - 1].gpuId : defaultSampler_;
+    }
+    for (SharedBindGroup& shared : bindGroups_) {
+      if (shared.refs && std::memcmp(shared.key, wanted.key, sizeof wanted.key) == 0) {
+        material.bindGroup = shared.gpuId;
+        ++shared.refs;
+        break;
+      }
+    }
+    if (!material.bindGroup) {
+      material.bindGroup = wanted.gpuId = newId();
+      wanted.refs = 1;
+      uint32_t* w = cmds_.begin(Op::CreateBindGroup, 3 + VRM_TEXTURE_SLOTS * 2 * 5);
+      *w++ = material.bindGroup;
+      *w++ = materialLayout_;
+      *w++ = VRM_TEXTURE_SLOTS * 2;
+      for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS * 2; ++i) {
+        *w++ = i, *w++ = i < VRM_TEXTURE_SLOTS ? BindingKind::Texture : BindingKind::Sampler;
+        *w++ = wanted.key[i];
+        *w++ = 0, *w++ = 0;
+      }
+      SharedBindGroup* slot = nullptr;
+      for (SharedBindGroup& shared : bindGroups_) {
+        if (!shared.refs) slot = &shared;
+      }
+      if (!slot) slot = &bindGroups_.emplace_back();
+      *slot = wanted;
+    }
+  }
+  materialsDirty_ = true;
+  drawListDirty_ = true;
 }
 
 uint32_t World::addSampler(uint32_t mag, uint32_t min, uint32_t mip, uint32_t addressU, uint32_t addressV) {
   if (mag > FilterMode::Linear || min > FilterMode::Linear || mip > FilterMode::Linear) return 0;
   if (addressU > AddressMode::MirrorRepeat || addressV > AddressMode::MirrorRepeat) return 0;
-  const uint32_t id = newId();
-  out().emit(Op::CreateSampler, id, mag, min, mip, addressU, addressV);
+  // Equal samplers share one GPU sampler, so materials of avatars loaded
+  // from the same model can share bind groups (and draws).
+  const uint32_t key = mag | min << 2 | mip << 4 | addressU << 6 | addressV << 9;
+  uint32_t id = 0;
+  for (SharedSampler& shared : sharedSamplers_) {
+    if (shared.refs && shared.key == key) id = shared.gpuId, ++shared.refs;
+  }
+  if (!id) {
+    id = newId();
+    out().emit(Op::CreateSampler, id, mag, min, mip, addressU, addressV, CompareFunction::None);
+    SharedSampler* slot = nullptr;
+    for (SharedSampler& shared : sharedSamplers_) {
+      if (!shared.refs) slot = &shared;
+    }
+    if (!slot) slot = &sharedSamplers_.emplace_back();
+    *slot = {key, id, 1};
+  }
   if (!freeSamplers_.empty()) {
     const uint32_t handle = freeSamplers_.back();
     freeSamplers_.pop_back();
@@ -359,7 +625,11 @@ uint32_t World::addSampler(uint32_t mag, uint32_t min, uint32_t mip, uint32_t ad
 
 void World::removeSampler(uint32_t handle) {
   if (handle == 0 || handle > samplers_.size() || samplers_[handle - 1].gpuId == 0) return;
-  out().emit(Op::Destroy, ResourceKind::Sampler, samplers_[handle - 1].gpuId);
+  for (SharedSampler& shared : sharedSamplers_) {
+    if (shared.refs && shared.gpuId == samplers_[handle - 1].gpuId && --shared.refs == 0) {
+      out().emit(Op::Destroy, ResourceKind::Sampler, shared.gpuId);
+    }
+  }
   samplers_[handle - 1].gpuId = 0;
   freeSamplers_.push_back(handle);
 }
@@ -368,7 +638,7 @@ uint32_t World::addMaterial(const vrm_material_desc& desc) {
   if (desc.alphaMode > VRM_ALPHA_BLEND || desc.shading > VRM_SHADING_STANDARD) return 0;
   if (desc.outlineMode > VRM_OUTLINE_SCREEN || desc.shader >= shaders_.size()) return 0;
   if (desc.shader && shaders_[desc.shader].gpuId == 0) return 0;
-  auto validTexture = [this](uint32_t t) { return t <= textures_.size() && (t == 0 || textures_[t - 1].gpuId != 0); };
+  auto validTexture = [this](uint32_t t) { return t <= textures_.size() && (t == 0 || textures_[t - 1].alive); };
   auto validSampler = [this](uint32_t s) { return s <= samplers_.size() && (s == 0 || samplers_[s - 1].gpuId != 0); };
   if (!validTexture(desc.baseColorTexture) || !validSampler(desc.sampler)) return 0;
   for (uint32_t i = 1; i < VRM_TEXTURE_SLOTS; ++i) {
@@ -397,7 +667,8 @@ uint32_t World::addMaterial(const vrm_material_desc& desc) {
   rgb(gpu.emissive, desc.emissive, desc.emissiveStrength);
   rgb(gpu.outlineColor, desc.outlineColor, desc.outlineLightingMix);
   gpu.shading[0] = desc.shadingToony, gpu.shading[1] = desc.rimLift;
-  gpu.shading[2] = desc.normalScale, gpu.shading[3] = desc.shadingShiftTextureScale;
+  gpu.shading[2] = desc.normalScale;
+  gpu.shading[3] = desc.shading == VRM_SHADING_STANDARD ? desc.occlusionStrength : desc.shadingShiftTextureScale;
   gpu.misc[0] = desc.outlineWidth, gpu.misc[1] = desc.alphaCutoff;
   gpu.misc[2] = desc.metallic, gpu.misc[3] = desc.roughness;
   rgb(gpu.uvAnimation, desc.uvAnimation, desc.giEqualization);
@@ -428,21 +699,11 @@ uint32_t World::addMaterial(const vrm_material_desc& desc) {
   std::memcpy(material.initialColors[VRM_COLOR_BIND_OUTLINE], gpu.outlineColor, 16);
   std::memcpy(material.initialUv, uv, sizeof material.initialUv);
 
-  material.bindGroup = newId();
-  uint32_t* w = out().begin(Op::CreateBindGroup, 3 + VRM_TEXTURE_SLOTS * 2 * 5);
-  *w++ = material.bindGroup;
-  *w++ = materialLayout_;
-  *w++ = VRM_TEXTURE_SLOTS * 2;
-  for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS; ++i) {
-    *w++ = i, *w++ = BindingKind::Texture;
-    *w++ = textures[i] ? textures_[textures[i] - 1].gpuId : whiteTexture_;
-    *w++ = 0, *w++ = 0;
-  }
-  for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS; ++i) {
-    *w++ = VRM_TEXTURE_SLOTS + i, *w++ = BindingKind::Sampler;
-    *w++ = samplers[i] ? samplers_[samplers[i] - 1].gpuId : defaultSampler_;
-    *w++ = 0, *w++ = 0;
-  }
+  // The bind group is made at the next frame, once the textures are in
+  // their arrays (resolveBindGroups).
+  std::memcpy(material.textures, textures, sizeof material.textures);
+  std::memcpy(material.samplers, samplers, sizeof material.samplers);
+  bindGroupsUnresolved_ = true;
   materialsDirty_ = true;
 
   // Handle n refers to materials_[n]; the default material is index 0.
@@ -460,9 +721,18 @@ uint32_t World::addMaterial(const vrm_material_desc& desc) {
 
 void World::removeMaterial(uint32_t handle) {
   if (handle == 0 || handle >= materials_.size() || !materials_[handle].alive) return;
-  out().emit(Op::Destroy, ResourceKind::BindGroup, materials_[handle].bindGroup);
+  if (materials_[handle].bindGroup) releaseBindGroup(materials_[handle].bindGroup);
   materials_[handle].alive = false;
+  materials_[handle].bindGroup = 0;
   freeMaterials_.push_back(handle);
+}
+
+void World::releaseBindGroup(uint32_t gpuId) {
+  for (SharedBindGroup& shared : bindGroups_) {
+    if (shared.refs && shared.gpuId == gpuId && --shared.refs == 0) {
+      out().emit(Op::Destroy, ResourceKind::BindGroup, gpuId);
+    }
+  }
 }
 
 uint32_t World::createShader(const char* hooks, uint32_t length) {
@@ -483,6 +753,7 @@ bool World::setMaterialShader(uint32_t handle, uint32_t shader) {
   Material& material = materials_[handle];
   material.shader = shader;
   assignPipelines(material, gpuMaterials_[handle]);
+  drawListDirty_ = true;
   return true;
 }
 
@@ -520,6 +791,131 @@ void World::setLight(const float* direction, const float* color) {
 
 void World::setAmbient(const float* color) { std::memcpy(ambient_, color, sizeof ambient_); }
 
+bool World::setShadow(const vrm_shadow_desc& desc) {
+  const float values[] = {desc.bias, desc.normalBias, desc.radius, desc.intensity, desc.target[0], desc.target[1],
+                          desc.target[2], desc.distance, desc.bounds[0], desc.bounds[1], desc.bounds[2],
+                          desc.bounds[3], desc.near, desc.far};
+  for (float v : values) {
+    if (!std::isfinite(v)) return false;
+  }
+  if (!desc.fit && (desc.bounds[0] == desc.bounds[1] || desc.bounds[2] == desc.bounds[3] || desc.near == desc.far)) {
+    return false;
+  }
+  shadow_ = desc;
+  shadow_.mapSize = std::clamp(desc.mapSize, 16u, 8192u);
+  shadow_.radius = std::max(desc.radius, 0.0f);
+  shadow_.intensity = std::clamp(desc.intensity, 0.0f, 1.0f);
+  ensureShadowMap();
+  return true;
+}
+
+void World::setAvatarShadow(uint32_t handle, bool cast, bool receive) {
+  Avatar* a = avatar(handle);
+  if (!a) return;
+  a->castShadow = cast;
+  a->receiveShadow = receive;
+  drawListDirty_ = true;
+}
+
+void World::ensureShadowMap() {
+  // A 1x1 map stands in while shadows are off: the main pass always binds one.
+  const uint32_t size = shadow_.enabled ? shadow_.mapSize : 1;
+  if (shadowTexture_ && size == shadowTextureSize_) return;
+  if (shadowBindGroup_) out().emit(Op::Destroy, ResourceKind::BindGroup, shadowBindGroup_);
+  if (shadowTexture_) out().emit(Op::Destroy, ResourceKind::Texture, shadowTexture_);
+  shadowTexture_ = newId();
+  shadowTextureSize_ = size;
+  out().emit(Op::CreateTexture, shadowTexture_, 0, 0, size, size, TextureFormat::Depth32Float, 0);
+  shadowBindGroup_ = newId();
+  out().emit(Op::CreateBindGroup, shadowBindGroup_, shadowLayout_, 2,
+             0, BindingKind::Texture, shadowTexture_, 0, 0,
+             1, BindingKind::Sampler, shadowSampler_, 0, 0);
+}
+
+namespace {
+
+// Orthographic projection with WebGPU's 0..1 depth range.
+math::Mat4 orthographic(float left, float right, float bottom, float top, float near, float far) {
+  math::Mat4 r{};
+  r.m[0] = 2.0f / (right - left);
+  r.m[5] = 2.0f / (top - bottom);
+  r.m[10] = -1.0f / (far - near);
+  r.m[12] = -(right + left) / (right - left);
+  r.m[13] = -(top + bottom) / (top - bottom);
+  r.m[14] = -near / (far - near);
+  r.m[15] = 1.0f;
+  return r;
+}
+
+float maxScale(const math::Mat4& m) {
+  float s = 0;
+  for (int c = 0; c < 3; ++c) {
+    s = std::max(s, m.m[c * 4] * m.m[c * 4] + m.m[c * 4 + 1] * m.m[c * 4 + 1] + m.m[c * 4 + 2] * m.m[c * 4 + 2]);
+  }
+  return std::sqrt(s);
+}
+
+}  // namespace
+
+// Calls f(worldMatrix, radius) for spheres that together contain the
+// avatar's meshes in their current pose: one per joint that moves vertices
+// (radius scaled by the matrix), one per non-skinned primitive.
+template <typename F>
+void World::forEachBoundSphere(const Avatar& a, F&& f) const {
+  for (const Skin& skin : a.skins) {
+    for (size_t j = 0; j < skin.jointNodes.size(); ++j) {
+      if (skin.jointRadius[j] >= 0) f(a.worldMatrices[skin.jointNodes[j]], skin.jointRadius[j]);
+    }
+  }
+  for (const Primitive& prim : a.primitives) {
+    if (!prim.skin) f(a.worldMatrices[prim.node], meshOf(prim).radius);
+  }
+}
+
+// Sets frame.lightViewProj. Returns false when there is nothing to cast.
+VRMJS_STAGE bool World::updateShadowCamera() {
+  float* lightViewProj = frameUniformData_.lightViewProj;
+  if (!shadow_.fit) {
+    // As three.js: the light at target - direction x distance, looking at target.
+    const float* t = shadow_.target;
+    const float eye[3] = {t[0] - lightDirection_[0] * shadow_.distance, t[1] - lightDirection_[1] * shadow_.distance,
+                          t[2] - lightDirection_[2] * shadow_.distance};
+    const math::Mat4 view = math::lookAt(eye, t);
+    const math::Mat4 proj = orthographic(shadow_.bounds[0], shadow_.bounds[1], shadow_.bounds[2], shadow_.bounds[3],
+                                         shadow_.near, shadow_.far);
+    math::mul(proj.m, view.m, lightViewProj);
+    return true;
+  }
+
+  // Fit: bound every caster with spheres (one per influencing joint, which
+  // contains the skinned mesh whatever the pose), in light space.
+  const float origin[3] = {0, 0, 0};
+  const math::Mat4 view = math::lookAt(origin, lightDirection_);
+  float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+  auto add = [&](const math::Mat4& world, float radius) {
+    const math::Vec3 c = math::transformPoint(view, math::position(world));
+    const float r = radius * maxScale(world);
+    const float p[3] = {c.x, c.y, c.z};
+    for (int i = 0; i < 3; ++i) lo[i] = std::min(lo[i], p[i] - r), hi[i] = std::max(hi[i], p[i] + r);
+  };
+  for (const auto& a : avatars_) {
+    if (a && a->castShadow) forEachBoundSphere(*a, add);
+  }
+  if (!(lo[0] <= hi[0])) return false;
+  // A square extent that changes in steps, centred on a texel corner, so
+  // the map's texels stay put as the avatars move (no shimmering edges).
+  float size = std::max(hi[0] - lo[0], hi[1] - lo[1]) + 2 * kShadowFitMargin;
+  size = std::ceil(size / kShadowFitStep) * kShadowFitStep;
+  const float texel = size / static_cast<float>(shadow_.mapSize);
+  const float cx = std::round((lo[0] + hi[0]) * 0.5f / texel) * texel;
+  const float cy = std::round((lo[1] + hi[1]) * 0.5f / texel) * texel;
+  const float half = size * 0.5f;
+  const math::Mat4 proj = orthographic(cx - half, cx + half, cy - half, cy + half, -hi[2] - kShadowFitMargin,
+                                       -lo[2] + kShadowFitMargin);
+  math::mul(proj.m, view.m, lightViewProj);
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Avatars
 
@@ -535,6 +931,8 @@ uint32_t World::createAvatar(uint32_t nodeCount, const int32_t* parents, const f
   a.parents.assign(parents, parents + nodeCount);
   a.trs.assign(trs, trs + size_t(nodeCount) * 10);
   a.worldMatrices.resize(nodeCount);
+  a.localMatrices.resize(nodeCount);
+  a.localTrs.assign(size_t(nodeCount) * 10, std::numeric_limits<float>::quiet_NaN());  // nothing composed yet
 
   // Order nodes so every parent precedes its children; reject cycles and
   // out-of-range parents.
@@ -562,18 +960,17 @@ uint32_t World::createAvatar(uint32_t nodeCount, const int32_t* parents, const f
   if (!freeAvatars_.empty()) {
     const uint32_t handle = freeAvatars_.back();
     freeAvatars_.pop_back();
+    created->lodPhase = handle;
     avatars_[handle - 1] = std::move(created);
     return handle;
   }
+  created->lodPhase = static_cast<uint32_t>(avatars_.size() + 1);
   avatars_.push_back(std::move(created));
   return static_cast<uint32_t>(avatars_.size());
 }
 
 void World::releasePrimitive(Primitive& prim) {
-  vertices_.release(prim.vertices);
-  indices_.release(prim.indices);
-  if (prim.firstPersonIndices.count) indices_.release(prim.firstPersonIndices);
-  entries_.release(prim.entries);
+  // prim.vertices belongs to the avatar's vertex block.
   paletteSlots_.release(prim.palette);
   if (prim.accum.count) {
     // The accumulator must be zero for whoever gets these slots next.
@@ -583,12 +980,45 @@ void World::releasePrimitive(Primitive& prim) {
     }
     accum_.release(prim.accum);
   }
+  if (prim.morphSlot != kNone) {
+    morphFlags_[prim.morphSlot] = 0;
+    freeMorphSlots_.push_back(prim.morphSlot);
+  }
+  if (prim.mesh) releaseMesh(prim.mesh);
+  prim = Primitive{};
+  chunksDirty_ = drawListDirty_ = true;
+}
+
+void World::releaseMesh(uint32_t id) {
+  Mesh& mesh = *meshes_[id - 1];
+  if (--mesh.refs > 0) return;
+  sourceVertices_.release(mesh.source);
+  indices_.release(mesh.indices);
+  indices_.release(mesh.firstPersonIndices);
+  entries_.release(mesh.entries);
+  meshes_[id - 1].reset();
+  // Merged lists name meshes by id, which a new mesh may take.
+  for (size_t i = merged_.size(); i-- > 0;) {
+    const std::vector<uint32_t>& sig = merged_[i]->signature;
+    bool uses = false;
+    for (size_t k = 0; k < sig.size() && !uses; k += 3) uses = sig[k] == id;
+    if (!uses) continue;
+    indices_.release(merged_[i]->indices);
+    merged_.erase(merged_.begin() + static_cast<std::ptrdiff_t>(i));
+  }
+}
+
+uint32_t World::meshCount() const {
+  uint32_t count = 0;
+  for (const auto& mesh : meshes_) count += mesh ? 1 : 0;
+  return count;
 }
 
 void World::destroyAvatar(uint32_t handle) {
   Avatar* a = avatar(handle);
   if (!a) return;
   for (Primitive& prim : a->primitives) releasePrimitive(prim);
+  outputVertices_.release(a->vertexBlock);
   for (Skin& skin : a->skins) paletteSlots_.release(skin.palette);
   avatars_[handle - 1].reset();
   freeAvatars_.push_back(handle);
@@ -615,10 +1045,27 @@ uint32_t World::addSkin(uint32_t handle, uint32_t jointCount, const uint32_t* jo
     if (node >= a->parents.size()) return 0;
   }
   skin.inverseBind.resize(jointCount, math::Mat4::identity());
+  skin.jointRadius.assign(jointCount, -1.0f);
+  a->lodRadius = -1;
   if (inverseBind) std::memcpy(skin.inverseBind.data(), inverseBind, size_t(jointCount) * sizeof(math::Mat4));
-  if (!allocate(paletteSlots_, {&paletteBuffer_}, jointCount, skin.palette)) return 0;
+  if (!allocate(paletteSlots_, {&paletteBuffer_, &jointWorldBuffer_, &inverseBindBuffer_}, jointCount, skin.palette)) return 0;
+  writeInverseBinds(skin.palette.start, skin.inverseBind.data(), jointCount);
   a->skins.push_back(std::move(skin));
   return static_cast<uint32_t>(a->skins.size());
+}
+
+// Inverse bind matrices as three rows each (they are affine).
+void World::writeInverseBinds(uint32_t slot, const math::Mat4* matrices, uint32_t count) {
+  auto* rows = static_cast<float*>(stage(count * 48));
+  if (!rows) return;
+  for (uint32_t j = 0; j < count; ++j) {
+    const float* m = matrices[j].m;
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 4; ++c) rows[j * 12 + r * 4 + c] = m[c * 4 + r];
+    }
+  }
+  out().emit(Op::WriteBuffer, inverseBindBuffer_.id, slot * inverseBindBuffer_.elementBytes, CommandStream::ptr(rows),
+             count * inverseBindBuffer_.elementBytes);
 }
 
 uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
@@ -645,116 +1092,252 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
     }
   }
 
-  // Count the non-zero morph deltas: only those are stored.
   const uint32_t targetCount = desc.morphTargetCount;
-  auto nonZero = [&](uint32_t t, uint32_t v) {
-    const size_t base = (size_t(t) * n + v) * 3;
-    for (int c = 0; c < 3; ++c) {
-      if (desc.morphPositions && std::fabs(desc.morphPositions[base + c]) > kMorphEpsilon) return true;
-      if (desc.morphNormals && std::fabs(desc.morphNormals[base + c]) > kMorphEpsilon) return true;
+  const uint32_t indexCount = desc.indices ? desc.indexCount : n;
+  Skin* skin = desc.skin ? &a->skins[desc.skin - 1] : nullptr;
+  const uint32_t jointLimit = skin ? static_cast<uint32_t>(skin->jointNodes.size()) : 1;
+
+  // Only the non-zero morph deltas are stored, per target, as sparse
+  // entries. Also note how far each vertex can move (for the bounds).
+  std::vector<MorphEntry> entries;
+  std::vector<uint32_t> targetCounts(targetCount, 0);
+  std::vector<float> morphReach(targetCount && desc.morphPositions ? n : 0, 0.0f);
+  for (uint32_t t = 0; t < targetCount; ++t) {
+    const size_t before = entries.size();
+    for (uint32_t v = 0; v < n; ++v) {
+      const size_t base = (size_t(t) * n + v) * 3;
+      MorphEntry e{v, {0, 0, 0}, {0, 0, 0}};
+      bool nonZero = false;
+      for (int c = 0; c < 3; ++c) {
+        if (desc.morphPositions) e.position[c] = desc.morphPositions[base + c];
+        if (desc.morphNormals) e.normal[c] = desc.morphNormals[base + c];
+        nonZero = nonZero || std::fabs(e.position[c]) > kMorphEpsilon || std::fabs(e.normal[c]) > kMorphEpsilon;
+      }
+      if (!nonZero) continue;
+      entries.push_back(e);
+      if (!morphReach.empty()) morphReach[v] = std::max(morphReach[v], math::length(math::load3(e.position)));
+    }
+    targetCounts[t] = static_cast<uint32_t>(entries.size() - before);
+  }
+  const uint32_t entryCount = static_cast<uint32_t>(entries.size());
+
+  // First person (three-vrm's VRMFirstPerson.setup): skinned meshes in auto
+  // mode drop every triangle with a vertex weighted to a joint at or below
+  // the head. Which joints those are depends on this avatar's hierarchy.
+  const int32_t head = a->humanoid ? a->humanoid->boneNodes[5] : -1;
+  auto underHead = [&](int32_t node) {
+    for (; node >= 0; node = a->parents[node]) {
+      if (node == head) return true;
     }
     return false;
   };
-  uint32_t entryCount = 0;
-  for (uint32_t t = 0; t < targetCount; ++t) {
-    for (uint32_t v = 0; v < n; ++v) entryCount += nonZero(t, v) ? 1 : 0;
+  std::vector<uint8_t> erase;
+  bool anyErased = false;
+  if (desc.firstPerson == VRM_FIRST_PERSON_AUTO && head >= 0 && skin) {
+    erase.resize(jointLimit);
+    for (uint32_t j = 0; j < jointLimit; ++j) {
+      erase[j] = underHead(static_cast<int32_t>(skin->jointNodes[j])) ? 1 : 0;
+      anyErased = anyErased || erase[j];
+    }
   }
 
+  // Everything the shared mesh is built from goes into its key, so equal
+  // keys mean interchangeable meshes.
+  Hasher h;
+  h.u32(n), h.u32(indexCount), h.u32(desc.indices ? desc.indexSize : 0), h.u32(targetCount);
+  h.u32(skin ? jointLimit : 0), h.u32(anyErased ? 1 : 0);
+  h.bytes(desc.positions, size_t(n) * 12);
+  h.u32(desc.normals ? 1 : 0);
+  if (desc.normals) h.bytes(desc.normals, size_t(n) * 12);
+  h.u32(desc.uvs ? 1 : 0);
+  if (desc.uvs) h.bytes(desc.uvs, size_t(n) * 8);
+  if (skin) {
+    h.bytes(desc.joints, size_t(n) * 8);
+    h.bytes(desc.weights, size_t(n) * 16);
+    h.bytes(skin->inverseBind.data(), size_t(jointLimit) * sizeof(math::Mat4));
+  }
+  if (desc.indices) h.bytes(desc.indices, size_t(indexCount) * desc.indexSize);
+  h.bytes(targetCounts.data(), targetCounts.size() * 4);
+  h.bytes(entries.data(), entries.size() * sizeof(MorphEntry));
+  if (anyErased) h.bytes(erase.data(), erase.size());
+
+  uint32_t meshId = 0;
+  for (size_t i = 0; i < meshes_.size() && !meshId; ++i) {
+    const Mesh* m = meshes_[i].get();
+    if (m && m->key[0] == h.a && m->key[1] == h.b && m->vertexCount == n) meshId = static_cast<uint32_t>(i + 1);
+  }
+
+  if (!meshId) {
+    auto created = std::make_unique<Mesh>();
+    Mesh& mesh = *created;
+    mesh.key[0] = h.a, mesh.key[1] = h.b;
+    mesh.vertexCount = n;
+    auto fail = [&] {
+      sourceVertices_.release(mesh.source);
+      indices_.release(mesh.indices);
+      indices_.release(mesh.firstPersonIndices);
+      entries_.release(mesh.entries);
+      return 0u;
+    };
+    if (!allocate(sourceVertices_, {&sourceBuffer_}, n, mesh.source) ||
+        !allocate(indices_, {&indexBuffer_}, indexCount, mesh.indices) ||
+        !allocate(entries_, {&entryBuffer_}, entryCount, mesh.entries)) {
+      return fail();
+    }
+    auto* source = static_cast<SourceVertex*>(stage(n * sizeof(SourceVertex)));
+    auto* indices = source ? static_cast<uint32_t*>(stage(indexCount * 4)) : nullptr;
+    if (!indices) return fail();
+
+    mesh.jointRadius.assign(skin ? jointLimit : 0, -1.0f);
+    for (uint32_t v = 0; v < n; ++v) {
+      SourceVertex& out = source[v];
+      std::memcpy(out.position, desc.positions + v * 3, sizeof out.position);
+      if (desc.normals) {
+        std::memcpy(out.normal, desc.normals + v * 3, sizeof out.normal);
+      } else {
+        out.normal[0] = 0, out.normal[1] = 1, out.normal[2] = 0;
+      }
+      out.u = desc.uvs ? desc.uvs[v * 2] : 0.0f;
+      out.v = desc.uvs ? desc.uvs[v * 2 + 1] : 0.0f;
+
+      // Drop out-of-range joints and non-positive weights, renormalize the
+      // rest to sum to 1, then quantize so the quantized weights also sum to 1.
+      uint16_t q[4] = {65535, 0, 0, 0};
+      uint32_t joints[4] = {0, 0, 0, 0};
+      if (skin) {
+        float w[4];
+        float sum = 0;
+        for (int k = 0; k < 4; ++k) {
+          const uint16_t joint = desc.joints[v * 4 + k];
+          const float weight = desc.weights[v * 4 + k];
+          const bool valid = joint < jointLimit && weight > 0.0f && std::isfinite(weight);
+          joints[k] = valid ? joint : 0;
+          w[k] = valid ? weight : 0.0f;
+          sum += w[k];
+        }
+        if (sum > 0.0f) {
+          int largest = 0;
+          int total = 0;
+          for (int k = 0; k < 4; ++k) {
+            q[k] = static_cast<uint16_t>(std::lround(w[k] / sum * 65535.0f));
+            total += q[k];
+            if (w[k] > w[largest]) largest = k;
+          }
+          q[largest] = static_cast<uint16_t>(q[largest] + (65535 - total));
+        } else {
+          joints[0] = joints[1] = joints[2] = joints[3] = 0;
+        }
+      }
+      out.joints[0] = joints[0] | (joints[1] << 16);
+      out.joints[1] = joints[2] | (joints[3] << 16);
+      out.weights[0] = uint32_t(q[0]) | (uint32_t(q[1]) << 16);
+      out.weights[1] = uint32_t(q[2]) | (uint32_t(q[3]) << 16);
+
+      // Caster bounds: how far each vertex (plus its largest morph offset)
+      // reaches from the joints moving it, in their bind space.
+      const float reach = morphReach.empty() ? 0.0f : morphReach[v];
+      if (skin) {
+        for (int k = 0; k < 4; ++k) {
+          if (q[k] == 0) continue;
+          const math::Vec3 local = math::transformPoint(skin->inverseBind[joints[k]], math::load3(out.position));
+          float& r = mesh.jointRadius[joints[k]];
+          r = std::max(r, math::length(local) + reach);
+        }
+      } else {
+        mesh.radius = std::max(mesh.radius, math::length(math::load3(out.position)) + reach);
+      }
+    }
+
+    for (uint32_t i = 0; i < indexCount; ++i) {
+      if (!desc.indices) {
+        indices[i] = i;
+      } else {
+        indices[i] = desc.indexSize == 2 ? static_cast<const uint16_t*>(desc.indices)[i]
+                                         : static_cast<const uint32_t*>(desc.indices)[i];
+      }
+    }
+
+    mesh.targets.reserve(targetCount);
+    for (uint32_t t = 0, start = 0; t < targetCount; start += targetCounts[t], ++t) {
+      mesh.targets.push_back({mesh.entries.start + start, targetCounts[t]});
+    }
+
+    if (anyErased) {
+      auto erased = [&](uint32_t v) {
+        for (int k = 0; k < 4; ++k) {
+          const uint16_t joint = desc.joints[v * 4 + k];
+          if (desc.weights[v * 4 + k] > 0 && joint < erase.size() && erase[joint]) return true;
+        }
+        return false;
+      };
+      std::vector<uint32_t> kept;
+      kept.reserve(indexCount);
+      for (uint32_t i = 0; i + 2 < indexCount; i += 3) {
+        if (erased(indices[i]) || erased(indices[i + 1]) || erased(indices[i + 2])) continue;
+        kept.insert(kept.end(), {indices[i], indices[i + 1], indices[i + 2]});
+      }
+      mesh.headless = true;
+      const uint32_t keptCount = static_cast<uint32_t>(kept.size());
+      if (keptCount) {
+        auto* staged = static_cast<uint32_t*>(stage(keptCount * 4));
+        if (!staged || !allocate(indices_, {&indexBuffer_}, keptCount, mesh.firstPersonIndices)) return fail();
+        std::memcpy(staged, kept.data(), keptCount * 4);
+        mesh.firstPersonData = std::move(kept);
+        out().emit(Op::WriteBuffer, indexBuffer_.id, mesh.firstPersonIndices.start * 4, CommandStream::ptr(staged),
+                   keptCount * 4);
+      }
+    }
+
+    mesh.indexData.assign(indices, indices + indexCount);
+    CommandStream& o = out();
+    o.emit(Op::WriteBuffer, sourceBuffer_.id, mesh.source.start * sourceBuffer_.elementBytes,
+           CommandStream::ptr(source), n * sourceBuffer_.elementBytes);
+    o.emit(Op::WriteBuffer, indexBuffer_.id, mesh.indices.start * 4, CommandStream::ptr(indices), indexCount * 4);
+    if (entryCount) {
+      auto* staged = static_cast<MorphEntry*>(stage(entryCount * sizeof(MorphEntry)));
+      if (!staged) return fail();
+      std::memcpy(staged, entries.data(), entryCount * sizeof(MorphEntry));
+      o.emit(Op::WriteBuffer, entryBuffer_.id, mesh.entries.start * entryBuffer_.elementBytes,
+             CommandStream::ptr(staged), entryCount * entryBuffer_.elementBytes);
+    }
+
+    for (size_t i = 0; i < meshes_.size() && !meshId; ++i) {
+      if (!meshes_[i]) meshId = static_cast<uint32_t>(i + 1);
+    }
+    if (!meshId) {
+      meshes_.emplace_back();
+      meshId = static_cast<uint32_t>(meshes_.size());
+    }
+    meshes_[meshId - 1] = std::move(created);
+  }
+
+  // The instance: its own accumulator and (unskinned) matrix slot. Output
+  // vertices come from the avatar's block (see layoutAvatar).
+  Mesh& mesh = *meshes_[meshId - 1];
+  ++mesh.refs;
   Primitive prim;
   prim.node = desc.node;
   prim.skin = desc.skin;
   prim.material = desc.material;
-  const uint32_t indexCount = desc.indices ? desc.indexCount : n;
-  bool ok = allocate(vertices_, {&sourceBuffer_, &skinnedBuffer_, &uvBuffer_}, n, prim.vertices) &&
-            allocate(indices_, {&indexBuffer_}, indexCount, prim.indices);
-  if (ok && !desc.skin) ok = allocate(paletteSlots_, {&paletteBuffer_}, 1, prim.palette);
-  if (ok && targetCount > 0) {
-    ok = allocate(accum_, {&accumBuffer_}, n, prim.accum) && allocate(entries_, {&entryBuffer_}, entryCount, prim.entries);
+  prim.mesh = meshId;
+  bool ok = true;
+  if (!skin) {
+    ok = allocate(paletteSlots_, {&paletteBuffer_, &jointWorldBuffer_, &inverseBindBuffer_}, 1, prim.palette);
+    const math::Mat4 identity = math::Mat4::identity();
+    if (ok) writeInverseBinds(prim.palette.start, &identity, 1);
   }
-  auto* source = ok ? static_cast<SourceVertex*>(stage(n * sizeof(SourceVertex))) : nullptr;
-  auto* uvs = source ? static_cast<float*>(stage(n * 8)) : nullptr;
-  auto* indices = uvs ? static_cast<uint32_t*>(stage(indexCount * 4)) : nullptr;
-  auto* entries = indices && entryCount ? static_cast<MorphEntry*>(stage(entryCount * sizeof(MorphEntry))) : nullptr;
-  if (!indices || (entryCount && !entries)) {
+  if (ok && targetCount > 0) ok = allocate(accum_, {&accumBuffer_}, n, prim.accum);
+  if (!ok) {
     releasePrimitive(prim);
     return 0;
   }
 
-  const uint32_t paletteBase = desc.skin ? a->skins[desc.skin - 1].palette.start : prim.palette.start;
-  const uint32_t jointLimit = desc.skin ? static_cast<uint32_t>(a->skins[desc.skin - 1].jointNodes.size()) : 1;
-  for (uint32_t v = 0; v < n; ++v) {
-    SourceVertex& out = source[v];
-    std::memcpy(out.position, desc.positions + v * 3, sizeof out.position);
-    if (desc.normals) {
-      std::memcpy(out.normal, desc.normals + v * 3, sizeof out.normal);
-    } else {
-      out.normal[0] = 0, out.normal[1] = 1, out.normal[2] = 0;
-    }
-    uvs[v * 2] = desc.uvs ? desc.uvs[v * 2] : 0.0f;
-    uvs[v * 2 + 1] = desc.uvs ? desc.uvs[v * 2 + 1] : 0.0f;
-    out.morphSlot = targetCount ? prim.accum.start + v : kNoMorph;
-    out.pad = 0;
-
-    // Drop out-of-range joints and non-positive weights, renormalize the
-    // rest to sum to 1, then quantize so the quantized weights also sum to 1.
-    uint16_t q[4] = {65535, 0, 0, 0};
-    uint32_t joints[4] = {0, 0, 0, 0};
-    if (desc.skin) {
-      float w[4];
-      float sum = 0;
-      for (int k = 0; k < 4; ++k) {
-        const uint16_t joint = desc.joints[v * 4 + k];
-        const float weight = desc.weights[v * 4 + k];
-        const bool valid = joint < jointLimit && weight > 0.0f && std::isfinite(weight);
-        joints[k] = valid ? joint : 0;
-        w[k] = valid ? weight : 0.0f;
-        sum += w[k];
-      }
-      if (sum > 0.0f) {
-        int largest = 0;
-        int total = 0;
-        for (int k = 0; k < 4; ++k) {
-          q[k] = static_cast<uint16_t>(std::lround(w[k] / sum * 65535.0f));
-          total += q[k];
-          if (w[k] > w[largest]) largest = k;
-        }
-        q[largest] = static_cast<uint16_t>(q[largest] + (65535 - total));
-      } else {
-        joints[0] = joints[1] = joints[2] = joints[3] = 0;
-      }
-    }
-    for (int k = 0; k < 4; ++k) out.joints[k] = paletteBase + joints[k];
-    out.weights[0] = uint32_t(q[0]) | (uint32_t(q[1]) << 16);
-    out.weights[1] = uint32_t(q[2]) | (uint32_t(q[3]) << 16);
-  }
-
-  for (uint32_t i = 0; i < indexCount; ++i) {
-    if (!desc.indices) {
-      indices[i] = i;
-    } else {
-      indices[i] = desc.indexSize == 2 ? static_cast<const uint16_t*>(desc.indices)[i]
-                                       : static_cast<const uint32_t*>(desc.indices)[i];
-    }
+  a->lodRadius = -1;  // bounds change
+  if (skin) {
+    for (uint32_t j = 0; j < jointLimit; ++j) skin->jointRadius[j] = std::max(skin->jointRadius[j], mesh.jointRadius[j]);
   }
 
   if (targetCount > 0) {
-    uint32_t written = 0;
-    prim.targets.reserve(targetCount);
-    for (uint32_t t = 0; t < targetCount; ++t) {
-      const uint32_t start = written;
-      for (uint32_t v = 0; v < n; ++v) {
-        if (!nonZero(t, v)) continue;
-        MorphEntry& e = entries[written++];
-        const size_t base = (size_t(t) * n + v) * 3;
-        e.slot = prim.accum.start + v;
-        for (int c = 0; c < 3; ++c) {
-          e.position[c] = desc.morphPositions ? desc.morphPositions[base + c] : 0.0f;
-          e.normal[c] = desc.morphNormals ? desc.morphNormals[base + c] : 0.0f;
-        }
-      }
-      prim.targets.push_back({prim.entries.start + start, written - start});
-    }
-
     // Morph weights live per mesh node, shared by all its primitives.
     uint32_t group = kNone;
     for (uint32_t g = 0; g < a->morphGroups.size(); ++g) {
@@ -770,72 +1353,22 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
       mg.final.resize(targetCount, 0.0f);
     }
     prim.morphGroup = group;
+    if (freeMorphSlots_.empty()) {
+      prim.morphSlot = static_cast<uint32_t>(morphFlags_.size());
+      morphFlags_.push_back(0);
+    } else {
+      prim.morphSlot = freeMorphSlots_.back();
+      freeMorphSlots_.pop_back();
+    }
   }
 
-  // First-person layers (three-vrm's VRMFirstPerson.setup).
   if (desc.firstPerson == VRM_FIRST_PERSON_FIRST_ONLY) prim.layers = kLayerFirst;
   if (desc.firstPerson == VRM_FIRST_PERSON_THIRD_ONLY) prim.layers = kLayerThird;
-  const int32_t head = a->humanoid ? a->humanoid->boneNodes[5] : -1;
-  auto underHead = [&](int32_t node) {
-    for (; node >= 0; node = a->parents[node]) {
-      if (node == head) return true;
-    }
-    return false;
-  };
-  if (desc.firstPerson == VRM_FIRST_PERSON_AUTO && head >= 0) {
-    if (!desc.skin) {
-      if (underHead(static_cast<int32_t>(desc.node))) prim.layers = kLayerThird;
-    } else {
-      // Drop every triangle with a vertex weighted to a joint at or below
-      // the head; first person draws the rest.
-      const Skin& skin = a->skins[desc.skin - 1];
-      std::vector<uint8_t> erase(skin.jointNodes.size());
-      bool any = false;
-      for (size_t j = 0; j < erase.size(); ++j) {
-        erase[j] = underHead(static_cast<int32_t>(skin.jointNodes[j])) ? 1 : 0;
-        any = any || erase[j];
-      }
-      if (any) {
-        auto erased = [&](uint32_t v) {
-          for (int k = 0; k < 4; ++k) {
-            const uint16_t joint = desc.joints[v * 4 + k];
-            if (desc.weights[v * 4 + k] > 0 && joint < erase.size() && erase[joint]) return true;
-          }
-          return false;
-        };
-        std::vector<uint32_t> kept;
-        kept.reserve(indexCount);
-        for (uint32_t i = 0; i + 2 < indexCount; i += 3) {
-          if (erased(indices[i]) || erased(indices[i + 1]) || erased(indices[i + 2])) continue;
-          kept.insert(kept.end(), {indices[i], indices[i + 1], indices[i + 2]});
-        }
-        prim.headless = true;
-        const uint32_t keptCount = static_cast<uint32_t>(kept.size());
-        if (keptCount) {
-          auto* staged = static_cast<uint32_t*>(stage(keptCount * 4));
-          if (!staged || !allocate(indices_, {&indexBuffer_}, keptCount, prim.firstPersonIndices)) {
-            releasePrimitive(prim);
-            return 0;
-          }
-          std::memcpy(staged, kept.data(), keptCount * 4);
-          out().emit(Op::WriteBuffer, indexBuffer_.id, prim.firstPersonIndices.start * 4, CommandStream::ptr(staged),
-                     keptCount * 4);
-        }
-      }
-    }
+  if (desc.firstPerson == VRM_FIRST_PERSON_AUTO && head >= 0 && !skin && underHead(static_cast<int32_t>(desc.node))) {
+    prim.layers = kLayerThird;
   }
 
-  CommandStream& o = out();
-  o.emit(Op::WriteBuffer, sourceBuffer_.id, prim.vertices.start * sourceBuffer_.elementBytes, CommandStream::ptr(source),
-         n * sourceBuffer_.elementBytes);
-  o.emit(Op::WriteBuffer, uvBuffer_.id, prim.vertices.start * uvBuffer_.elementBytes, CommandStream::ptr(uvs),
-         n * uvBuffer_.elementBytes);
-  o.emit(Op::WriteBuffer, indexBuffer_.id, prim.indices.start * 4, CommandStream::ptr(indices), indexCount * 4);
-  if (entryCount) {
-    o.emit(Op::WriteBuffer, entryBuffer_.id, prim.entries.start * entryBuffer_.elementBytes,
-           CommandStream::ptr(entries), entryCount * entryBuffer_.elementBytes);
-  }
-
+  chunksDirty_ = drawListDirty_ = true;
   a->primitives.push_back(std::move(prim));
   return static_cast<uint32_t>(a->primitives.size());
 }
@@ -872,6 +1405,7 @@ float World::morphWeight(uint32_t handle, uint32_t node, uint32_t index) const {
 bool World::setHumanoid(uint32_t handle, const int32_t* boneNodes) {
   Avatar* a = avatar(handle);
   if (!a || !boneNodes) return false;
+  a->lodRadius = -1;  // the LOD anchor moves to the hips
   const uint32_t nodeCount = static_cast<uint32_t>(a->parents.size());
   std::vector<uint8_t> used(nodeCount, 0);
   for (int b = 0; b < VRM_HUMAN_BONE_COUNT; ++b) {
@@ -926,7 +1460,7 @@ void World::setHumanoidEnabled(uint32_t handle, bool enabled) {
   if (a && a->humanoid) a->humanoid->enabled = enabled;
 }
 
-void World::applyHumanoid(Avatar& a, const float* pose) {
+VRMJS_STAGE void World::applyHumanoid(Avatar& a, const float* pose) {
   Humanoid& h = *a.humanoid;
   // Same mapping as three-vrm's normalized rig: a normalized rotation is
   // expressed in a frame aligned with the parent's rest orientation, so
@@ -983,23 +1517,31 @@ uint32_t World::addExpression(uint32_t handle, const vrm_expression_desc& desc) 
       }
     }
   }
+  // Returns the material's index in boundMaterials, or kNone.
   auto bindMaterial = [&](uint32_t material) {
-    if (material == 0 || material >= materials_.size() || !materials_[material].alive) return false;
-    if (std::find(a->boundMaterials.begin(), a->boundMaterials.end(), material) == a->boundMaterials.end()) {
-      a->boundMaterials.push_back(material);
-    }
-    return true;
+    if (material == 0 || material >= materials_.size() || !materials_[material].alive) return kNone;
+    auto it = std::find(a->boundMaterials.begin(), a->boundMaterials.end(), material);
+    if (it != a->boundMaterials.end()) return static_cast<uint32_t>(it - a->boundMaterials.begin());
+    a->boundMaterials.push_back(material);
+    a->materialScratch.emplace_back();
+    return static_cast<uint32_t>(a->boundMaterials.size() - 1);
   };
   for (uint32_t i = 0; i < desc.colorBindCount; ++i) {
-    if (desc.colorBindTypes[i] > VRM_COLOR_BIND_OUTLINE || !bindMaterial(desc.colorBindMaterials[i])) continue;
-    ColorBind bind{desc.colorBindMaterials[i], desc.colorBindTypes[i], {}};
+    if (desc.colorBindTypes[i] > VRM_COLOR_BIND_OUTLINE) continue;
+    const uint32_t slot = bindMaterial(desc.colorBindMaterials[i]);
+    if (slot == kNone) continue;
+    ColorBind bind{slot, desc.colorBindTypes[i], {}};
     std::memcpy(bind.value, desc.colorBindValues + i * 4, sizeof bind.value);
     e.colorBinds.push_back(bind);
   }
   for (uint32_t i = 0; i < desc.uvBindCount; ++i) {
-    if (!bindMaterial(desc.uvBindMaterials[i])) continue;
+    const uint32_t slot = bindMaterial(desc.uvBindMaterials[i]);
+    if (slot == kNone) continue;
     const float* so = desc.uvBindScaleOffset + i * 4;
-    e.uvBinds.push_back({desc.uvBindMaterials[i], {so[0], so[1]}, {so[2], so[3]}});
+    e.uvBinds.push_back({slot, {so[0], so[1]}, {so[2], so[3]}});
+  }
+  if (!e.colorBinds.empty() || !e.uvBinds.empty()) {
+    a->materialExpressions.push_back(static_cast<uint32_t>(a->expressions.size()));
   }
 
   a->expressions.push_back(std::move(e));
@@ -1016,7 +1558,7 @@ float* World::expressionWeights(uint32_t handle) {
   return a && !a->expressionWeights.empty() ? a->expressionWeights.data() : nullptr;
 }
 
-void World::evaluateExpressions(Avatar& a) {
+VRMJS_STAGE void World::evaluateExpressions(Avatar& a) {
   for (MorphGroup& group : a.morphGroups) group.final = group.base;
   const size_t count = a.expressions.size();
   if (count == 0) return;
@@ -1024,22 +1566,28 @@ void World::evaluateExpressions(Avatar& a) {
   // Binary expressions snap at 0.5. Then, as in three-vrm, each overriding
   // expression reduces its group's multiplier: 'block' by 1 when active,
   // 'blend' by its weight.
+  // Most of an avatar's expressions are at zero; only the others are
+  // visited (a zero weight neither overrides nor binds anything).
   float multiplier[4] = {1, 1, 1, 1};  // indexed by VRM_EXPRESSION_GROUP_*
-  for (size_t i = 0; i < count; ++i) {
+  std::fill(a.expressionOutput.begin(), a.expressionOutput.end(), 0.0f);
+  a.activeExpressions.clear();
+  math::forEachNotZero(a.expressionInput.data(), count, [&](size_t i) {
     const Expression& e = a.expressions[i];
     float w = a.expressionInput[i];
     if (!std::isfinite(w)) w = 0;
     if (e.binary) w = w > 0.5f ? 1.0f : 0.0f;
+    if (w == 0.0f) return;
     a.expressionOutput[i] = w;
+    a.activeExpressions.push_back(static_cast<uint32_t>(i));
     for (int k = 0; k < 3; ++k) {
       if (e.overrides[k] == VRM_OVERRIDE_BLOCK) multiplier[k + 1] -= w > 0 ? 1.0f : 0.0f;
       if (e.overrides[k] == VRM_OVERRIDE_BLEND) multiplier[k + 1] -= w;
     }
-  }
+  });
   for (float& m : multiplier) m = std::max(m, 0.0f);
   multiplier[0] = 1.0f;
 
-  for (size_t i = 0; i < count; ++i) {
+  for (uint32_t i : a.activeExpressions) {
     const Expression& e = a.expressions[i];
     const float w = a.expressionOutput[i] * multiplier[e.group];
     a.expressionOutput[i] = w;
@@ -1053,33 +1601,45 @@ void World::evaluateExpressions(Avatar& a) {
   static constexpr uint32_t kUvBindSlots[] = {VRM_TEXTURE_BASE,         VRM_TEXTURE_NORMAL, VRM_TEXTURE_EMISSIVE,
                                               VRM_TEXTURE_SHADE,        VRM_TEXTURE_RIM,    VRM_TEXTURE_OUTLINE_WIDTH,
                                               VRM_TEXTURE_UV_ANIMATION_MASK};
-  for (uint32_t m : a.boundMaterials) {
-    if (!materials_[m].alive) continue;
-    const Material& mat = materials_[m];
-    float colors[6][4];
-    std::memcpy(colors, mat.initialColors, sizeof colors);
-    float uv[VRM_TEXTURE_SLOTS][6];
-    std::memcpy(uv, mat.initialUv, sizeof uv);
-    for (size_t i = 0; i < count; ++i) {
-      const float w = a.expressionOutput[i];
-      if (w == 0.0f) continue;
-      for (const ColorBind& bind : a.expressions[i].colorBinds) {
-        if (bind.material != m) continue;
-        const float* initial = mat.initialColors[bind.type];
-        const int n = bind.type == VRM_COLOR_BIND_COLOR ? 4 : 3;
-        for (int c = 0; c < n; ++c) colors[bind.type][c] += (bind.value[c] - initial[c]) * w;
-      }
-      for (const UvBind& bind : a.expressions[i].uvBinds) {
-        if (bind.material != m) continue;
-        for (uint32_t slot : kUvBindSlots) {
-          const float* initial = mat.initialUv[slot];
-          uv[slot][0] += (bind.scale[0] - initial[0]) * w;
-          uv[slot][4] += (bind.scale[1] - initial[4]) * w;
-          uv[slot][2] += (bind.offset[0] - initial[2]) * w;
-          uv[slot][5] += (bind.offset[1] - initial[5]) * w;
-        }
+  // Most frames no expression with material binds is active: then there is
+  // nothing to do, except once more after the last one turns off.
+  bool active = false;
+  for (uint32_t i : a.materialExpressions) active = active || a.expressionOutput[i] != 0.0f;
+  if (!active && !a.materialBindsActive) return;
+  a.materialBindsActive = active;
+
+  for (size_t bound = 0; bound < a.boundMaterials.size(); ++bound) {
+    const Material& mat = materials_[a.boundMaterials[bound]];
+    std::memcpy(a.materialScratch[bound].colors, mat.initialColors, sizeof mat.initialColors);
+    std::memcpy(a.materialScratch[bound].uv, mat.initialUv, sizeof mat.initialUv);
+  }
+  // Expressions in order, so each material sums its deltas as before.
+  for (uint32_t i : a.materialExpressions) {
+    const float w = a.expressionOutput[i];
+    if (w == 0.0f) continue;
+    for (const ColorBind& bind : a.expressions[i].colorBinds) {
+      const float* initial = materials_[a.boundMaterials[bind.material]].initialColors[bind.type];
+      float* color = a.materialScratch[bind.material].colors[bind.type];
+      const int n = bind.type == VRM_COLOR_BIND_COLOR ? 4 : 3;
+      for (int c = 0; c < n; ++c) color[c] += (bind.value[c] - initial[c]) * w;
+    }
+    for (const UvBind& bind : a.expressions[i].uvBinds) {
+      const Material& mat = materials_[a.boundMaterials[bind.material]];
+      auto& uv = a.materialScratch[bind.material].uv;
+      for (uint32_t slot : kUvBindSlots) {
+        const float* initial = mat.initialUv[slot];
+        uv[slot][0] += (bind.scale[0] - initial[0]) * w;
+        uv[slot][4] += (bind.scale[1] - initial[4]) * w;
+        uv[slot][2] += (bind.offset[0] - initial[2]) * w;
+        uv[slot][5] += (bind.offset[1] - initial[5]) * w;
       }
     }
+  }
+  for (size_t bound = 0; bound < a.boundMaterials.size(); ++bound) {
+    const uint32_t m = a.boundMaterials[bound];
+    if (!materials_[m].alive) continue;
+    const auto& colors = a.materialScratch[bound].colors;
+    const auto& uv = a.materialScratch[bound].uv;
     GpuMaterial& gpu = gpuMaterials_[m];
     for (uint32_t type = 0; type <= VRM_COLOR_BIND_OUTLINE; ++type) {
       float* field = colorField(gpu, type);
@@ -1147,10 +1707,91 @@ void World::setSpringsEnabled(uint32_t handle, bool enabled) {
   a->springsEnabled = enabled;
 }
 
-void World::updateSprings(Avatar& a, float dt) {
+VRMJS_STAGE void World::updateSprings(Avatar& a, float dt, uint32_t frames) {
   const SpringNodes nodes{a.parents.data(), a.trs.data(), a.worldMatrices.data(), &a.transform, a.order.data(),
                           static_cast<uint32_t>(a.parents.size())};
-  a.springs->update(dt, springForce_, springMaxStep_, nodes);
+  a.springs->update(dt, springForce_, springMaxStep_, nodes, frames);
+}
+
+bool World::setSpringLod(const vrm_spring_lod_desc& desc) {
+  for (float t : desc.thresholds) {
+    if (!std::isfinite(t) || t < 0) return false;
+  }
+  if (desc.thresholds[0] < desc.thresholds[1] || desc.thresholds[1] < desc.thresholds[2]) return false;
+  springLod_ = desc;
+  return true;
+}
+
+void World::setAvatarSpringLod(uint32_t handle, int32_t level) {
+  Avatar* a = avatar(handle);
+  if (a && level >= VRM_SPRING_LOD_AUTO && level <= VRM_SPRING_LOD_FROZEN) a->springLodOverride = level;
+}
+
+uint32_t World::avatarSpringLod(uint32_t handle) const {
+  if (handle == 0 || handle > avatars_.size() || !avatars_[handle - 1]) return 0;
+  return avatars_[handle - 1]->springLod;
+}
+
+// The avatar's spring level this frame (needs current world matrices).
+VRMJS_STAGE uint32_t World::springLevel(Avatar& a) const {
+  if (a.springLodOverride != VRM_SPRING_LOD_AUTO) return static_cast<uint32_t>(a.springLodOverride);
+  if (!springLod_.enabled) return VRM_SPRING_LOD_FULL;
+  // A sphere around the hips that held the meshes when first measured: an
+  // O(1) bound per frame, loose enough for choosing an update rate.
+  const int32_t hips = a.humanoid ? a.humanoid->boneNodes[0] : -1;
+  const math::Mat4& anchor = hips >= 0 ? a.worldMatrices[hips] : a.transform;
+  const float scale = std::max(maxScale(anchor), 1e-6f);
+  const float c[3] = {anchor.m[12], anchor.m[13], anchor.m[14]};
+  if (a.lodRadius < 0) {
+    float reach = 0;
+    forEachBoundSphere(a, [&](const math::Mat4& world, float r) {
+      const float dx = world.m[12] - c[0], dy = world.m[13] - c[1], dz = world.m[14] - c[2];
+      reach = std::max(reach, std::sqrt(dx * dx + dy * dy + dz * dz) + r * maxScale(world));
+    });
+    a.lodRadius = reach / scale;
+  }
+  const float radius = a.lodRadius * scale;
+  if (!(radius > 0)) return VRM_SPRING_LOD_FULL;
+  const float dx = c[0] - camera_[0], dy = c[1] - camera_[1], dz = c[2] - camera_[2];
+  const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+  const float size = distance > radius ? radius / distance * lodScale_ : INFINITY;
+  uint32_t level = size >= springLod_.thresholds[0]   ? VRM_SPRING_LOD_FULL
+                   : size >= springLod_.thresholds[1] ? VRM_SPRING_LOD_HALF
+                   : size >= springLod_.thresholds[2] ? VRM_SPRING_LOD_QUARTER
+                                                      : VRM_SPRING_LOD_FROZEN;
+  if (springLod_.offscreen && level < VRM_SPRING_LOD_QUARTER) {
+    for (const auto& plane : frustum_) {
+      if (plane[0] * c[0] + plane[1] * c[1] + plane[2] * c[2] + plane[3] < -radius) return VRM_SPRING_LOD_QUARTER;
+    }
+  }
+  return level;
+}
+
+// Simulates the avatar's springs at its level of detail. Skipped frames
+// leave the joints' last local rotations in place, so they follow their
+// parents rigidly; the next step covers the banked time.
+VRMJS_STAGE void World::runSprings(Avatar& a, float dt) {
+  const uint32_t level = springLevel(a);
+  const uint32_t previous = a.springLod;
+  a.springLod = level;
+  if (level == VRM_SPRING_LOD_FROZEN) {
+    a.springBanked = 0, a.springBankedFrames = 0;
+    return;
+  }
+  if (previous == VRM_SPRING_LOD_FROZEN) a.springs->reset();  // settle, do not snap from a stale state
+  a.springBanked += dt;
+  a.springBankedFrames += 1;
+  const uint32_t stride = 1u << level;
+  if (stride > 1 && (frameIndex_ + a.lodPhase) % stride != 0) return;
+  float step = a.springBanked;
+  uint32_t frames = a.springBankedFrames;
+  a.springBanked = 0, a.springBankedFrames = 0;
+  if (step > kMaxBankedStep) {
+    // Too long to integrate in one go (a level change or a hitch): settle.
+    a.springs->reset();
+    step = dt, frames = 1;
+  }
+  updateSprings(a, step, frames);
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,6 +1801,7 @@ bool World::setView(uint32_t handle, uint32_t view) {
   Avatar* a = avatar(handle);
   if (!a || view > VRM_VIEW_THIRD_PERSON) return false;
   a->view = view;
+  drawListDirty_ = true;
   return true;
 }
 
@@ -1215,7 +1857,7 @@ void World::setLookAtEnabled(uint32_t handle, bool enabled) {
   if (a && a->lookAt) a->lookAt->enabled = enabled;
 }
 
-void World::applyLookAt(Avatar& a) {
+VRMJS_STAGE void World::applyLookAt(Avatar& a) {
   LookAt& l = *a.lookAt;
   const Humanoid& h = *a.humanoid;
   float yaw = a.lookInput[0], pitch = a.lookInput[1];
@@ -1349,7 +1991,7 @@ void resolve(float* acc, float total, const float* original, uint32_t width) {
 
 // Advances the avatar's actions and mixes them over the host's inputs.
 // Returns the pose to apply; fills expressionInput and lookInput.
-const float* World::animate(Avatar& a, float dt) {
+VRMJS_STAGE const float* World::animate(Avatar& a, float dt) {
   std::copy(a.expressionWeights.begin(), a.expressionWeights.end(), a.expressionInput.begin());
   if (a.lookAt) a.lookInput[0] = a.lookAt->state[0], a.lookInput[1] = a.lookAt->state[1];
   Humanoid* h = a.humanoid.get();
@@ -1448,69 +2090,238 @@ const float* World::animate(Avatar& a, float dt) {
 // ---------------------------------------------------------------------------
 // Per frame
 
-void World::updateTransforms(Avatar& a) {
+VRMJS_STAGE void World::updateTransforms(Avatar& a) {
   for (uint32_t node : a.order) {
     const float* trs = &a.trs[size_t(node) * 10];
-    const math::Mat4 local = math::compose(trs, trs + 3, trs + 7);
+    float* cached = &a.localTrs[size_t(node) * 10];
+    math::Mat4& local = a.localMatrices[node];
+    if (!math::sameTrs(trs, cached)) {
+      local = math::compose(trs, trs + 3, trs + 7);
+      std::memcpy(cached, trs, 10 * sizeof(float));
+    }
     const int32_t parent = a.parents[node];
     const math::Mat4& parentWorld = parent < 0 ? a.transform : a.worldMatrices[parent];
-    math::mul(parentWorld.m, local.m, a.worldMatrices[node].m);
+    math::mulAffine(parentWorld.m, local.m, a.worldMatrices[node].m);
   }
 }
 
-void World::updatePalette(Avatar& a) {
-  // Joint matrix = joint world transform x inverse bind matrix. The mesh
-  // node's own transform does not apply to skinned meshes.
+VRMJS_STAGE void World::updatePalette(Avatar& a) {
+  // Each slot gets its node's world matrix as packed columns; the palette
+  // kernel multiplies in the inverse bind on the GPU (palette.wgsl). The
+  // mesh node's own transform does not apply to skinned meshes.
+  auto store = [this](const math::Mat4& world, uint32_t slot) {
+    math::storeAffineColumns(world, &jointWorlds_[size_t(slot) * 12]);
+  };
   for (const Skin& skin : a.skins) {
     for (size_t j = 0; j < skin.jointNodes.size(); ++j) {
-      math::mul(a.worldMatrices[skin.jointNodes[j]].m, skin.inverseBind[j].m, &palette_[(skin.palette.start + j) * 16]);
+      store(a.worldMatrices[skin.jointNodes[j]], skin.palette.start + static_cast<uint32_t>(j));
     }
   }
   for (const Primitive& prim : a.primitives) {
-    if (prim.palette.count) std::memcpy(&palette_[prim.palette.start * 16], a.worldMatrices[prim.node].m, 64);
+    if (prim.palette.count) store(a.worldMatrices[prim.node], prim.palette.start);
   }
 }
 
-void World::collectMorphs(Avatar& a) {
+VRMJS_STAGE void World::collectMorphs(Avatar& a) {
   for (Primitive& prim : a.primitives) {
     if (prim.morphGroup == kNone) continue;
     const std::vector<float>& weights = a.morphGroups[prim.morphGroup].final;
+    const std::vector<TargetRange>& targets = meshOf(prim).targets;
     bool morphed = false;
-    for (size_t t = 0; t < prim.targets.size(); ++t) {
-      const float w = weights[t];
-      if (std::fabs(w) < kWeightEpsilon || prim.targets[t].entryCount == 0) continue;
-      activeTargets_.push_back({prim.targets[t].entryStart, prim.targets[t].entryCount, entryTotal_, w});
-      entryTotal_ += prim.targets[t].entryCount;
+    math::forEachNonZero(weights.data(), targets.size(), kWeightEpsilon, [&](size_t t) {
+      if (targets[t].entryCount == 0) return;
+      activeTargets_.push_back({targets[t].entryStart, targets[t].entryCount, entryTotal_, weights[t], prim.accum.start});
+      entryTotal_ += targets[t].entryCount;
       morphed = true;
-    }
+    });
     // Clear what this frame writes, and what the last frame left behind.
     if (morphed || prim.morphedLastFrame) accumToClear_.push_back(prim.accum);
     prim.morphedLastFrame = morphed;
+    if (morphFlags_[prim.morphSlot] != uint32_t(morphed)) {
+      morphFlags_[prim.morphSlot] = morphed;
+      morphFlagsDirty_ = true;
+    }
   }
 }
 
-void World::buildDrawList() {
-  drawList_.clear();
-  for (const auto& a : avatars_) {
-    if (!a) continue;
-    for (const Primitive& prim : a->primitives) {
-      const Range* indices = &prim.indices;
-      if (a->view == VRM_VIEW_FIRST_PERSON) {
-        if (!(prim.layers & kLayerFirst)) continue;
-        if (prim.headless) indices = &prim.firstPersonIndices;
-      } else if (a->view == VRM_VIEW_THIRD_PERSON && !(prim.layers & kLayerThird)) {
-        continue;
-      }
-      if (indices->count == 0) continue;
-      drawList_.push_back({a.get(), &prim, false, indices});
-      // MToon outlines draw right after their surface (three-vrm adds them
-      // as a second material group of the same mesh).
-      if (materials_[prim.material].outlinePipeline) drawList_.push_back({a.get(), &prim, true, indices});
+void World::setMerging(bool enabled) {
+  if (merging_ == enabled) return;
+  merging_ = enabled;
+  drawListDirty_ = true;
+}
+
+// Orders an avatar's primitives into merge groups and gives each group a
+// contiguous run of output vertices, all in one block. Opaque and masked
+// primitives with the same pipelines (surface, outline, shadow caster) and
+// bind group form a group; the material can differ, as every output vertex
+// carries its own. Blended primitives keep their draw order (render queue,
+// then load order): runs of consecutive ones with the same state and no
+// outline merge, since triangles blend in index order within a draw.
+// Output vertices are rewritten every frame, so moving them is free.
+void World::layoutAvatar(Avatar& a) {
+  const uint32_t count = static_cast<uint32_t>(a.primitives.size());
+  std::vector<uint32_t> order, starts;
+  order.reserve(count);
+  std::vector<uint8_t> placed(count, 0);
+  auto sameState = [](const Material& m, const Material& o) {
+    return o.pipeline == m.pipeline && o.outlinePipeline == m.outlinePipeline &&
+           o.shadowPipeline == m.shadowPipeline && o.bindGroup == m.bindGroup;
+  };
+  std::vector<uint32_t> blended;
+  for (uint32_t i = 0; i < count; ++i) {
+    const Material& m = materials_[a.primitives[i].material];
+    if (m.blend) blended.push_back(i);
+    if (placed[i] || m.blend) continue;
+    starts.push_back(static_cast<uint32_t>(order.size()));
+    order.push_back(i);
+    placed[i] = 1;
+    if (!merging_) continue;
+    for (uint32_t k = i + 1; k < count; ++k) {
+      const Material& o = materials_[a.primitives[k].material];
+      if (placed[k] || o.blend || !sameState(m, o)) continue;
+      order.push_back(k);
+      placed[k] = 1;
     }
   }
+  // Blended, in draw order (buildDrawList's sort is stable).
+  std::stable_sort(blended.begin(), blended.end(), [&](uint32_t x, uint32_t y) {
+    return materials_[a.primitives[x].material].renderQueueOffset <
+           materials_[a.primitives[y].material].renderQueueOffset;
+  });
+  for (size_t i = 0; i < blended.size(); ++i) {
+    const Material& m = materials_[a.primitives[blended[i]].material];
+    if (i == 0 || !merging_ || m.outlinePipeline) {
+      starts.push_back(static_cast<uint32_t>(order.size()));
+    } else {
+      const Material& prev = materials_[a.primitives[blended[i - 1]].material];
+      if (!sameState(prev, m) || prev.renderQueueOffset != m.renderQueueOffset) {
+        starts.push_back(static_cast<uint32_t>(order.size()));
+      }
+    }
+    order.push_back(blended[i]);
+  }
+  starts.push_back(count);
 
-  // Opaque and masked first, grouped by pipeline then material to minimise
-  // state changes; blended last, by render queue offset, then load order.
+  uint32_t total = 0;
+  for (const Primitive& prim : a.primitives) total += meshOf(prim).vertexCount;
+  if (order == a.layoutOrder && starts == a.groupStarts && a.vertexBlock.count == total) return;
+  a.layoutOrder = std::move(order);
+  a.groupStarts = std::move(starts);
+  chunksDirty_ = true;
+  // Same size: keep the block, only the order inside changes.
+  if (a.vertexBlock.count != total) {
+    outputVertices_.release(a.vertexBlock);
+    if (total && !allocate(outputVertices_, {&skinnedBuffer_}, total, a.vertexBlock)) a.vertexBlock = Range{};
+  }
+  uint32_t next = a.vertexBlock.start;
+  for (uint32_t i : a.layoutOrder) {
+    Primitive& prim = a.primitives[i];
+    const uint32_t n = meshOf(prim).vertexCount;
+    prim.vertices = a.vertexBlock.count ? Range{next, n} : Range{};
+    next += n;
+  }
+}
+
+// Finds or builds the index list for a merged group's visible parts.
+const Range* World::mergedIndices(const std::vector<uint32_t>& signature) {
+  for (auto& m : merged_) {
+    if (m->signature == signature) {
+      m->used = true;
+      return &m->indices;
+    }
+  }
+  uint32_t total = 0;
+  for (size_t k = 0; k < signature.size(); k += 3) {
+    const Mesh& mesh = *meshes_[signature[k] - 1];
+    total += static_cast<uint32_t>((signature[k + 1] ? mesh.firstPersonData : mesh.indexData).size());
+  }
+  auto created = std::make_unique<MergedIndices>();
+  auto* staged = static_cast<uint32_t*>(stage(total * 4));
+  if (!staged || !allocate(indices_, {&indexBuffer_}, total, created->indices)) return nullptr;
+  uint32_t* out = staged;
+  for (size_t k = 0; k < signature.size(); k += 3) {
+    const Mesh& mesh = *meshes_[signature[k] - 1];
+    const std::vector<uint32_t>& src = signature[k + 1] ? mesh.firstPersonData : mesh.indexData;
+    const uint32_t offset = signature[k + 2];
+    for (uint32_t index : src) *out++ = index + offset;
+  }
+  this->out().emit(Op::WriteBuffer, indexBuffer_.id, created->indices.start * 4, CommandStream::ptr(staged),
+                   total * 4);
+  created->signature = signature;
+  created->used = true;
+  merged_.push_back(std::move(created));
+  return &merged_.back()->indices;
+}
+
+VRMJS_STAGE void World::buildDrawList() {
+  drawList_.clear();
+  for (auto& m : merged_) m->used = false;
+  std::vector<uint32_t> signature;
+  std::vector<std::pair<const Primitive*, const Range*>> visible;
+  for (const auto& owned : avatars_) {
+    if (!owned) continue;
+    Avatar& a = *owned;
+    layoutAvatar(a);
+    if (!a.vertexBlock.count) continue;  // out of vertex memory
+    for (size_t g = 0; g + 1 < a.groupStarts.size(); ++g) {
+      visible.clear();
+      for (uint32_t k = a.groupStarts[g]; k < a.groupStarts[g + 1]; ++k) {
+        const Primitive& prim = a.primitives[a.layoutOrder[k]];
+        const Mesh& mesh = meshOf(prim);
+        const Range* indices = &mesh.indices;
+        if (a.view == VRM_VIEW_FIRST_PERSON) {
+          if (!(prim.layers & kLayerFirst)) continue;
+          if (mesh.headless) indices = &mesh.firstPersonIndices;
+        } else if (a.view == VRM_VIEW_THIRD_PERSON && !(prim.layers & kLayerThird)) {
+          continue;
+        }
+        if (indices->count) visible.push_back({&prim, indices});
+      }
+      if (visible.empty()) continue;
+      const Primitive& first = a.primitives[a.layoutOrder[a.groupStarts[g]]];
+      DrawItem item{&a, visible[0].first, false, visible[0].second, visible[0].first->vertices.start};
+      if (visible.size() > 1) {
+        // Offsets are relative to the group's first vertex, so avatars
+        // loaded from the same model share the list.
+        signature.clear();
+        for (const auto& [prim, indices] : visible) {
+          const Mesh& mesh = meshOf(*prim);
+          signature.insert(signature.end(), {prim->mesh, indices == &mesh.indices ? 0u : 1u,
+                                             prim->vertices.start - first.vertices.start});
+        }
+        if (const Range* merged = mergedIndices(signature)) {
+          item.indices = merged;
+          item.vertexBase = first.vertices.start;
+        } else {
+          // No index memory: draw the parts one by one.
+          for (const auto& [prim, indices] : visible) {
+            drawList_.push_back({&a, prim, false, indices, prim->vertices.start});
+            if (materials_[prim->material].outlinePipeline) {
+              drawList_.push_back({&a, prim, true, indices, prim->vertices.start});
+            }
+          }
+          continue;
+        }
+      }
+      drawList_.push_back(item);
+      // MToon outlines draw right after their surface (three-vrm adds them
+      // as a second material group of the same mesh).
+      if (materials_[item.primitive->material].outlinePipeline) {
+        item.outline = true;
+        drawList_.push_back(item);
+      }
+    }
+  }
+  for (size_t i = merged_.size(); i-- > 0;) {
+    if (merged_[i]->used) continue;
+    indices_.release(merged_[i]->indices);
+    merged_.erase(merged_.begin() + static_cast<std::ptrdiff_t>(i));
+  }
+
+  // Opaque and masked first, grouped by pipeline, bind group and mesh, so
+  // that state changes are few and instances of a mesh (avatars loaded from
+  // the same model) end up next to each other and draw as one; blended
+  // last, by render queue offset, then load order.
   auto pipelineOf = [this](const DrawItem& d) {
     const Material& m = materials_[d.primitive->material];
     return d.outline ? m.outlinePipeline : m.pipeline;
@@ -1522,11 +2333,43 @@ void World::buildDrawList() {
     if (ma.blend) return ma.renderQueueOffset < mb.renderQueueOffset;
     const uint32_t pa = pipelineOf(a), pb = pipelineOf(b);
     if (pa != pb) return pa < pb;
-    return a.primitive->material < b.primitive->material;
+    if (ma.bindGroup != mb.bindGroup) return ma.bindGroup < mb.bindGroup;
+    return a.indices->start < b.indices->start;  // ranges are disjoint: equal start, same mesh
   });
 
+  drawListDirty_ = false;
+  drawsUploadPending_ = true;
   gpuDraws_.resize(drawList_.size());
-  for (size_t i = 0; i < drawList_.size(); ++i) gpuDraws_[i] = {drawList_[i].primitive->material, {0, 0, 0}};
+  for (size_t i = 0; i < drawList_.size(); ++i) {
+    gpuDraws_[i] = {drawList_[i].primitive->material, drawList_[i].avatar->receiveShadow ? 1u : 0u,
+                    drawList_[i].vertexBase, 0};
+  }
+}
+
+// The skin kernel's work list: every primitive instance in 64-vertex chunks.
+VRMJS_STAGE void World::buildChunks() {
+  chunks_.clear();
+  for (const auto& a : avatars_) {
+    if (!a) continue;
+    for (const Primitive& prim : a->primitives) {
+      if (!prim.vertices.count) continue;  // not laid out (out of vertex memory)
+      const Mesh& mesh = meshOf(prim);
+      const uint32_t paletteBase = prim.skin ? a->skins[prim.skin - 1].palette.start : prim.palette.start;
+      const uint32_t accumBase = prim.accum.count ? prim.accum.start : kNoMorph;
+      for (uint32_t v = 0; v < mesh.vertexCount; v += kWorkgroupSize) {
+        chunks_.push_back({mesh.source.start + v, prim.vertices.start + v,
+                           std::min(kWorkgroupSize, mesh.vertexCount - v), paletteBase,
+                           accumBase == kNoMorph ? kNoMorph : accumBase + v, prim.material,
+                           accumBase == kNoMorph ? 0u : prim.morphSlot});
+      }
+    }
+  }
+  ensureCapacity(chunkBuffer_, chunkCapacity_, static_cast<uint32_t>(chunks_.size() * sizeof(GpuChunk)));
+  if (!chunks_.empty()) {
+    cmds_.emit(Op::WriteBuffer, chunkBuffer_.id, 0, CommandStream::ptr(chunks_.data()),
+               static_cast<uint32_t>(chunks_.size() * sizeof(GpuChunk)));
+  }
+  chunksDirty_ = false;
 }
 
 void World::frame(float dt, uint32_t width, uint32_t height) {
@@ -1536,6 +2379,10 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   setup_.clear();
   inFrame_ = true;
   time_ += dt;
+  // Textures and materials added since the last frame: into arrays, then
+  // bind groups (after the creation commands above, in stream order).
+  packTextures();
+  resolveBindGroups();
 
   const float aspect = height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 1.0f;
   const math::Mat4 proj = math::perspective(camera_[6], aspect, camera_[7], camera_[8]);
@@ -1551,9 +2398,34 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     f.ambient[i] = ambient_[i];
   }
   f.lightDirection[3] = proj.m[5];
+  // Spring LOD: the view's planes (rows of viewProj, WebGPU 0..1 depth) and
+  // the projection's scale, for on-screen size.
+  ++frameIndex_;
+  lodScale_ = proj.m[5];
+  {
+    const float* m = f.viewProj;
+    auto row = [&](int r, int i) { return m[i * 4 + r]; };
+    for (int i = 0; i < 4; ++i) {
+      frustum_[0][i] = row(3, i) + row(0, i);
+      frustum_[1][i] = row(3, i) - row(0, i);
+      frustum_[2][i] = row(3, i) + row(1, i);
+      frustum_[3][i] = row(3, i) - row(1, i);
+      frustum_[4][i] = row(2, i);
+      frustum_[5][i] = row(3, i) - row(2, i);
+    }
+    for (auto& plane : frustum_) {
+      const float n = std::sqrt(plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]);
+      if (n > 0) for (float& v : plane) v /= n;
+    }
+  }
+  f.shadow[0] = shadow_.bias, f.shadow[1] = shadow_.normalBias, f.shadow[2] = shadow_.radius;
+  f.shadow[3] = shadow_.intensity;
+  f.shadowInfo[0] = static_cast<float>(shadowTextureSize_);
+  f.shadowInfo[2] = static_cast<float>(height);
 
   // CPU side: pose -> node transforms -> expressions -> joint palette -> morphs.
-  palette_.resize(size_t(paletteSlots_.highWater()) * 16);
+  const uint32_t paletteCount = paletteSlots_.highWater();
+  jointWorlds_.resize(size_t(paletteCount) * 12);
   activeTargets_.clear();
   accumToClear_.clear();
   entryTotal_ = 0;
@@ -1564,34 +2436,45 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     if (a->lookAt && a->lookAt->enabled) applyLookAt(*a);
     if (a->constraints && a->constraintsEnabled) a->constraints->update(rigNodes(*a));
     updateTransforms(*a);
-    if (a->springs && a->springsEnabled) updateSprings(*a, dt);
+    if (a->springs && a->springsEnabled) runSprings(*a, dt);
     evaluateExpressions(*a);
     updatePalette(*a);
     collectMorphs(*a);
   }
-  buildDrawList();
+  // The draw list only changes with primitives, views, shaders and shadow
+  // flags; it is rebuilt (and re-uploaded) only then.
+  if (drawListDirty_) buildDrawList();
+  shadowActive_ = shadow_.enabled && updateShadowCamera();
+  f.shadowInfo[1] = shadowActive_ ? 1.0f : 0.0f;
 
-  ensureCapacity(drawBuffer_, drawCapacity_, static_cast<uint32_t>(gpuDraws_.size() * sizeof(GpuDraw)));
+  if (ensureCapacity(drawBuffer_, drawCapacity_, static_cast<uint32_t>(gpuDraws_.size() * sizeof(GpuDraw)))) {
+    drawsUploadPending_ = true;
+  }
   if (ensureCapacity(materialBuffer_, materialCapacity_, static_cast<uint32_t>(gpuMaterials_.size() * sizeof(GpuMaterial)))) {
     materialsDirty_ = true;
   }
   ensureCapacity(activeBuffer_, activeCapacity_, static_cast<uint32_t>(activeTargets_.size() * sizeof(GpuActiveTarget)));
+  if (ensureCapacity(morphFlagBuffer_, morphFlagCapacity_, static_cast<uint32_t>(morphFlags_.size() * 4))) {
+    morphFlagsDirty_ = true;
+  }
+  if (chunksDirty_) buildChunks();
   if (bindGroupsDirty_) recreateBindGroups();
 
-  const uint32_t vertexCount = vertices_.highWater();
-  params_[0] = vertexCount;
+  const uint32_t chunkCount = static_cast<uint32_t>(chunks_.size());
+  params_[0] = chunkCount;
   params_[1] = entryTotal_;
   params_[2] = static_cast<uint32_t>(activeTargets_.size());
-  params_[3] = 0;
+  params_[3] = paletteCount;
 
   static_assert(sizeof(FrameUniform) == kFrameUniformBytes);
   cmds_.emit(Op::WriteBuffer, frameUniform_, 0, CommandStream::ptr(&frameUniformData_), kFrameUniformBytes);
   cmds_.emit(Op::WriteBuffer, paramsUniform_, 0, CommandStream::ptr(params_), kParamsBytes);
-  if (!palette_.empty()) {
-    cmds_.emit(Op::WriteBuffer, paletteBuffer_.id, 0, CommandStream::ptr(palette_.data()),
-               static_cast<uint32_t>(palette_.size() * sizeof(float)));
+  if (!jointWorlds_.empty()) {
+    cmds_.emit(Op::WriteBuffer, jointWorldBuffer_.id, 0, CommandStream::ptr(jointWorlds_.data()),
+               static_cast<uint32_t>(jointWorlds_.size() * sizeof(float)));
   }
-  if (!gpuDraws_.empty()) {
+  if (drawsUploadPending_ && !gpuDraws_.empty()) {
+    drawsUploadPending_ = false;
     cmds_.emit(Op::WriteBuffer, drawBuffer_.id, 0, CommandStream::ptr(gpuDraws_.data()),
                static_cast<uint32_t>(gpuDraws_.size() * sizeof(GpuDraw)));
   }
@@ -1604,51 +2487,125 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     cmds_.emit(Op::WriteBuffer, activeBuffer_.id, 0, CommandStream::ptr(activeTargets_.data()),
                static_cast<uint32_t>(activeTargets_.size() * sizeof(GpuActiveTarget)));
   }
+  if (morphFlagsDirty_ && !morphFlags_.empty()) {
+    cmds_.emit(Op::WriteBuffer, morphFlagBuffer_.id, 0, CommandStream::ptr(morphFlags_.data()),
+               static_cast<uint32_t>(morphFlags_.size() * 4));
+  }
+  morphFlagsDirty_ = false;
   for (const Range& range : accumToClear_) {
     cmds_.emit(Op::ClearBuffer, accumBuffer_.id, range.start * accumBuffer_.elementBytes,
                range.count * accumBuffer_.elementBytes);
   }
 
-  // GPU vertex processing: morph, then skin every vertex once.
-  if (vertexCount > 0) {
+  // GPU vertex processing: joint palette, morphs, then skin every instance's
+  // vertices once.
+  if (chunkCount > 0) {
+    // Profiling: each dispatch in its own pass, so pass timestamps time it.
+    auto split = [&] {
+      if (!profiling_) return;
+      cmds_.emit(Op::EndComputePass);
+      cmds_.emit(Op::BeginComputePass);
+    };
     cmds_.emit(Op::BeginComputePass);
+    if (paletteCount > 0) {
+      cmds_.emit(Op::SetPipeline, palettePipeline_);
+      cmds_.emit(Op::SetBindGroup, 0, paletteBindGroup_);
+      dispatchFor(cmds_, paletteCount);
+      split();
+    }
     cmds_.emit(Op::SetBindGroup, 0, computeBindGroup_);
     if (entryTotal_ > 0) {
       cmds_.emit(Op::SetPipeline, morphPipeline_);
       dispatchFor(cmds_, entryTotal_);
+      split();
+      cmds_.emit(Op::SetBindGroup, 0, computeBindGroup_);
     }
     cmds_.emit(Op::SetPipeline, skinPipeline_);
-    dispatchFor(cmds_, vertexCount);
+    cmds_.emit(Op::Dispatch, std::min(chunkCount, kMaxWorkgroupsPerDimension),
+               (chunkCount + kMaxWorkgroupsPerDimension - 1) / kMaxWorkgroupsPerDimension, 1u);
     cmds_.emit(Op::EndComputePass);
   }
 
+  if (shadowActive_) renderShadowMap();
+
+  drawCalls_ = 0;
   cmds_.emit(Op::BeginPass, Target::Surface, PassFlags::ClearColor | PassFlags::ClearDepth,
              CommandStream::f32(clear_[0]), CommandStream::f32(clear_[1]), CommandStream::f32(clear_[2]),
              CommandStream::f32(clear_[3]), CommandStream::f32(1.0f));
   if (!drawList_.empty()) {
     cmds_.emit(Op::SetBindGroup, 0, frameBindGroup_);
-    cmds_.emit(Op::SetVertexBuffer, 0, skinnedBuffer_.id, 0);
-    cmds_.emit(Op::SetVertexBuffer, 1, uvBuffer_.id, 0);
+    cmds_.emit(Op::SetBindGroup, 2, shadowBindGroup_);
     cmds_.emit(Op::SetIndexBuffer, indexBuffer_.id, IndexFormat::Uint32, 0);
-    uint32_t pipeline = 0, material = kNone;
-    for (uint32_t i = 0; i < drawList_.size(); ++i) {
-      const Primitive& prim = *drawList_[i].primitive;
-      const Material& mat = materials_[prim.material];
+    uint32_t pipeline = 0, bindGroup = 0;
+    for (uint32_t i = 0; i < drawList_.size();) {
+      const Material& mat = materials_[drawList_[i].primitive->material];
       const uint32_t wanted = drawList_[i].outline ? mat.outlinePipeline : mat.pipeline;
       if (wanted != pipeline) {
         pipeline = wanted;
         cmds_.emit(Op::SetPipeline, pipeline);
       }
-      if (prim.material != material) {
-        material = prim.material;
-        cmds_.emit(Op::SetBindGroup, 1, mat.bindGroup);
+      if (mat.bindGroup != bindGroup) {
+        bindGroup = mat.bindGroup;
+        cmds_.emit(Op::SetBindGroup, 1, bindGroup);
       }
+      // Instance k of the draw reads draw record i + k (its material and
+      // vertex range).
       const Range& indices = *drawList_[i].indices;
-      cmds_.emit(Op::DrawIndexed, indices.count, 1, indices.start, prim.vertices.start, i);
+      const uint32_t run = instanceRun(i, false);
+      cmds_.emit(Op::DrawIndexed, indices.count, run, indices.start, 0u, i);
+      i += run;
+      ++drawCalls_;
     }
   }
   cmds_.emit(Op::EndPass);
   inFrame_ = false;
+}
+
+uint32_t World::instanceRun(uint32_t first, bool shadow) const {
+  const DrawItem& d = drawList_[first];
+  const Material& m = materials_[d.primitive->material];
+  uint32_t n = 1;
+  for (uint32_t i = first + 1; i < drawList_.size(); ++i, ++n) {
+    const DrawItem& e = drawList_[i];
+    if (e.indices != d.indices || e.outline != d.outline) break;  // same mesh and index set
+    const Material& me = materials_[e.primitive->material];
+    if (me.bindGroup != m.bindGroup) break;
+    if (shadow ? me.shadowPipeline != m.shadowPipeline || !e.avatar->castShadow
+               : (e.outline ? me.outlinePipeline != m.outlinePipeline : me.pipeline != m.pipeline)) {
+      break;
+    }
+  }
+  return n;
+}
+
+void World::renderShadowMap() {
+  cmds_.emit(Op::BeginPass, shadowTexture_, PassFlags::ClearDepth, 0u, 0u, 0u, 0u, CommandStream::f32(1.0f));
+  cmds_.emit(Op::SetBindGroup, 0, frameBindGroup_);
+  cmds_.emit(Op::SetIndexBuffer, indexBuffer_.id, IndexFormat::Uint32, 0);
+  // The main pass's draw list (same views and layers, as three.js uses the
+  // camera's layers), minus outlines (the caster pipeline covers them) and
+  // avatars that do not cast. The instance index still picks the draw record.
+  uint32_t pipeline = 0, bindGroup = 0;
+  for (uint32_t i = 0; i < drawList_.size();) {
+    const DrawItem& d = drawList_[i];
+    if (d.outline || !d.avatar->castShadow) {
+      ++i;
+      continue;
+    }
+    const Material& mat = materials_[d.primitive->material];
+    if (mat.shadowPipeline != pipeline) {
+      pipeline = mat.shadowPipeline;
+      cmds_.emit(Op::SetPipeline, pipeline);
+    }
+    if (mat.bindGroup != bindGroup) {
+      bindGroup = mat.bindGroup;
+      cmds_.emit(Op::SetBindGroup, 1, bindGroup);
+    }
+    const uint32_t run = instanceRun(i, true);
+    cmds_.emit(Op::DrawIndexed, d.indices->count, run, d.indices->start, 0u, i);
+    i += run;
+  }
+  cmds_.emit(Op::EndPass);
 }
 
 }  // namespace vrmjs

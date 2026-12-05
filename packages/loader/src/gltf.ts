@@ -71,8 +71,10 @@ export interface GltfMaterial {
     baseColorTexture?: GltfTextureInfo;
     metallicFactor?: number;
     roughnessFactor?: number;
+    metallicRoughnessTexture?: GltfTextureInfo;
   };
   normalTexture?: GltfTextureInfo & { scale?: number };
+  occlusionTexture?: GltfTextureInfo & { strength?: number };
   emissiveTexture?: GltfTextureInfo;
   emissiveFactor?: number[];
   alphaMode?: 'OPAQUE' | 'MASK' | 'BLEND';

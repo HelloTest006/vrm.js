@@ -15,19 +15,21 @@
 
 namespace vrmjs {
 
-// Per-vertex input to the skinning kernel (14 words, see skinning.wgsl).
+// Per-vertex input to the skinning kernel: three 16-byte rows, each one
+// vector load on the GPU (see skinning.wgsl). Shared by every instance of a
+// mesh, so nothing in it is per avatar.
 struct SourceVertex {
   float position[3];
+  float u;
   float normal[3];
-  uint32_t joints[4];   // absolute palette indices
+  float v;
+  uint32_t joints[2];   // 4 x u16 skin-local joint indices
   uint32_t weights[2];  // 4 x unorm16, summing to 1
-  uint32_t morphSlot;   // accumulator slot, or kNoMorph
-  uint32_t pad;
 };
-static_assert(sizeof(SourceVertex) == 56);
+static_assert(sizeof(SourceVertex) == 48);
 
 struct MorphEntry {
-  uint32_t slot;
+  uint32_t vertex;  // within the primitive
   float position[3];
   float normal[3];
 };
@@ -47,12 +49,15 @@ struct GpuMaterial {
   uint32_t flags[4];      // alpha mode, shading model, outline mode, texture bits | kFlagDoubleSided
   float uv[VRM_TEXTURE_SLOTS * 2][4];
   float user[VRM_MATERIAL_USER_FLOATS];
+  uint32_t layers[12];  // per texture slot: its layer in the bound texture array
 };
-static_assert(sizeof(GpuMaterial) == 512);
+static_assert(sizeof(GpuMaterial) == 560);
 
 struct GpuDraw {
   uint32_t material;
-  uint32_t pad[3];
+  uint32_t receiveShadow;
+  uint32_t vertexBase;  // the instance's first output vertex
+  uint32_t pad;
 };
 static_assert(sizeof(GpuDraw) == 16);
 
@@ -61,8 +66,21 @@ struct GpuActiveTarget {
   uint32_t entryCount;
   uint32_t prefix;
   float weight;
+  uint32_t accumBase;
 };
-static_assert(sizeof(GpuActiveTarget) == 16);
+static_assert(sizeof(GpuActiveTarget) == 20);
+
+// One skin-kernel workgroup: up to 64 vertices of one primitive instance.
+struct GpuChunk {
+  uint32_t source;
+  uint32_t output;
+  uint32_t count;
+  uint32_t paletteBase;
+  uint32_t accumBase;  // kNoMorph when the instance has no accumulator
+  uint32_t material;   // written into every output vertex (merged draws mix materials)
+  uint32_t morphSlot;  // the instance's "morphed this frame" flag (when accumBase is set)
+};
+static_assert(sizeof(GpuChunk) == 28);
 
 // The material shader with user hook functions spliced in (see material.wgsl).
 std::string composeShader(const char* hooks, uint32_t length);
@@ -100,6 +118,9 @@ class World {
   void setMaterialColor(uint32_t material, uint32_t type, const float* rgba);
   void setLight(const float* direction, const float* color);
   void setAmbient(const float* color);
+  bool setShadow(const vrm_shadow_desc& desc);
+  const float* shadowMatrix() const { return shadowActive_ ? frameUniformData_.lightViewProj : nullptr; }
+  void setAvatarShadow(uint32_t avatar, bool cast, bool receive);
 
   uint32_t createAvatar(uint32_t nodeCount, const int32_t* parents, const float* trs);
   void destroyAvatar(uint32_t avatar);
@@ -137,6 +158,15 @@ class World {
   float* actions(uint32_t avatar);
   void setSpringForce(float x, float y, float z) { springForce_[0] = x, springForce_[1] = y, springForce_[2] = z; }
   void setSpringMaxStep(float step) { springMaxStep_ = std::isfinite(step) && step > 0 ? step : 0; }
+  bool setSpringLod(const vrm_spring_lod_desc& desc);
+  // Primitive merging (on by default): an avatar's opaque primitives that
+  // share pipelines and bind group draw as one indexed draw.
+  void setMerging(bool enabled);
+  // GPU profiling: palette, morph and skin dispatches in separate compute
+  // passes, so per-pass timestamps time each one.
+  void setProfiling(bool enabled) { profiling_ = enabled; }
+  void setAvatarSpringLod(uint32_t avatar, int32_t level);
+  uint32_t avatarSpringLod(uint32_t avatar) const;
   const float* springTail(uint32_t avatar, uint32_t joint) const { return avatars_[avatar - 1]->springs->tail(joint); }
 
   void frame(float dt, uint32_t width, uint32_t height);
@@ -145,28 +175,62 @@ class World {
 
   // Introspection for tests.
   uint32_t lastDrawCount() const { return static_cast<uint32_t>(drawList_.size()); }
+  uint32_t lastDrawCallCount() const { return drawCalls_; }
+  uint32_t textureArrayCount() const;
+  uint32_t textureLayer(uint32_t handle) const { return textures_[handle - 1].layer; }
   uint32_t lastOutlineCount() const;
   uint32_t lastActiveTargetCount() const { return static_cast<uint32_t>(activeTargets_.size()); }
-  const std::vector<float>& palette() const { return palette_; }
+  // Per palette slot, the joint's (or unskinned node's) world matrix as four
+  // packed columns of 3 floats; the GPU multiplies in the inverse bind.
+  const std::vector<float>& jointWorlds() const { return jointWorlds_; }
   const math::Mat4& nodeWorld(uint32_t avatar, uint32_t node) const { return avatars_[avatar - 1]->worldMatrices[node]; }
   const GpuMaterial& gpuMaterial(uint32_t handle) const { return gpuMaterials_[handle]; }
-  uint32_t vertexHighWater() const { return vertices_.highWater(); }
+  uint32_t vertexHighWater() const { return outputVertices_.highWater(); }
+  uint32_t sourceVertexHighWater() const { return sourceVertices_.highWater(); }
+  uint32_t meshCount() const;
+  uint32_t mergedIndexListCount() const { return static_cast<uint32_t>(merged_.size()); }
   float morphWeight(uint32_t avatar, uint32_t node, uint32_t index) const;
   float expressionInput(uint32_t avatar, uint32_t index) const { return avatars_[avatar - 1]->expressionInput[index]; }
 
  private:
+  // Textures live as layers of 2D texture arrays (see packTextures): equal
+  // size, format and mip count share an array, so materials share bind groups.
   struct Texture {
-    uint32_t gpuId = 0;
+    bool alive = false;
+    uint32_t gpuId = 0;  // the standalone texture until packed, then 0
+    uint32_t width = 0, height = 0, format = 0, mips = 1;
+    uint32_t array = 0;  // 1-based index into textureArrays_, 0 while pending
+    uint32_t layer = 0;
+  };
+  struct TextureArray {
+    uint32_t gpuId = 0;  // 0: destroyed (every layer freed)
+    uint32_t width = 0, height = 0, format = 0, mips = 1;
+    std::vector<uint8_t> used;  // per layer
+    uint32_t usedCount = 0;
   };
   struct Sampler {
+    uint32_t gpuId = 0;  // shared by samplers with the same parameters
+  };
+  // GPU objects shared by equal descriptions, refcounted.
+  struct SharedSampler {
+    uint32_t key = 0;
     uint32_t gpuId = 0;
+    uint32_t refs = 0;
+  };
+  struct SharedBindGroup {
+    uint32_t key[VRM_TEXTURE_SLOTS * 2] = {};  // texture then sampler GPU ids
+    uint32_t gpuId = 0;
+    uint32_t refs = 0;
   };
   struct Material {
     bool alive = false;
     uint32_t shader = 0;            // custom shader handle, 0 = built-in
     uint32_t pipeline = 0;          // GPU id
     uint32_t outlinePipeline = 0;   // GPU id, 0 when the material has no outline
-    uint32_t bindGroup = 0;         // GPU id of the group-1 bind group
+    uint32_t shadowPipeline = 0;    // GPU id of the depth-only caster pipeline
+    uint32_t bindGroup = 0;         // GPU id of the group-1 bind group (shared, see bindGroups_); 0 until resolved
+    uint32_t textures[VRM_TEXTURE_SLOTS] = {};  // texture handles, 0 = none
+    uint32_t samplers[VRM_TEXTURE_SLOTS] = {};  // sampler handles, 0 = default
     bool blend = false;
     bool doubleSided = false;
     bool depthWrite = true;
@@ -181,26 +245,47 @@ class World {
     std::vector<uint32_t> jointNodes;
     std::vector<math::Mat4> inverseBind;
     Range palette;
+    // Per joint: how far its vertices reach from it in bind space (-1 when
+    // it moves none). Bounds the skinned mesh for fitting the shadow map.
+    std::vector<float> jointRadius;
   };
   struct TargetRange {
     uint32_t entryStart;
     uint32_t entryCount;
   };
+  // Geometry shared by every primitive with the same content (avatars
+  // loaded from the same model): source vertices, indices, morph entries.
+  struct Mesh {
+    uint64_t key[2] = {0, 0};  // content hash
+    uint32_t vertexCount = 0;
+    uint32_t refs = 0;  // 0 = free slot
+    Range source;
+    Range indices;
+    Range entries;  // all sparse morph entries
+    std::vector<TargetRange> targets;
+    bool headless = false;  // first person draws `firstPersonIndices` instead
+    Range firstPersonIndices;
+    // CPU copies of both index lists, for building merged lists.
+    std::vector<uint32_t> indexData;
+    std::vector<uint32_t> firstPersonData;
+    // Bounds: per skin-local joint the reach of its vertices in bind space
+    // (-1: moves none), or for unskinned meshes the reach from the origin.
+    std::vector<float> jointRadius;
+    float radius = 0;
+  };
+  // One instance of a mesh in one avatar.
   struct Primitive {
     uint32_t node = 0;
     uint32_t skin = 0;      // 1-based, 0 = none
     uint32_t material = 0;  // index into materials_
-    Range vertices;
-    Range indices;
+    uint32_t mesh = 0;      // 1-based index into meshes_, 0 = none
+    Range vertices;         // output (skinned) vertices: part of the avatar's vertex block
     Range accum;            // morph accumulator slots (one per vertex), empty if no targets
-    Range entries;          // all sparse morph entries of this primitive
     Range palette;          // one matrix for non-skinned primitives
     uint32_t morphGroup = 0xffffffffu;
-    std::vector<TargetRange> targets;
+    uint32_t morphSlot = 0xffffffffu;  // into morphFlags_, when the primitive has targets
     bool morphedLastFrame = false;
     uint8_t layers = kLayerFirst | kLayerThird;
-    bool headless = false;  // first person draws `firstPersonIndices` instead
-    Range firstPersonIndices;
   };
   static constexpr uint8_t kLayerFirst = 1, kLayerThird = 2;
   struct MorphGroup {
@@ -228,12 +313,12 @@ class World {
     float weight;
   };
   struct ColorBind {
-    uint32_t material;
+    uint32_t material;  // index into Avatar::boundMaterials
     uint32_t type;
     float value[4];
   };
   struct UvBind {
-    uint32_t material;
+    uint32_t material;  // index into Avatar::boundMaterials
     float scale[2];
     float offset[2];
   };
@@ -250,6 +335,10 @@ class World {
     std::vector<float> trs;          // 10 floats per node
     std::vector<uint32_t> order;     // parents before children
     std::vector<math::Mat4> worldMatrices;
+    // Local matrices and the transforms they were composed from: a node is
+    // recomposed only when its transform changes (most never do).
+    std::vector<math::Mat4> localMatrices;
+    std::vector<float> localTrs;
     std::vector<Skin> skins;
     std::vector<Primitive> primitives;
     std::vector<MorphGroup> morphGroups;
@@ -260,7 +349,15 @@ class World {
     std::vector<float> expressionAccum;   // scratch: animation mixing
     std::vector<float> expressionAccumWeight;
     std::vector<float> expressionOutput;  // scratch: weights after binary + overrides
+    std::vector<uint32_t> activeExpressions;  // scratch: non-zero this frame
     std::vector<uint32_t> boundMaterials;  // materials driven by expressions
+    struct MaterialScratch {
+      float colors[6][4];
+      float uv[VRM_TEXTURE_SLOTS][6];
+    };
+    std::vector<MaterialScratch> materialScratch;  // per bound material
+    std::vector<uint32_t> materialExpressions;     // expressions with material binds
+    bool materialBindsActive = false;              // one was active last frame
     std::unique_ptr<SpringSystem> springs;
     bool springsEnabled = true;
     std::unique_ptr<ConstraintSystem> constraints;
@@ -270,13 +367,37 @@ class World {
     std::vector<Action> actionSlots;
     std::vector<float> actionState;  // VRM_ACTION_FLOATS per slot
     uint32_t view = VRM_VIEW_ALL;
+    bool castShadow = true;
+    bool receiveShadow = true;
+    int32_t springLodOverride = VRM_SPRING_LOD_AUTO;
+    uint32_t springLod = VRM_SPRING_LOD_FULL;  // level of the last frame
+    float springBanked = 0;                    // seconds not yet simulated
+    uint32_t springBankedFrames = 0;
+    uint32_t lodPhase = 0;                     // staggers avatars on the same level
+    // Spring LOD bounds: a sphere around the hips (or the avatar origin),
+    // measured once in the first pose seen, in that node's units. -1: stale.
+    float lodRadius = -1;
     math::Mat4 transform = math::Mat4::identity();
+    // Output vertices of all primitives, one block ordered by merge group:
+    // `layoutOrder` lists primitive indices in block order, group g being
+    // layoutOrder[groupStarts[g] .. groupStarts[g + 1]).
+    Range vertexBlock;
+    std::vector<uint32_t> layoutOrder;
+    std::vector<uint32_t> groupStarts;
   };
   struct DrawItem {
     const Avatar* avatar;
-    const Primitive* primitive;
+    const Primitive* primitive;  // the first of a merged group: pipelines and bind group
     bool outline;
     const Range* indices;
+    uint32_t vertexBase;
+  };
+  // Index list of a merged group: each part's indices offset by where its
+  // vertices sit in the group. Shared by avatars with the same groups.
+  struct MergedIndices {
+    std::vector<uint32_t> signature;  // (mesh, first person, offset) per part
+    Range indices;
+    bool used = false;
   };
 
   Avatar* avatar(uint32_t handle);
@@ -286,12 +407,25 @@ class World {
   void releaseStaging();
   void createSharedResources();
   uint32_t pipelineFor(uint32_t shader, bool doubleSided, bool blend, bool depthWrite, bool outline);
+  uint32_t shadowPipelineFor(uint32_t shader, uint32_t cull, bool alphaTest);
+  void ensureShadowMap();
+  bool updateShadowCamera();
+  void renderShadowMap();
   void assignPipelines(Material& material, const GpuMaterial& gpu);
   static float* colorField(GpuMaterial& gpu, uint32_t type);
   bool allocate(RangeAllocator& arena, std::vector<ArenaBuffer*> buffers, uint32_t count, Range& out);
   void growArena(RangeAllocator& arena, std::vector<ArenaBuffer*> buffers, uint32_t capacity);
   bool ensureCapacity(ArenaBuffer& buffer, uint32_t& capacityBytes, uint32_t bytes);
   void releasePrimitive(Primitive& prim);
+  void releaseMesh(uint32_t mesh);
+  void writeInverseBinds(uint32_t slot, const math::Mat4* matrices, uint32_t count);
+  void releaseBindGroup(uint32_t gpuId);
+  void packTextures();
+  void resolveBindGroups();
+  // How many draw items from `first` on can be one instanced draw.
+  uint32_t instanceRun(uint32_t first, bool shadow) const;
+  void buildChunks();
+  const Mesh& meshOf(const Primitive& prim) const { return *meshes_[prim.mesh - 1]; }
   void recreateBindGroups();
   RigNodes rigNodes(Avatar& avatar) {
     return {avatar.parents.data(), avatar.trs.data(), &avatar.transform, static_cast<uint32_t>(avatar.parents.size())};
@@ -300,11 +434,17 @@ class World {
   void applyHumanoid(Avatar& avatar, const float* pose);
   void applyLookAt(Avatar& avatar);
   void updateTransforms(Avatar& avatar);
-  void updateSprings(Avatar& avatar, float dt);
+  void updateSprings(Avatar& avatar, float dt, uint32_t frames = 1);
+  void runSprings(Avatar& avatar, float dt);
+  uint32_t springLevel(Avatar& avatar) const;
+  template <typename F>
+  void forEachBoundSphere(const Avatar& avatar, F&& f) const;
   void evaluateExpressions(Avatar& avatar);
   void updatePalette(Avatar& avatar);
   void collectMorphs(Avatar& avatar);
   void buildDrawList();
+  void layoutAvatar(Avatar& avatar);
+  const Range* mergedIndices(const std::vector<uint32_t>& signature);
 
   CommandStream cmds_;   // the stream handed to the host
   CommandStream setup_;  // creation commands queued between frames
@@ -319,6 +459,14 @@ class World {
   uint32_t frameLayout_ = 0;
   uint32_t materialLayout_ = 0;
   uint32_t renderPipelineLayout_ = 0;
+  uint32_t shadowLayout_ = 0;          // group 2 of the main pass: shadow map + comparison sampler
+  uint32_t shadowPipelineLayout_ = 0;  // the depth-only pass: groups 0 and 1
+  uint32_t shadowTexture_ = 0;
+  uint32_t shadowTextureSize_ = 0;
+  uint32_t shadowSampler_ = 0;
+  uint32_t shadowBindGroup_ = 0;
+  vrm_shadow_desc shadow_ = {};
+  bool shadowActive_ = false;  // a shadow map was rendered this frame
   uint32_t computeLayout_ = 0;
   uint32_t computePipelineLayout_ = 0;
   uint32_t morphPipeline_ = 0;
@@ -327,16 +475,21 @@ class World {
   uint32_t paramsUniform_ = 0;
   uint32_t frameBindGroup_ = 0;
   uint32_t computeBindGroup_ = 0;
+  uint32_t paletteShader_ = 0;
+  uint32_t paletteLayout_ = 0;
+  uint32_t palettePipelineLayout_ = 0;
+  uint32_t palettePipeline_ = 0;
+  uint32_t paletteBindGroup_ = 0;
   bool bindGroupsDirty_ = true;
   std::vector<std::pair<uint64_t, uint32_t>> pipelines_;  // (key, GPU id); a handful per world
-  uint32_t whiteTexture_ = 0;
+  uint32_t whiteTexture_ = 0;  // a one-layer array holding one white texel
   uint32_t defaultSampler_ = 0;
 
   // Arenas: GPU buffers addressed by allocator ranges.
-  RangeAllocator vertices_;
+  RangeAllocator sourceVertices_;
   ArenaBuffer sourceBuffer_{0, sizeof(SourceVertex), 0, true};
-  ArenaBuffer skinnedBuffer_{0, 24, 0, false};
-  ArenaBuffer uvBuffer_{0, 8, 0, true};
+  RangeAllocator outputVertices_;
+  ArenaBuffer skinnedBuffer_{0, 32, 0, false};
   RangeAllocator indices_;
   ArenaBuffer indexBuffer_{0, 4, 0, true};
   RangeAllocator accum_;
@@ -344,7 +497,9 @@ class World {
   RangeAllocator entries_;
   ArenaBuffer entryBuffer_{0, sizeof(MorphEntry), 0, true};
   RangeAllocator paletteSlots_;
-  ArenaBuffer paletteBuffer_{0, 64, 0, false};
+  ArenaBuffer paletteBuffer_{0, 48, 0, false};       // GPU-computed joint matrices (3 rows)
+  ArenaBuffer jointWorldBuffer_{0, 48, 0, false};    // uploaded every frame
+  ArenaBuffer inverseBindBuffer_{0, 48, 0, true};    // written once per slot
 
   // Per-frame buffers, grown by doubling.
   ArenaBuffer drawBuffer_{0, 1, 0, false};
@@ -353,11 +508,33 @@ class World {
   uint32_t materialCapacity_ = 0;
   ArenaBuffer activeBuffer_{0, 1, 0, false};
   uint32_t activeCapacity_ = 0;
+  ArenaBuffer chunkBuffer_{0, 1, 0, false};
+  uint32_t chunkCapacity_ = 0;
+  // Per morphing primitive: 1 when a target is active this frame. The skin
+  // kernel reads the (atomic) accumulator only then; it is zero otherwise.
+  ArenaBuffer morphFlagBuffer_{0, 1, 0, false};
+  uint32_t morphFlagCapacity_ = 0;
+  std::vector<uint32_t> morphFlags_;
+  std::vector<uint32_t> freeMorphSlots_;
+  bool morphFlagsDirty_ = true;
+  std::vector<GpuChunk> chunks_;
+  bool chunksDirty_ = true;
+  bool drawListDirty_ = true;
+  bool drawsUploadPending_ = true;
+  std::vector<std::unique_ptr<Mesh>> meshes_;  // stable addresses: draw items point into them
+  std::vector<std::unique_ptr<MergedIndices>> merged_;  // stable addresses too
+  bool merging_ = true;
+  bool profiling_ = false;
 
   std::vector<Texture> textures_;
   std::vector<uint32_t> freeTextures_;
+  std::vector<uint32_t> pendingTextures_;  // added since the last frame, not yet in an array
+  std::vector<TextureArray> textureArrays_;
+  bool bindGroupsUnresolved_ = false;      // some live material has no bind group yet
   std::vector<Sampler> samplers_;
   std::vector<uint32_t> freeSamplers_;
+  std::vector<SharedSampler> sharedSamplers_;
+  std::vector<SharedBindGroup> bindGroups_;
   std::vector<Material> materials_;  // [0] is the default material
   std::vector<uint32_t> freeMaterials_;
   std::vector<GpuMaterial> gpuMaterials_;
@@ -367,12 +544,13 @@ class World {
   std::vector<uint32_t> freeAvatars_;
 
   // Per-frame data, kept across frames to avoid reallocation.
-  std::vector<float> palette_;  // 16 floats per matrix, mirrors paletteBuffer_
+  std::vector<float> jointWorlds_;  // 12 floats per palette slot, mirrors jointWorldBuffer_
   std::vector<DrawItem> drawList_;
   std::vector<GpuDraw> gpuDraws_;
   std::vector<GpuActiveTarget> activeTargets_;
   std::vector<Range> accumToClear_;
   uint32_t entryTotal_ = 0;
+  uint32_t drawCalls_ = 0;  // main pass, after instancing
   struct FrameUniform {
     float viewProj[16];
     float view[16];
@@ -380,6 +558,9 @@ class World {
     float lightDirection[4];  // towards the light, projection[1][1]
     float lightColor[4];
     float ambient[4];
+    float lightViewProj[16];
+    float shadow[4];      // bias, normal bias, radius (texels), intensity
+    float shadowInfo[4];  // map size, enabled, framebuffer height, 0
   };
   alignas(16) FrameUniform frameUniformData_ = {};
   alignas(16) uint32_t params_[4] = {};
@@ -388,6 +569,10 @@ class World {
   float clear_[4] = {0.07f, 0.08f, 0.11f, 1.0f};
   float springForce_[3] = {0, 0, 0};
   float springMaxStep_ = 0;
+  vrm_spring_lod_desc springLod_ = {0, {0.25f, 0.1f, 0.03f}, 1};
+  uint32_t frameIndex_ = 0;
+  float frustum_[6][4] = {};  // view planes of this frame (inside: dot >= 0)
+  float lodScale_ = 1;        // 1 / tan(fovY / 2)
   float lightDirection_[3] = {-0.57735027f, -0.57735027f, -0.57735027f};  // travel direction
   float lightColor_[3] = {3.14159265f, 3.14159265f, 3.14159265f};
   float ambient_[3] = {0, 0, 0};

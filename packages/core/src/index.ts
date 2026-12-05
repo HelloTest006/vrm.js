@@ -32,6 +32,9 @@ interface CoreExports {
   vrm_world_set_material_color(world: number, material: number, type: number, rgba: number): void;
   vrm_world_set_light(world: number, direction: number, color: number): void;
   vrm_world_set_ambient(world: number, color: number): void;
+  vrm_world_set_shadow(world: number, desc: number): number;
+  vrm_world_shadow_matrix(world: number): number;
+  vrm_avatar_set_shadow(world: number, avatar: number, cast: number, receive: number): void;
   vrm_avatar_create(world: number, nodeCount: number, parents: number, trs: number): number;
   vrm_avatar_destroy(world: number, avatar: number): void;
   vrm_avatar_node_trs(world: number, avatar: number): number;
@@ -48,6 +51,11 @@ interface CoreExports {
   vrm_avatar_set_springs_enabled(world: number, avatar: number, enabled: number): void;
   vrm_world_set_spring_force(world: number, x: number, y: number, z: number): void;
   vrm_world_set_spring_max_step(world: number, maxStep: number): void;
+  vrm_world_set_merging(world: number, enabled: number): void;
+  vrm_world_set_profiling(world: number, enabled: number): void;
+  vrm_world_set_spring_lod(world: number, desc: number): number;
+  vrm_avatar_set_spring_lod(world: number, avatar: number, level: number): void;
+  vrm_avatar_spring_lod(world: number, avatar: number): number;
   vrm_avatar_set_transform(world: number, avatar: number, matrix: number): void;
   vrm_avatar_add_skin(world: number, avatar: number, jointCount: number, joints: number, inverseBind: number): number;
   vrm_avatar_add_primitive(world: number, avatar: number, desc: number): number;
@@ -192,6 +200,10 @@ export const TextureSlot = {
   Emissive: 6,
   OutlineWidth: 7,
   UvAnimationMask: 8,
+  /** Standard shading: glTF metallicRoughnessTexture (shares the Shade slot). */
+  MetallicRoughness: 1,
+  /** Standard shading: glTF occlusionTexture (shares the ShadingShift slot). */
+  Occlusion: 2,
 } as const;
 export type TextureSlot = (typeof TextureSlot)[keyof typeof TextureSlot];
 export const TEXTURE_SLOT_COUNT = 9;
@@ -258,6 +270,8 @@ export interface MaterialDesc {
   /** Standard shading. */
   metallic?: number;
   roughness?: number;
+  /** Standard shading: glTF occlusionTexture.strength. Default 1. */
+  occlusionStrength?: number;
 }
 
 /** Material colours that can be set and that expressions can bind (VRM_COLOR_BIND_*). */
@@ -292,6 +306,26 @@ export interface PrimitiveDesc {
 export const FirstPerson = { Both: 0, FirstOnly: 1, ThirdOnly: 2, Auto: 3 } as const;
 export type FirstPerson = (typeof FirstPerson)[keyof typeof FirstPerson];
 /** Which primitives an avatar draws (VRM_VIEW_*). */
+/**
+ * Spring bone update rates (see `World.setSpringLod`): every frame, every
+ * 2nd, every 4th, or frozen (joints keep their last rotation).
+ */
+export const SpringLod = { Full: 0, Half: 1, Quarter: 2, Frozen: 3 } as const;
+export type SpringLod = (typeof SpringLod)[keyof typeof SpringLod];
+
+export interface SpringLodDesc {
+  enabled: boolean;
+  /**
+   * Decreasing on-screen sizes (bounding radius / (distance x tan(fovY / 2)),
+   * about the fraction of the screen height an avatar covers) at or above
+   * which an avatar simulates every frame, every 2nd and every 4th frame;
+   * below the last it is frozen. Default [0.25, 0.1, 0.03].
+   */
+  thresholds?: readonly [number, number, number];
+  /** Avatars outside the view simulate every 4th frame at most. Default true. */
+  offscreen?: boolean;
+}
+
 export const View = { All: 0, FirstPerson: 1, ThirdPerson: 2 } as const;
 export type View = (typeof View)[keyof typeof View];
 
@@ -313,6 +347,40 @@ export type LookAtType = (typeof LookAtType)[keyof typeof LookAtType];
 export interface RangeMap {
   inputMaxValue: number;
   outputScale: number;
+}
+
+/**
+ * The directional light's shadow map, as three.js DirectionalLightShadow
+ * with PCFShadowMap. Without `camera`, the light's view is fitted to the
+ * casting avatars every frame.
+ */
+export interface ShadowDesc {
+  enabled: boolean;
+  /** Texels per side. Default 1024. */
+  mapSize?: number;
+  /** Added to the receiver's depth (0-1 depth range). Default -0.0005. */
+  bias?: number;
+  /** Receiver offset along its normal, world units. Default 0. */
+  normalBias?: number;
+  /** Filter radius in texels. Default 1. */
+  radius?: number;
+  /** 0 = no darkening, 1 = full. Default 1. */
+  intensity?: number;
+  /** A fixed light camera (three.js light.shadow.camera). */
+  camera?: ShadowCamera;
+}
+
+export interface ShadowCamera {
+  /** The light camera looks at this point... */
+  target: readonly [number, number, number];
+  /** ...from this far back along the light direction. */
+  distance: number;
+  left: number;
+  right: number;
+  bottom: number;
+  top: number;
+  near: number;
+  far: number;
 }
 
 export interface LookAtDesc {
@@ -561,6 +629,7 @@ export class World {
         ...rgb(m.uvAnimation, [0, 0, 0]),
         f(desc.metallic ?? 1),
         f(desc.roughness ?? 1),
+        f(desc.occlusionStrength ?? 1),
       ]);
       return this.#check(this.#exports.vrm_world_add_material(this.#live(), ptr), 'material');
     } finally {
@@ -619,6 +688,46 @@ export class World {
     } finally {
       this.#scratch.free();
     }
+  }
+
+  /** Configures the directional light's shadow map. */
+  setShadow(desc: ShadowDesc): void {
+    const c = desc.camera;
+    const f = (v: number) => ['f', v] as const;
+    try {
+      const ptr = this.#scratch.words([
+        ['u', desc.enabled ? 1 : 0],
+        ['u', desc.mapSize ?? 1024],
+        f(desc.bias ?? -0.0005),
+        f(desc.normalBias ?? 0),
+        f(desc.radius ?? 1),
+        f(desc.intensity ?? 1),
+        ['u', c ? 0 : 1],
+        ...(c?.target ?? [0, 0, 0]).map(f),
+        f(c?.distance ?? 0),
+        f(c?.left ?? 0),
+        f(c?.right ?? 0),
+        f(c?.bottom ?? 0),
+        f(c?.top ?? 0),
+        f(c?.near ?? 0),
+        f(c?.far ?? 0),
+      ]);
+      this.#check(this.#exports.vrm_world_set_shadow(this.#live(), ptr), 'shadow');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** The light's view-projection of the last frame (WebGPU clip space), or null when no shadow map was drawn. */
+  shadowMatrix(): Float32Array | null {
+    const ptr = this.#exports.vrm_world_shadow_matrix(this.#live()) >>> 0;
+    return ptr === 0 ? null : new Float32Array(this.core.memory.buffer, ptr, 16).slice();
+  }
+
+  /** Whether the avatar casts and receives shadows (both by default). */
+  setAvatarShadow(avatar: number, cast: boolean, receive: boolean): void {
+    this.#info(avatar);
+    this.#exports.vrm_avatar_set_shadow(this.#live(), avatar, cast ? 1 : 0, receive ? 1 : 0);
   }
 
   /** The ambient light: linear colour already multiplied by intensity. */
@@ -891,9 +1000,60 @@ export class World {
     this.#exports.vrm_world_set_spring_force(this.#live(), x, y, z);
   }
 
+  /**
+   * Primitive merging (on by default): an avatar's opaque and masked
+   * primitives that share pipelines and textures draw as one draw call.
+   * Turn off to keep one draw per primitive.
+   */
+  setMerging(enabled: boolean): void {
+    this.#exports.vrm_world_set_merging(this.#live(), enabled ? 1 : 0);
+  }
+
+  /**
+   * Profiling aid: the joint palette, morph and skin dispatches go in
+   * separate compute passes, so GPU timestamps (WebGPU backend `gpuTiming`)
+   * time each one. Off by default.
+   */
+  setProfiling(enabled: boolean): void {
+    this.#exports.vrm_world_set_profiling(this.#live(), enabled ? 1 : 0);
+  }
+
   /** Longest simulation step in seconds; longer frames are sub-stepped. 0 disables sub-stepping. */
   setSpringMaxStep(seconds: number): void {
     this.#exports.vrm_world_set_spring_max_step(this.#live(), seconds);
+  }
+
+  /**
+   * Spring bone level of detail: distant avatars simulate less often (the
+   * skipped time is banked into the next step), tiny ones not at all, and
+   * off-screen ones slowly. Off by default.
+   */
+  setSpringLod(desc: SpringLodDesc): void {
+    const t = desc.thresholds ?? [0.25, 0.1, 0.03];
+    try {
+      const ptr = this.#scratch.words([
+        ['u', desc.enabled ? 1 : 0],
+        ['f', t[0]],
+        ['f', t[1]],
+        ['f', t[2]],
+        ['u', desc.offscreen === false ? 0 : 1],
+      ]);
+      this.#check(this.#exports.vrm_world_set_spring_lod(this.#live(), ptr), 'spring LOD');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Pins an avatar's spring rate (`SpringLod`), or `null` for the automatic rule. */
+  setAvatarSpringLod(avatar: number, level: SpringLod | null): void {
+    this.#info(avatar);
+    this.#exports.vrm_avatar_set_spring_lod(this.#live(), avatar, level ?? -1);
+  }
+
+  /** The rate the avatar's springs ran at in the last frame. */
+  avatarSpringLod(avatar: number): SpringLod {
+    this.#info(avatar);
+    return this.#exports.vrm_avatar_spring_lod(this.#live(), avatar) as SpringLod;
   }
 
   /** Which primitives the avatar draws, by their first-person annotation. */

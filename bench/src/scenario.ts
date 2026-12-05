@@ -20,6 +20,14 @@ export interface BenchOptions {
    *   moving target, expressions, node constraints and spring bones.
    */
   mode: BenchMode;
+  /** Directional light shadows (a 1024 texel PCF map) on both sides. */
+  shadows?: boolean;
+  /** VRM.js only: spring bone level of detail (engine.springLod with its defaults). */
+  springLod?: boolean;
+  /** VRM.js only: primitive merging (engine.merging); default true. */
+  merge?: boolean;
+  /** VRM.js only: per-pass GPU time from timestamp queries (when the adapter supports them). */
+  gpuTiming?: boolean;
 }
 
 export type BenchMode = 'static' | 'pose' | 'springs' | 'full';
@@ -51,6 +59,25 @@ export interface BenchResult {
   drawCalls: number | null;
   triangles: number | null;
   loadMs: number;
+  /** Milliseconds each avatar's load took, in order (VRM.js only). */
+  loadEachMs?: number[];
+  /** The first frame, which creates every queued GPU resource: until the GPU is done, and its CPU part. */
+  firstFrameMs?: number;
+  firstFrameCpuMs?: number;
+  /** Size of the core's WASM heap after loading, MiB (VRM.js only). */
+  wasmHeapMiB?: number;
+  /** With springLod: how many avatars ran at each level (full, half, quarter, frozen) in the last frame. */
+  springLodLevels?: number[];
+  /** Frames timed from renderFrame to the GPU finishing them (CPU + GPU latency, one at a time). */
+  frameLatencyMs?: Stats;
+  /** With gpuTiming: GPU milliseconds per frame, per pass. */
+  gpuMs?: {
+    compute: Stats | null;
+    shadow: Stats | null;
+    main: Stats | null;
+    /** Palette, morph (when any target is active) and skin dispatches. */
+    computePasses?: Array<Stats | null>;
+  };
   timerResolutionIsolated: boolean;
   gpu: string;
 }
@@ -60,6 +87,12 @@ export const DT = 1 / 60;
 
 /** Spacing of the avatar grid in metres. */
 export const GRID_SPACING = 1.2;
+
+/** Half the width of the grid's footprint, for fitting a shadow camera. */
+export function gridHalfExtent(count: number): number {
+  const columns = Math.ceil(Math.sqrt(count));
+  return ((columns - 1) / 2) * GRID_SPACING;
+}
 
 export function gridPosition(index: number, count: number): [x: number, z: number] {
   const columns = Math.ceil(Math.sqrt(count));

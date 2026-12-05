@@ -5,7 +5,7 @@
 import * as THREE from 'three';
 import { GLTFLoader, type GLTFParser } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
-import { benchCamera, DT, emptyPose, gridPosition, poseAt, summarize, type BenchOptions, type BenchResult } from './scenario.ts';
+import { benchCamera, DT, emptyPose, GRID_SPACING, gridHalfExtent, gridPosition, poseAt, summarize, type BenchOptions, type BenchResult } from './scenario.ts';
 
 declare global {
   interface Window {
@@ -86,6 +86,23 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
   const light = new THREE.DirectionalLight(0xffffff, Math.PI);
   light.position.set(1, 1, 1);
   scene.add(light);
+  if (options.shadows) {
+    // The same light, its shadow camera framing the whole grid (three.js
+    // has no automatic fit; VRM.js fits its own).
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    const columns = Math.ceil(Math.sqrt(options.avatars));
+    const half = gridHalfExtent(options.avatars) + 1.2;
+    const depth = (columns - 1) * GRID_SPACING;
+    light.target.position.set(0, 0.8, -depth / 2);
+    light.position.copy(light.target.position).add(new THREE.Vector3(1, 1, 1).normalize().multiplyScalar(10));
+    scene.add(light.target);
+    light.castShadow = true;
+    light.shadow.mapSize.set(1024, 1024);
+    light.shadow.bias = -0.0005;
+    Object.assign(light.shadow.camera, { left: -half, right: half, bottom: -half, top: half, near: 5, far: 15 });
+    light.shadow.camera.updateProjectionMatrix();
+  }
 
   const loadStart = performance.now();
   const avatars = await loadAvatars(options.model, options.avatars);
@@ -96,6 +113,12 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     const [x, z] = gridPosition(i, avatars.length);
     vrm.scene.position.set(x, 0, z);
     scene.add(vrm.scene);
+    if (options.shadows) {
+      vrm.scene.traverse((o) => {
+        o.castShadow = true;
+        o.receiveShadow = true;
+      });
+    }
     // Settle the springs at the grid position, as the VRM.js side does.
     vrm.scene.updateMatrixWorld(true);
     vrm.springBoneManager?.reset();

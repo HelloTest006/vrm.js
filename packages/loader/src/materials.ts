@@ -67,6 +67,10 @@ export interface ModelMaterial {
   normalTexture: (TextureRef & { scale: number }) | null;
   metallic: number;
   roughness: number;
+  /** Standard shading only: roughness in green, metallic in blue (linear). */
+  metallicRoughnessTexture: TextureRef | null;
+  /** Standard shading only: red darkens the ambient light, scaled by `strength`. */
+  occlusionTexture: (TextureRef & { strength: number }) | null;
   mtoon: MToonInfo | null;
 }
 
@@ -114,6 +118,11 @@ export function readMaterial(source: GltfMaterial, textureCount: number, warning
     return ref ? { ...ref, scale: num(info!.scale, 1) } : null;
   };
 
+  const occlusion = (info: (GltfTextureInfo & { strength?: number }) | undefined) => {
+    const ref = texture(info, 'occlusionTexture');
+    return ref ? { ...ref, strength: num(info!.strength, 1) } : null;
+  };
+
   const pbr = source.pbrMetallicRoughness;
   const factor = pbr?.baseColorFactor ?? [1, 1, 1, 1];
   const alphaMode = source.alphaMode === 'MASK' || source.alphaMode === 'BLEND' ? source.alphaMode : 'OPAQUE';
@@ -146,6 +155,8 @@ export function readMaterial(source: GltfMaterial, textureCount: number, warning
     normalTexture: shading === 'unlit' ? null : scaled(source.normalTexture, 'normalTexture'),
     metallic: num(pbr?.metallicFactor, 1),
     roughness: num(pbr?.roughnessFactor, 1),
+    metallicRoughnessTexture: shading === 'standard' ? texture(pbr?.metallicRoughnessTexture, 'metallicRoughnessTexture') : null,
+    occlusionTexture: shading === 'standard' ? occlusion(source.occlusionTexture) : null,
     mtoon,
   };
 }

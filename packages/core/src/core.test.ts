@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  SpringLod,
   ACTION_FLOATS,
   ActionState,
   Channel,
@@ -23,7 +24,7 @@ import {
   SPRING_PARAM_FLOATS,
   SpringParam,
 } from './index.ts';
-import { COMMANDS, Op } from './protocol.ts';
+import { COMMANDS, CullMode, Op, PipelineFlags } from './protocol.ts';
 
 const wasm = readFileSync(new URL('../dist/vrmjs_core.wasm', import.meta.url));
 
@@ -71,9 +72,9 @@ describe('core wasm', () => {
 
     world.frame(1 / 60, 800, 600);
     const first = decode(world.commands());
-    expect(count(first, Op.CreateShader)).toBe(2);
-    expect(count(first, Op.CreatePipelineLayout)).toBe(2);
-    expect(count(first, Op.CreateComputePipeline)).toBe(2);
+    expect(count(first, Op.CreateShader)).toBe(3); // material, skinning, palette
+    expect(count(first, Op.CreatePipelineLayout)).toBe(4); // main, shadow caster, compute, palette
+    expect(count(first, Op.CreateComputePipeline)).toBe(3); // morph, skin, palette
     expect(count(first, Op.BeginPass)).toBe(1);
 
     world.frame(1 / 60, 800, 600);
@@ -123,22 +124,72 @@ describe('core wasm', () => {
     const sources = cmds
       .filter((c) => c.op === Op.CreateShader)
       .map((c) => new TextDecoder().decode(new Uint8Array(core.memory.buffer, words[c.at + 2]!, words[c.at + 3]!)));
-    expect(sources).toHaveLength(3); // material, skinning, custom
-    const custom = sources[2]!;
+    expect(sources).toHaveLength(4); // material, skinning, palette, custom
+    const custom = sources[3]!;
     expect(custom.endsWith(hooks)).toBe(true);
     expect(custom.match(/fn rimHook\(/g)).toHaveLength(1);
     expect(custom).toContain('fn shadingHook(');
     // Surface and outline pipelines, first for the built-in shader (made by
     // addMaterial), then for the custom one; outlines are variant 1 with
     // front faces culled.
-    const pipelines = cmds.filter((c) => c.op === Op.CreatePipeline);
+    const created = cmds.filter((c) => c.op === Op.CreatePipeline);
+    const isCaster = (c: { at: number }) => (words[c.at + 6]! & PipelineFlags.ShadowCaster) !== 0;
+    const pipelines = created.filter((c) => !isCaster(c));
     expect(pipelines.map((c) => words[c.at + 7])).toEqual([0, 1, 0, 1]);
     const outline = pipelines[3]!;
-    expect(words[outline.at + 5]).toBe(2); // CullMode.Front
+    expect(words[outline.at + 5]).toBe(CullMode.Front);
     const shaderIds = cmds.filter((c) => c.op === Op.CreateShader).map((c) => words[c.at + 1]);
-    expect(words[outline.at + 2]).toBe(shaderIds[2]);
+    expect(words[outline.at + 2]).toBe(shaderIds[3]);
+    // Shadow casters: the default material writes back faces; an outlined
+    // MToon material writes both sides (as three.js with its outline group).
+    const casters = created.filter(isCaster);
+    expect(casters.map((c) => words[c.at + 5])).toEqual([CullMode.Front, CullMode.None, CullMode.None]);
+    expect(words[casters[2]!.at + 2]).toBe(shaderIds[3]);
     expect(count(cmds, Op.DrawIndexed)).toBe(2);
     expect(() => world.createShader('x'.repeat(2 << 20))).toThrow();
+    world.destroy();
+  });
+
+  it('renders a shadow map before the main pass when enabled', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    const avatar = world.createAvatar(new Int32Array([-1]), new Float32Array(IDENTITY_TRS));
+    world.addPrimitive(avatar, { node: 0, skin: 0, material: 0, positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]) });
+    const passTargets = () => {
+      const words = world.commands();
+      return decode(words).filter((c) => c.op === Op.BeginPass).map((c) => words[c.at + 1]);
+    };
+    world.frame(0, 100, 100);
+    expect(passTargets()).toEqual([0]);
+    expect(world.shadowMatrix()).toBeNull();
+
+    world.setShadow({ enabled: true, mapSize: 256 });
+    world.frame(0, 100, 100);
+    const targets = passTargets();
+    expect(targets).toHaveLength(2);
+    expect(targets[0]).not.toBe(0); // the shadow map texture
+    expect(targets[1]).toBe(0);
+    expect(world.shadowMatrix()).toHaveLength(16);
+
+    world.setAvatarShadow(avatar, false, true);
+    world.frame(0, 100, 100);
+    expect(passTargets()).toEqual([0]);
+    expect(() => world.setShadow({ enabled: true, bias: Number.NaN })).toThrow();
+    expect(() =>
+      world.setShadow({ enabled: true, camera: { target: [0, 1, 0], distance: 2, left: 1, right: 1, bottom: -1, top: 1, near: 0, far: 3 } }),
+    ).toThrow();
+    world.destroy();
+  });
+
+  it('pins and reports spring LOD levels, and validates the LOD rule', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    const avatar = world.createAvatar(new Int32Array([-1]), new Float32Array(IDENTITY_TRS));
+    world.frame(0, 100, 100);
+    expect(world.avatarSpringLod(avatar)).toBe(SpringLod.Full);
+    world.setSpringLod({ enabled: true });
+    expect(() => world.setSpringLod({ enabled: true, thresholds: [0.01, 0.1, 0.2] })).toThrow();
+    expect(() => world.setSpringLod({ enabled: true, thresholds: [0.3, 0.1, Number.NaN] })).toThrow();
     world.destroy();
   });
 
@@ -176,15 +227,16 @@ describe('core wasm', () => {
     expect(words[draw.at + 1]).toBe(6); // index count
     expect(words[draw.at + 5]).toBe(0); // first instance = draw slot 0
 
-    // The skinning source upload holds 56-byte vertices.
-    const S = 56;
+    // The skinning source upload holds 48-byte vertices: (position, u),
+    // (normal, v), (joints, weights).
+    const S = 48;
     const vertexUpload = cmds.filter((c) => c.op === Op.WriteBuffer).find((c) => words[c.at + 4] === vertexCount * S)!;
     expect(vertexUpload).toBeDefined();
     const vertices = new DataView(core.memory.buffer, words[vertexUpload.at + 3]!, vertexCount * S);
     expect(vertices.getFloat32(S * 1 + 0, true)).toBe(3); // vertex 1 position.x = (3 % 7)
-    expect(vertices.getUint32(S * 1 + 24, true)).toBe(1); // vertex 1 joint 0 (palette slot)
+    expect(vertices.getUint16(S * 1 + 32, true)).toBe(1); // vertex 1 joint 0 (skin-local, u16)
     expect(vertices.getUint16(S * 1 + 40, true)).toBe(65535); // weight 1.0
-    expect(count(cmds, Op.Dispatch)).toBe(1);
+    expect(count(cmds, Op.Dispatch)).toBe(2); // palette + skin
 
     world.destroy();
   });
@@ -221,7 +273,7 @@ describe('core wasm', () => {
     weights[0] = 1;
     world.frame(0, 10, 10);
     const cmds = decode(world.commands());
-    expect(count(cmds, Op.Dispatch)).toBe(2); // morph + skin
+    expect(count(cmds, Op.Dispatch)).toBe(3); // palette, morph, skin
     expect(count(cmds, Op.ClearBuffer)).toBe(1);
 
     world.destroyAvatar(avatar);

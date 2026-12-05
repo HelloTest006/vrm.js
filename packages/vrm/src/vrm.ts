@@ -18,6 +18,7 @@ import {
   LookAtState,
   LookAtType,
   View,
+  type SpringLod,
   protocol,
   type World,
 } from '@vrmjs/core';
@@ -250,6 +251,7 @@ export class VRMSpringBones {
   readonly #world: World;
   readonly #avatar: number;
   #enabled = true;
+  #lodOverride: SpringLod | null = null;
 
   /** @internal */
   constructor(world: World, avatar: number, names: string[], ranges: Array<[number, number]>, params: CoreView) {
@@ -303,6 +305,21 @@ export class VRMSpringBones {
   set enabled(value: boolean) {
     this.#enabled = value;
     this.#world.setSpringsEnabled(this.#avatar, value);
+  }
+
+  /** The rate the springs ran at in the last frame (see `engine.springLod`). */
+  get lod(): SpringLod {
+    return this.#world.avatarSpringLod(this.#avatar);
+  }
+
+  /** Pins this avatar's spring rate, whether or not `engine.springLod` is enabled; `null` (default) follows it. */
+  get lodOverride(): SpringLod | null {
+    return this.#lodOverride;
+  }
+
+  set lodOverride(value: SpringLod | null) {
+    this.#lodOverride = value;
+    this.#world.setAvatarSpringLod(this.#avatar, value);
   }
 }
 
@@ -468,6 +485,8 @@ export class VRM {
   readonly #expressionHandles: Map<string, number>;
   readonly #actions: VRMAnimationAction[] = [];
   #view: VRMView = 'all';
+  #castShadow = true;
+  #receiveShadow = true;
   #disposed = false;
 
   private constructor(engine: Engine, model: ModelData, uploaded: Uploaded) {
@@ -530,6 +549,24 @@ export class VRM {
   set view(value: VRMView) {
     this.#view = value;
     this.engine.world.setView(this.handle, VIEW[value]);
+  }
+
+  /** Whether this avatar casts a shadow (see `engine.shadow`). Default true. */
+  get castShadow(): boolean {
+    return this.#castShadow;
+  }
+  set castShadow(value: boolean) {
+    this.#castShadow = value;
+    this.engine.world.setAvatarShadow(this.handle, value, this.#receiveShadow);
+  }
+
+  /** Whether shadows fall on this avatar. Default true. */
+  get receiveShadow(): boolean {
+    return this.#receiveShadow;
+  }
+  set receiveShadow(value: boolean) {
+    this.#receiveShadow = value;
+    this.engine.world.setAvatarShadow(this.handle, this.#castShadow, value);
   }
 
   /**
@@ -595,7 +632,8 @@ export class VRM {
     world.destroyAvatar(r.avatar);
     for (const material of r.materials) world.removeMaterial(material);
     for (const sampler of r.samplers) world.removeSampler(sampler);
-    for (const texture of r.textures) world.removeTexture(texture);
+    const cache = textureCache(world);
+    for (const key of r.textures) cache.release(key);
   }
 
   /** Places the avatar in the world with a column-major 4x4 matrix. */
@@ -612,10 +650,76 @@ export class VRM {
   }
 }
 
+/**
+ * Image textures shared by every avatar in a world, keyed by image content
+ * and colour space: loading the same model (or models sharing textures)
+ * again uploads nothing new. Reference counted; the last release frees the
+ * texture.
+ */
+class TextureCache {
+  readonly #world: World;
+  readonly #entries = new Map<string, { handle: number; refs: number }>();
+
+  constructor(world: World) {
+    this.#world = world;
+  }
+
+  has(key: string): boolean {
+    return this.#entries.has(key);
+  }
+
+  /** The texture's handle with one more reference, or 0 when not cached. */
+  acquire(key: string): number {
+    const entry = this.#entries.get(key);
+    if (!entry) return 0;
+    entry.refs++;
+    return entry.handle;
+  }
+
+  /** Caches a new texture holding one reference. */
+  add(key: string, handle: number): void {
+    this.#entries.set(key, { handle, refs: 1 });
+  }
+
+  release(key: string): void {
+    const entry = this.#entries.get(key);
+    if (!entry || --entry.refs > 0) return;
+    this.#entries.delete(key);
+    this.#world.removeTexture(entry.handle);
+  }
+}
+
+const textureCaches = new WeakMap<World, TextureCache>();
+
+function textureCache(world: World): TextureCache {
+  let cache = textureCaches.get(world);
+  if (!cache) textureCaches.set(world, (cache = new TextureCache(world)));
+  return cache;
+}
+
+/** A content key for an image: two 32-bit hashes of its bytes, its length and type. */
+function imageKey(image: { bytes: Uint8Array; mimeType: string }): string {
+  const bytes = image.bytes;
+  let a = 0x811c9dc5, b = 0x9e3779b9;
+  const words = bytes.byteLength >>> 2;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < words; i++) {
+    const w = view.getUint32(i * 4, true);
+    a = Math.imul(a ^ w, 0x01000193);
+    b = Math.imul(b ^ w, 0x85ebca6b) ^ (b >>> 13);
+  }
+  for (let i = words * 4; i < bytes.byteLength; i++) {
+    a = Math.imul(a ^ bytes[i]!, 0x01000193);
+    b = Math.imul(b ^ bytes[i]!, 0x85ebca6b) ^ (b >>> 13);
+  }
+  return `${image.mimeType}:${bytes.byteLength}:${(a >>> 0).toString(36)}:${(b >>> 0).toString(36)}`;
+}
+
 interface Uploaded {
   avatar: number;
   materials: number[];
-  textures: number[];
+  /** Texture cache keys this avatar holds a reference on. */
+  textures: string[];
   samplers: number[];
   lookAt: boolean;
   constraints: number;
@@ -638,6 +742,8 @@ function textureSlots(m: ModelMaterial, unlit: boolean): Array<[TextureSlot, Tex
       [TextureSlot.OutlineWidth, t.outlineWidthMultiplyTexture, false],
       [TextureSlot.UvAnimationMask, t.uvAnimationMaskTexture, false],
     );
+  } else {
+    slots.push([TextureSlot.MetallicRoughness, m.metallicRoughnessTexture, false], [TextureSlot.Occlusion, m.occlusionTexture, false]);
   }
   return slots;
 }
@@ -655,16 +761,21 @@ const CONSTRAINT = { roll: ConstraintType.Roll, aim: ConstraintType.Aim, rotatio
 /** Creates the model's GPU resources and avatar in the world. */
 async function upload(world: World, backend: GpuBackend, model: ModelData, unlit: boolean, signal?: AbortSignal): Promise<Uploaded> {
   // Only images that some material samples are decoded (not thumbnails),
-  // once per colour space they are sampled in.
-  const wanted = new Map<string, { image: number; srgb: boolean }>();
+  // once per colour space they are sampled in, and only when no avatar in
+  // this world has uploaded the same image already (see TextureCache).
+  const cache = textureCache(world);
+  const wanted = new Map<string, { image: number; srgb: boolean; cacheKey: string }>();
+  const contentKeys = new Map<number, string>();
   for (const material of model.materials) {
     for (const [, ref, srgb] of textureSlots(material, unlit)) {
       if (!ref) continue;
       const image = model.textures[ref.texture]!.image;
-      wanted.set(`${image}/${srgb}`, { image, srgb });
+      let content = contentKeys.get(image);
+      if (content === undefined) contentKeys.set(image, (content = imageKey(model.images[image]!)));
+      wanted.set(`${image}/${srgb}`, { image, srgb, cacheKey: `${content}/${srgb}` });
     }
   }
-  const usedImages = new Set([...wanted.values()].map((w) => w.image));
+  const usedImages = new Set([...wanted.values()].filter((w) => !cache.has(w.cacheKey)).map((w) => w.image));
   const bitmaps = new Map<number, ImageBitmap>();
   await Promise.all(
     [...usedImages].map(async (index) => {
@@ -676,16 +787,34 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
     for (const bitmap of bitmaps.values()) bitmap.close();
     throw error;
   });
-  signal?.throwIfAborted();
-
-  // Every texture gets a full mip chain; colour data is sRGB-encoded.
-  const imageTextures = new Map<string, number>();
-  for (const [key, { image, srgb }] of wanted) {
-    const bitmap = bitmaps.get(image)!;
-    const slot = backend.registerImage(bitmap);
-    const format = srgb ? protocol.TextureFormat.Rgba8UnormSrgb : protocol.TextureFormat.Rgba8Unorm;
-    imageTextures.set(key, world.addImageTexture(slot, bitmap.width, bitmap.height, format, protocol.TextureFlags.GenerateMips));
+  if (signal?.aborted) {
+    for (const bitmap of bitmaps.values()) bitmap.close();
+    signal.throwIfAborted();
   }
+
+  // Every texture gets a full mip chain; colour data is sRGB-encoded. The
+  // backend takes ownership of (and closes) each registered bitmap, so an
+  // image sampled in both colour spaces gets a copy for its second texture.
+  // (The cache is checked again: a concurrent load may have filled it.)
+  const imageTextures = new Map<string, number>();
+  const acquired: string[] = [];
+  const registered = new Set<number>();
+  for (const [key, { image, srgb, cacheKey }] of wanted) {
+    let handle = cache.acquire(cacheKey);
+    if (handle === 0) {
+      const decoded = bitmaps.get(image)!;
+      const bitmap = registered.has(image) ? await createImageBitmap(decoded) : decoded;
+      registered.add(image);
+      const slot = backend.registerImage(bitmap);
+      const format = srgb ? protocol.TextureFormat.Rgba8UnormSrgb : protocol.TextureFormat.Rgba8Unorm;
+      handle = world.addImageTexture(slot, bitmap.width, bitmap.height, format, protocol.TextureFlags.GenerateMips);
+      cache.add(cacheKey, handle);
+    }
+    acquired.push(cacheKey);
+    imageTextures.set(key, handle);
+  }
+  // Decoded images a concurrent load made redundant.
+  for (const [image, bitmap] of bitmaps) if (!registered.has(image)) bitmap.close();
 
   const samplers = new Map<string, number>();
   const samplerFor = (s: ModelSampler): number => {
@@ -716,6 +845,7 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
       normalScale: m.normalTexture?.scale ?? 1,
       metallic: m.metallic,
       roughness: m.roughness,
+      occlusionStrength: m.occlusionTexture?.strength ?? 1,
       textures: {},
     };
     for (const [slot, ref, srgb] of textureSlots(m, unlit)) {
@@ -841,5 +971,5 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
       });
     }
   }
-  return { avatar, materials, textures: [...imageTextures.values()], samplers: [...samplers.values()], lookAt, constraints };
+  return { avatar, materials, textures: acquired, samplers: [...samplers.values()], lookAt, constraints };
 }

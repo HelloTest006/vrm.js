@@ -18,6 +18,7 @@ export default defineConfig({
         'three-vrm': resolve(import.meta.dirname, 'three-vrm.html'),
         compare: resolve(import.meta.dirname, 'compare.html'),
         vrmjs: resolve(import.meta.dirname, 'vrmjs.html'),
+        'core-cpu': resolve(import.meta.dirname, 'core-cpu.html'),
       },
     },
   },

@@ -29,9 +29,14 @@ const log = document.querySelector<HTMLDivElement>('#log')!;
 
 async function runBench(options: BenchOptions): Promise<BenchResult> {
   const canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
-  const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
+  const engine = await Engine.create(canvas, { maxPixelRatio: 1, gpuTiming: options.gpuTiming === true });
   const device = (engine.backend as unknown as { device: GPUDevice }).device;
   engine.background = [0.07, 0.08, 0.11, 1];
+  if (options.shadows) engine.shadow = { enabled: true, mapSize: 1024 };
+  if (options.springLod) engine.springLod = { enabled: true };
+  if (options.merge === false) engine.merging = false;
+  // GPU timing splits the compute dispatches so each gets its own time.
+  if (options.gpuTiming) engine.world.setProfiling(true);
 
   const response = await fetch(options.model);
   if (!response.ok) throw new Error(`failed to fetch ${options.model}: ${response.status}`);
@@ -39,8 +44,11 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
 
   const loadStart = performance.now();
   const avatars: VRM[] = [];
+  const loadEachMs: number[] = [];
   for (let i = 0; i < options.avatars; i++) {
+    const t0 = performance.now();
     const vrm = await VRM.load(data, { engine });
+    loadEachMs.push(performance.now() - t0);
     const [x, z] = gridPosition(i, options.avatars);
     vrm.setPosition(x, 0, z);
     // Settle the springs at the grid position, not at the origin.
@@ -53,9 +61,12 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     log.textContent = `loading ${i + 1}/${options.avatars}`;
   }
   // Include the first frame (GPU resource creation) in load time.
+  const firstFrameStart = performance.now();
   engine.renderFrame(0);
+  const firstFrameCpuMs = performance.now() - firstFrameStart;
   await device.queue.onSubmittedWorkDone();
   const loadMs = performance.now() - loadStart;
+  const firstFrameMs = performance.now() - firstFrameStart;
 
   const view = benchCamera(options.avatars);
   engine.camera = { ...view, near: 0.1, far: 200 };
@@ -130,6 +141,31 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     if (f % 30 === 29) await yieldToBrowser();
   }
 
+  // Frame latency: each frame waits for the GPU, so this includes GPU time
+  // (which draw calls and state changes cost) but not overlap.
+  const latencies = new Float64Array(Math.min(120, options.frames));
+  const backend = engine.backend as unknown as {
+    gpuTimings: { compute: number; shadow: number; main: number; passes: Array<[number, number]> } | null;
+  };
+  const gpu = { compute: [] as number[], shadow: [] as number[], main: [] as number[] };
+  const computePasses: number[][] = [];
+  for (let f = 0; f < latencies.length; f++) {
+    const t0 = performance.now();
+    step(options.warmup + options.frames + f, null, null, null, 0);
+    await device.queue.onSubmittedWorkDone();
+    latencies[f] = performance.now() - t0;
+    // Let the timestamp readback resolve (it maps asynchronously).
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const t = backend.gpuTimings;
+    if (t) {
+      gpu.compute.push(t.compute);
+      gpu.shadow.push(t.shadow);
+      gpu.main.push(t.main);
+      t.passes.filter(([kind]) => kind === 0).forEach(([, ms], k) => (computePasses[k] ??= []).push(ms));
+    }
+  }
+  const gpuStats = (values: number[]) => (values.length ? summarize(Float64Array.from(values)) : null);
+
   // Count draws and triangles from the last command stream.
   const words = engine.world.commands();
   let drawCalls = 0;
@@ -159,6 +195,22 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     drawCalls,
     triangles,
     loadMs,
+    loadEachMs,
+    springLodLevels: options.springLod
+      ? avatars.reduce((n, vrm) => (n[vrm.springs.lod]!++, n), [0, 0, 0, 0])
+      : undefined,
+    frameLatencyMs: summarize(latencies),
+    gpuMs: options.gpuTiming
+      ? {
+          compute: gpuStats(gpu.compute),
+          shadow: gpuStats(gpu.shadow),
+          main: gpuStats(gpu.main),
+          computePasses: computePasses.map(gpuStats),
+        }
+      : undefined,
+    firstFrameMs,
+    firstFrameCpuMs,
+    wasmHeapMiB: engine.core.memory.buffer.byteLength / (1 << 20),
     timerResolutionIsolated: globalThis.crossOriginIsolated === true,
     gpu: info ? `${info.vendor} ${info.architecture} ${info.description}`.trim() : 'unknown',
   };

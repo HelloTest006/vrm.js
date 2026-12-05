@@ -1,0 +1,224 @@
+{
+  "recordedAt": "2026-12-05T12:33:31.301Z",
+  "environment": {
+    "browser": "chrome 158.0.8127.91",
+    "headless": true,
+    "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+    "cores": 4,
+    "os": "Windows_NT 10.0.22631",
+    "gpu": {
+      "VRM.js (webgpu)": "intel gen-11"
+    },
+    "three": "0.187.0",
+    "threeVrm": "3.6.1"
+  },
+  "model": {
+    "file": "Name.vrm",
+    "perAvatar": {
+      "springJoints": 83,
+      "colliders": 0,
+      "bones": 54,
+      "expressions": 681,
+      "constraints": 0
+    }
+  },
+  "runs": [
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/Name.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": false
+      },
+      "updateMs": {
+        "mean": 0.2821749999995033,
+        "median": 0.18250000104308128,
+        "p95": 0.9799999967217445,
+        "min": 0.054999999701976776,
+        "max": 2.3000000044703484
+      },
+      "renderCpuMs": {
+        "mean": 0.9503166666502754,
+        "median": 0.6099999994039536,
+        "p95": 2.2849999964237213,
+        "min": 0.11999999731779099,
+        "max": 26.564999997615814
+      },
+      "totalCpuMs": {
+        "mean": 1.0544583333780368,
+        "median": 0.6875,
+        "p95": 2.4450000002980232,
+        "min": 0.125,
+        "max": 26.644999995827675
+      },
+      "drawCalls": 35,
+      "triangles": 86944,
+      "loadMs": 5051.454999998212,
+      "loadEachMs": [
+        1212.0450000017881
+      ],
+      "firstFrameMs": 3837.664999999106,
+      "firstFrameCpuMs": 760.554999999702,
+      "wasmHeapMiB": 21.6875,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/Name.vrm",
+        "avatars": 4,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": false
+      },
+      "updateMs": {
+        "mean": 0.9099583332116405,
+        "median": 0.7549999952316284,
+        "p95": 1.9650000035762787,
+        "min": 0.3399999961256981,
+        "max": 4.454999998211861
+      },
+      "renderCpuMs": {
+        "mean": 1.8866583332667748,
+        "median": 1.6050000004470348,
+        "p95": 3.3900000005960464,
+        "min": 0.630000002682209,
+        "max": 8.359999999403954
+      },
+      "totalCpuMs": {
+        "mean": 2.033516666603585,
+        "median": 1.719999998807907,
+        "p95": 3.7200000062584877,
+        "min": 0.6650000065565109,
+        "max": 8.429999999701977
+      },
+      "drawCalls": 140,
+      "triangles": 347776,
+      "loadMs": 4044.454999998212,
+      "loadEachMs": [
+        1174.0450000017881,
+        227.22499999403954,
+        154.4350000023842,
+        146.6300000026822
+      ],
+      "firstFrameMs": 2341.6049999967217,
+      "firstFrameCpuMs": 2258.7999999970198,
+      "wasmHeapMiB": 66.125,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/Name.vrm",
+        "avatars": 8,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": false
+      },
+      "updateMs": {
+        "mean": 1.60371666662395,
+        "median": 1.469999998807907,
+        "p95": 2.8400000035762787,
+        "min": 0.4949999898672104,
+        "max": 9.195000007748604
+      },
+      "renderCpuMs": {
+        "mean": 2.7838166670501234,
+        "median": 2.614999994635582,
+        "p95": 4.469999998807907,
+        "min": 0.9399999976158142,
+        "max": 10.340000003576279
+      },
+      "totalCpuMs": {
+        "mean": 2.9439333330839874,
+        "median": 2.7674999982118607,
+        "p95": 4.699999988079071,
+        "min": 0.989999994635582,
+        "max": 10.465000003576279
+      },
+      "drawCalls": 280,
+      "triangles": 695552,
+      "loadMs": 4378.769999995828,
+      "loadEachMs": [
+        779.2000000029802,
+        153.60499998927116,
+        134.06500001251698,
+        147.76500000059605,
+        124.18500000238419,
+        132.50999999046326,
+        145.04500000178814,
+        124.65999999642372
+      ],
+      "firstFrameMs": 2637.015000000596,
+      "firstFrameCpuMs": 2563.530000001192,
+      "wasmHeapMiB": 110.5625,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/Name.vrm",
+        "avatars": 16,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": false
+      },
+      "updateMs": {
+        "mean": 3.0073083334416153,
+        "median": 2.8874999955296516,
+        "p95": 4.5150000005960464,
+        "min": 1.1800000071525574,
+        "max": 6.540000006556511
+      },
+      "renderCpuMs": {
+        "mean": 4.6024333336701,
+        "median": 4.46000000089407,
+        "p95": 6.66499999165535,
+        "min": 1.959999993443489,
+        "max": 10.120000004768372
+      },
+      "totalCpuMs": {
+        "mean": 4.851733333667119,
+        "median": 4.7075000032782555,
+        "p95": 6.959999993443489,
+        "min": 2.064999997615814,
+        "max": 10.375
+      },
+      "drawCalls": 560,
+      "triangles": 1391104,
+      "loadMs": 7950.07500000298,
+      "loadEachMs": [
+        743.7999999970198,
+        179.1000000089407,
+        161.14500001072884,
+        152.17499999701977,
+        129.73499999940395,
+        139.43499998748302,
+        164.07999999821186,
+        137.00499999523163,
+        171.15499998629093,
+        129.69000001251698,
+        167.17000000178814,
+        127.95999999344349,
+        166.9150000065565,
+        137.70499999821186,
+        167.4949999898672,
+        138.21500000357628
+      ],
+      "firstFrameMs": 4936.135000005364,
+      "firstFrameCpuMs": 4376.085000008345,
+      "wasmHeapMiB": 199.375,
+      "timerResolutionIsolated": true
+    }
+  ]
+}

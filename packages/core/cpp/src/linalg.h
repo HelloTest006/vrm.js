@@ -3,7 +3,13 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 #include <cstring>
+
+#if defined(__wasm_simd128__) && !defined(VRMJS_SCALAR_MATH)
+#include <wasm_simd128.h>
+#define VRMJS_SIMD 1
+#endif
 
 namespace vrmjs::math {
 
@@ -17,7 +23,28 @@ struct Mat4 {
   }
 };
 
+// out = a x b. `out` may alias either input.
+//
+// The SIMD paths below are hand-written WASM SIMD128 kernels. They perform
+// the same float operations in the same order as the scalar code (no fused
+// multiply-add exists in SIMD128), so results are bit-identical to native
+// builds and to three.js's math.
 inline void mul(const float* a, const float* b, float* out) {
+#ifdef VRMJS_SIMD
+  // Column c of the product: a's columns weighted by b's column c.
+  const v128_t a0 = wasm_v128_load(a), a1 = wasm_v128_load(a + 4);
+  const v128_t a2 = wasm_v128_load(a + 8), a3 = wasm_v128_load(a + 12);
+  v128_t r[4];
+  for (int c = 0; c < 4; ++c) {
+    // v128.load32_splat: one instruction per broadcast element.
+    const float* bc = b + c * 4;
+    v128_t v = wasm_f32x4_mul(a0, wasm_v128_load32_splat(bc));
+    v = wasm_f32x4_add(v, wasm_f32x4_mul(a1, wasm_v128_load32_splat(bc + 1)));
+    v = wasm_f32x4_add(v, wasm_f32x4_mul(a2, wasm_v128_load32_splat(bc + 2)));
+    r[c] = wasm_f32x4_add(v, wasm_f32x4_mul(a3, wasm_v128_load32_splat(bc + 3)));
+  }
+  for (int c = 0; c < 4; ++c) wasm_v128_store(out + c * 4, r[c]);
+#else
   float r[16];
   for (int c = 0; c < 4; ++c) {
     const float b0 = b[c * 4 + 0], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
@@ -27,6 +54,103 @@ inline void mul(const float* a, const float* b, float* out) {
     r[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
   }
   std::memcpy(out, r, sizeof r);
+#endif
+}
+
+// out = a x b for an affine b (bottom row 0 0 0 1), as every node's local
+// matrix is: b's zero row terms are dropped and its 1 adds a's translation
+// column unscaled, saving a quarter of the work. `out` may alias a or b.
+inline void mulAffine(const float* a, const float* b, float* out) {
+#ifdef VRMJS_SIMD
+  const v128_t a0 = wasm_v128_load(a), a1 = wasm_v128_load(a + 4);
+  const v128_t a2 = wasm_v128_load(a + 8), a3 = wasm_v128_load(a + 12);
+  v128_t r[4];
+  for (int c = 0; c < 4; ++c) {
+    const float* bc = b + c * 4;
+    v128_t v = wasm_f32x4_mul(a0, wasm_v128_load32_splat(bc));
+    v = wasm_f32x4_add(v, wasm_f32x4_mul(a1, wasm_v128_load32_splat(bc + 1)));
+    r[c] = wasm_f32x4_add(v, wasm_f32x4_mul(a2, wasm_v128_load32_splat(bc + 2)));
+  }
+  r[3] = wasm_f32x4_add(r[3], a3);
+  for (int c = 0; c < 4; ++c) wasm_v128_store(out + c * 4, r[c]);
+#else
+  float r[16];
+  for (int c = 0; c < 4; ++c) {
+    const float b0 = b[c * 4 + 0], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2];
+    for (int i = 0; i < 4; ++i) r[c * 4 + i] = a[i] * b0 + a[4 + i] * b1 + a[8 + i] * b2;
+  }
+  for (int i = 0; i < 4; ++i) r[12 + i] += a[12 + i];
+  std::memcpy(out, r, sizeof r);
+#endif
+}
+
+// True when two 10-float node transforms (translation, rotation, scale)
+// have identical bits.
+inline bool sameTrs(const float* a, const float* b) {
+#ifdef VRMJS_SIMD
+  const v128_t lo = wasm_i32x4_eq(wasm_v128_load(a), wasm_v128_load(b));
+  const v128_t mid = wasm_i32x4_eq(wasm_v128_load(a + 4), wasm_v128_load(b + 4));
+  const v128_t hi = wasm_i32x4_eq(wasm_v128_load64_zero(a + 8), wasm_v128_load64_zero(b + 8));
+  return wasm_i32x4_all_true(wasm_v128_and(wasm_v128_and(lo, mid), hi));
+#else
+  return std::memcmp(a, b, 10 * sizeof(float)) == 0;
+#endif
+}
+
+// Calls f(i) for every i < n with |w[i]| >= epsilon, in order. Mostly-zero
+// weight arrays (morph targets) are scanned four at a time.
+template <typename F>
+inline void forEachNonZero(const float* w, size_t n, float epsilon, F&& f) {
+  size_t i = 0;
+#ifdef VRMJS_SIMD
+  const v128_t eps = wasm_f32x4_splat(epsilon);
+  for (; i + 4 <= n; i += 4) {
+    uint32_t bits = wasm_i32x4_bitmask(wasm_f32x4_ge(wasm_f32x4_abs(wasm_v128_load(w + i)), eps));
+    while (bits) {
+      f(i + static_cast<size_t>(__builtin_ctz(bits)));
+      bits &= bits - 1;
+    }
+  }
+#endif
+  for (; i < n; ++i) {
+    if (std::fabs(w[i]) >= epsilon) f(i);
+  }
+}
+
+// Calls f(i) for every i < n where w[i] != 0 (NaN included), in order.
+template <typename F>
+inline void forEachNotZero(const float* w, size_t n, F&& f) {
+  size_t i = 0;
+#ifdef VRMJS_SIMD
+  for (; i + 4 <= n; i += 4) {
+    uint32_t bits = wasm_i32x4_bitmask(wasm_f32x4_ne(wasm_v128_load(w + i), wasm_f32x4_splat(0.0f)));
+    while (bits) {
+      f(i + static_cast<size_t>(__builtin_ctz(bits)));
+      bits &= bits - 1;
+    }
+  }
+#endif
+  for (; i < n; ++i) {
+    if (!(w[i] == 0.0f)) f(i);
+  }
+}
+
+// The top three rows of an affine matrix as four packed columns (12 floats:
+// column 0 xyz, column 1 xyz, ...).
+inline void storeAffineColumns(const Mat4& m, float* out) {
+#ifdef VRMJS_SIMD
+  // Overlapping stores: each column's w lane is overwritten by the next.
+  const v128_t c3 = wasm_v128_load(m.m + 12);
+  wasm_v128_store(out, wasm_v128_load(m.m));
+  wasm_v128_store(out + 3, wasm_v128_load(m.m + 4));
+  wasm_v128_store(out + 6, wasm_v128_load(m.m + 8));
+  wasm_v128_store64_lane(out + 9, c3, 0);
+  wasm_v128_store32_lane(out + 11, c3, 2);
+#else
+  for (int c = 0; c < 4; ++c) {
+    for (int r = 0; r < 3; ++r) out[c * 3 + r] = m.m[c * 4 + r];
+  }
+#endif
 }
 
 inline Mat4 mul(const Mat4& a, const Mat4& b) {
@@ -37,6 +161,37 @@ inline Mat4 mul(const Mat4& a, const Mat4& b) {
 
 // Translation, rotation quaternion (x, y, z, w) and scale, as glTF stores them.
 inline Mat4 compose(const float* t, const float* q, const float* s) {
+#if defined(VRMJS_SIMD) && defined(VRMJS_SIMD_COMPOSE)
+  // Each rotation column is a + b + identity column, with a and b products
+  // of shuffled q and 2q; signs come from multiplying by +-1 (exact), and
+  // 2 * (u + v) == u * 2v' sums exactly, so this matches the scalar path.
+  const v128_t qv = wasm_v128_load(q);
+  const v128_t q2 = wasm_f32x4_add(qv, qv);
+  // Lane 3 of every term is zeroed by a 0 in its sign vector.
+  const v128_t a0 = wasm_f32x4_mul(wasm_i32x4_shuffle(qv, qv, 1, 0, 0, 0), wasm_i32x4_shuffle(q2, q2, 1, 1, 2, 2));
+  const v128_t b0 = wasm_f32x4_mul(wasm_i32x4_shuffle(qv, qv, 2, 3, 3, 3), wasm_i32x4_shuffle(q2, q2, 2, 2, 1, 1));
+  const v128_t a1 = wasm_f32x4_mul(wasm_i32x4_shuffle(qv, qv, 0, 0, 1, 1), wasm_i32x4_shuffle(q2, q2, 1, 0, 2, 2));
+  const v128_t b1 = wasm_f32x4_mul(wasm_i32x4_shuffle(qv, qv, 3, 2, 3, 3), wasm_i32x4_shuffle(q2, q2, 2, 2, 0, 0));
+  const v128_t a2 = wasm_f32x4_mul(wasm_i32x4_shuffle(qv, qv, 0, 1, 0, 0), wasm_i32x4_shuffle(q2, q2, 2, 2, 0, 0));
+  const v128_t b2 = wasm_f32x4_mul(wasm_i32x4_shuffle(qv, qv, 3, 3, 1, 1), wasm_i32x4_shuffle(q2, q2, 1, 0, 1, 1));
+  // col0 = (1 - (y2y + z2z), x2y + w2z, x2z - w2y)
+  // col1 = (x2y - w2z, 1 - (x2x + z2z), y2z + w2x)
+  // col2 = (x2z + w2y, y2z - w2x, 1 - (x2x + y2y))
+  // Written as identity - (a' + b') or a + b: the subtraction order of the
+  // scalar code is kept by negating whole sums, never single terms.
+  const v128_t c0 = wasm_f32x4_add(wasm_f32x4_mul(a0, wasm_f32x4_make(-1, 1, 1, 0)),
+                                   wasm_f32x4_mul(b0, wasm_f32x4_make(-1, 1, -1, 0)));
+  const v128_t c1 = wasm_f32x4_add(wasm_f32x4_mul(a1, wasm_f32x4_make(1, -1, 1, 0)),
+                                   wasm_f32x4_mul(b1, wasm_f32x4_make(-1, -1, 1, 0)));
+  const v128_t c2 = wasm_f32x4_add(wasm_f32x4_mul(a2, wasm_f32x4_make(1, 1, -1, 0)),
+                                   wasm_f32x4_mul(b2, wasm_f32x4_make(1, -1, -1, 0)));
+  Mat4 r;
+  wasm_v128_store(r.m, wasm_f32x4_mul(wasm_f32x4_add(wasm_f32x4_make(1, 0, 0, 0), c0), wasm_f32x4_splat(s[0])));
+  wasm_v128_store(r.m + 4, wasm_f32x4_mul(wasm_f32x4_add(wasm_f32x4_make(0, 1, 0, 0), c1), wasm_f32x4_splat(s[1])));
+  wasm_v128_store(r.m + 8, wasm_f32x4_mul(wasm_f32x4_add(wasm_f32x4_make(0, 0, 1, 0), c2), wasm_f32x4_splat(s[2])));
+  r.m[12] = t[0], r.m[13] = t[1], r.m[14] = t[2], r.m[15] = 1;
+  return r;
+#else
   const float x = q[0], y = q[1], z = q[2], w = q[3];
   const float xx = x * x, yy = y * y, zz = z * z;
   const float xy = x * y, xz = x * z, yz = y * z;
@@ -59,6 +214,7 @@ inline Mat4 compose(const float* t, const float* q, const float* s) {
   r.m[14] = t[2];
   r.m[15] = 1;
   return r;
+#endif
 }
 
 // Right-handed perspective projection with WebGPU's 0..1 depth range.

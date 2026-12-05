@@ -153,6 +153,10 @@ void SpringSystem::prepare(const SpringNodes& nodes) {
     }
     j.chainCount = static_cast<uint32_t>(chains_.size()) - j.chainStart;
     std::reverse(chains_.begin() + j.chainStart, chains_.end());
+    // A joint whose parent no joint moves still has the world matrix the
+    // frame's transform update gave it; others go stale as joints above turn.
+    const int32_t parent = nodes.parents[j.node];
+    j.stale = j.chainCount > 0 || (parent >= 0 && isJoint[parent]);
   }
   colliderMatrices_.resize(colliders_.size());
   prepared_ = true;
@@ -162,7 +166,7 @@ void SpringSystem::refreshWorld(uint32_t node, const SpringNodes& nodes) {
   const int32_t parent = nodes.parents[node];
   const float* t = nodes.trs + size_t(node) * 10;
   const Mat4 local = math::compose(t, t + 3, t + 7);
-  math::mul((parent < 0 ? *nodes.root : nodes.world[parent]).m, local.m, nodes.world[node].m);
+  math::mulAffine((parent < 0 ? *nodes.root : nodes.world[parent]).m, local.m, nodes.world[node].m);
 }
 
 void SpringSystem::refreshChain(const Joint& joint, const SpringNodes& nodes) {
@@ -183,11 +187,11 @@ void SpringSystem::resetJoint(Joint& j, const SpringNodes& nodes) {
 
 
 void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const float force[3],
-                             const SpringNodes& nodes) {
+                             const SpringNodes& nodes, float frames) {
   refreshChain(j, nodes);
   const int32_t parent = nodes.parents[j.node];
   const Mat4& parentWorld = parent < 0 ? *nodes.root : nodes.world[parent];
-  refreshWorld(j.node, nodes);
+  if (j.stale) refreshWorld(j.node, nodes);
   const Mat4& world = nodes.world[j.node];
 
   const V3 worldPosition = position(world);
@@ -196,15 +200,24 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const fl
   // moves, the bone stretches a little; reproducing that keeps the motion
   // identical to three-vrm's.
   const float boneLength = length(load(j.lastChildWorld) - worldPosition);
-  const Mat4 initialWorld = math::mul(parentWorld, j.initialLocal);
+  Mat4 initialWorld;
+  math::mulAffine(parentWorld.m, j.initialLocal.m, initialWorld.m);
   const V3 worldAxis = normalize(transformVector(initialWorld, load(j.boneAxis)));
 
   // Verlet step in center space, then forces in world space.
   const V3 current = load(j.currentTail);
-  const V3 inertia = (current - load(j.prevTail)) * (1.0f - s.dragForce);
+  // three-vrm's step is per frame: inertia carries the last step's
+  // displacement, forces add (force x dt) to it. A step covering `frames`
+  // frames (level of detail) carries `frames` frames of displacement, so
+  // drag applies `frames` times and forces scale by `frames` once more, to
+  // give the same velocity change per second. frames == 1 is three-vrm.
+  const float keep = 1.0f - s.dragForce;
+  const bool exact = frames == 1.0f;
+  const V3 inertia = (current - load(j.prevTail)) * (exact ? keep : std::pow(std::max(keep, 0.0f), frames));
   V3 next = current + inertia;
   if (j.center >= 0) next = transformPoint(nodes.world[j.center], next);
-  next = next + worldAxis * (s.stiffness * dt) + load(s.gravityDir) * (s.gravityPower * dt) + load(force) * dt;
+  const float t = exact ? dt : dt * frames;
+  next = next + worldAxis * (s.stiffness * t) + load(s.gravityDir) * (s.gravityPower * t) + load(force) * t;
 
   // Keep the bone length.
   next = worldPosition + normalize(next - worldPosition) * boneLength;
@@ -230,7 +243,7 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const fl
   refreshWorld(j.node, nodes);
 }
 
-void SpringSystem::update(float dt, const float force[3], float maxStep, const SpringNodes& nodes) {
+void SpringSystem::update(float dt, const float force[3], float maxStep, const SpringNodes& nodes, uint32_t frames) {
   if (joints_.empty()) return;
   const bool reset = needsReset_;
   if (!reset && !(dt > 0)) return;
@@ -256,10 +269,11 @@ void SpringSystem::update(float dt, const float force[3], float maxStep, const S
     const uint32_t steps =
         maxStep > 0 ? std::max(1u, static_cast<uint32_t>(std::ceil(dt / maxStep - 1e-4f))) : 1u;
     const float step = dt / static_cast<float>(steps);
+    const float stepFrames = std::max(1.0f, static_cast<float>(frames) / static_cast<float>(steps));
     for (uint32_t s = 0; s < steps; ++s) {
       for (uint32_t index : sorted_) {
         Joint& j = joints_[index];
-        if (j.active) stepJoint(j, params_[index], step, force, nodes);
+        if (j.active) stepJoint(j, params_[index], step, force, nodes, stepFrames);
       }
     }
   }

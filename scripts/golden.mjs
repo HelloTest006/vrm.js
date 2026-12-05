@@ -70,6 +70,36 @@ const LIT_VIEWS = {
   'lit-emote-posed': { ...VIEWS.face, pose: { ...POSE, expressions: EXPRESSIONS }, lighting: LIGHTING },
 };
 
+// M6: the directional light's shadow map against three.js PCFShadowMap, with
+// three-vrm's MToon multiplying it into its shading term.
+const SHADOW = {
+  mapSize: 1024,
+  bias: -0.0005,
+  normalBias: 0,
+  radius: 2,
+  camera: { target: [0, 0.9, 0], distance: 3, left: -1, right: 1, bottom: -1.1, top: 1.1, near: 0.1, far: 6 },
+};
+const SHADOW_VIEWS = {
+  shadow: { ...VIEWS.full, pose: POSE, lighting: LIGHTING, shadow: SHADOW },
+  'shadow-face': { ...VIEWS.face, pose: POSE, lighting: LIGHTING, shadow: SHADOW },
+  'shadow-back': { ...VIEWS.back, pose: POSE, lighting: LIGHTING, shadow: SHADOW },
+};
+
+// M6: glTF metallic-roughness textures (MeshStandardMaterial roughnessMap,
+// metalnessMap, aoMap). No sample model has them, so Seed-san's standard
+// materials (backpack, metal parts) get some of its textures patched in on
+// both sides. Seed-san only.
+const PBR_PATCH = {
+  9: { pbrMetallicRoughness: { metallicRoughnessTexture: { index: 10 } }, occlusionTexture: { index: 2, strength: 0.8 } },
+  13: { pbrMetallicRoughness: { metallicRoughnessTexture: { index: 2 } }, occlusionTexture: { index: 10 } },
+  14: { pbrMetallicRoughness: { metallicRoughnessTexture: { index: 10 } }, occlusionTexture: { index: 2, strength: 0.5 } },
+  15: { pbrMetallicRoughness: { metallicFactor: 0.6, metallicRoughnessTexture: { index: 2 } } },
+};
+const PBR_VIEWS = {
+  pbr: { ...VIEWS.full, lighting: LIGHTING, materialPatch: PBR_PATCH, onlyModel: 'Seed-san.vrm' },
+  'pbr-back': { ...VIEWS.back, lighting: LIGHTING, materialPatch: PBR_PATCH, onlyModel: 'Seed-san.vrm' },
+};
+
 // M5 against three-vrm: look-at (a target, also with the head turned, and
 // raw yaw / pitch), the first-person view, and a VRM animation sampled
 // mid-clip by three-vrm-animation. Node constraints run in every posed view.
@@ -109,8 +139,9 @@ console.log(`browser: ${channel} ${browser.version()}${headed ? '' : ' (headless
 let failed = false;
 try {
   for (const model of MODELS) {
-    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS, ...LIT_VIEWS, ...LOOK_VIEWS })) {
+    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS, ...LIT_VIEWS, ...LOOK_VIEWS, ...SHADOW_VIEWS, ...PBR_VIEWS })) {
       if (only && !view.includes(only)) continue;
+      if (setup.onlyModel && setup.onlyModel !== model) continue;
       // A fresh page per comparison, so each starts from a clean GPU device.
       const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
       const errors = watchErrors(page);
@@ -130,6 +161,12 @@ try {
           result.colorOutlierFraction <= MAX_COLOR_OUTLIERS,
         ],
         ['model covers > 1% of the view', result.oursPixels > setup.width * setup.height * 0.01],
+        ...(result.shadowed
+          ? [[
+              `shadow changes ${(result.shadowed.ours * 100).toFixed(1)}% of pixels (three.js ${(result.shadowed.three * 100).toFixed(1)}%), >= 2%, within 1%`,
+              result.shadowed.ours >= 0.02 && Math.abs(result.shadowed.ours - result.shadowed.three) <= 0.01,
+            ]]
+          : []),
         ['no console errors', errors.length === 0],
         ['no load warnings', result.warnings.length === 0],
       ];

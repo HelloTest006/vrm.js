@@ -69,6 +69,24 @@ export interface Lighting {
   ambient: number;
 }
 
+/** The directional light's shadow map, with a fixed light camera on both sides. */
+export interface ShadowSpec {
+  mapSize: number;
+  bias: number;
+  normalBias: number;
+  radius: number;
+  camera: {
+    target: [number, number, number];
+    distance: number;
+    left: number;
+    right: number;
+    bottom: number;
+    top: number;
+    near: number;
+    far: number;
+  };
+}
+
 export interface LookAtSpec {
   /** World-space point; otherwise yaw / pitch in degrees. */
   target?: [number, number, number];
@@ -90,6 +108,14 @@ export interface CompareOptions {
   firstPerson?: boolean;
   /** Lit rendering (MToon and standard materials) instead of unlit. */
   lighting?: Lighting;
+  /**
+   * glTF material properties to merge into the model's materials, by
+   * material index, before either side loads it (e.g. textures no sample
+   * model uses).
+   */
+  materialPatch?: Record<number, Record<string, unknown>>;
+  /** Shadows from the directional light (needs `lighting`). */
+  shadow?: ShadowSpec;
   width: number;
   height: number;
   camera: CompareCamera;
@@ -127,6 +153,12 @@ export interface CompareResult {
   meanColorDiff: number;
   /** Fraction of shared pixels whose largest channel difference exceeds 48. */
   colorOutlierFraction: number;
+  /**
+   * With `shadow`: the fraction of each side's model pixels that the shadow
+   * changes (against the same render without it), so parity cannot pass
+   * with no shadow drawn on either side.
+   */
+  shadowed?: { ours: number; three: number };
   /** PNG of [VRM.js | three.js | silhouette diff]. */
   image: string;
   warnings: readonly string[];
@@ -181,6 +213,7 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
     engine.light = { direction: lit.direction, color: lit.color, intensity: lit.intensity };
     engine.ambient = { color: [1, 1, 1], intensity: lit.ambient };
   }
+  if (options.shadow) engine.shadow = { enabled: true, ...options.shadow };
   const vrm = await VRM.load(options.model, { engine, unlit: !lit });
   const device = (engine.backend as unknown as { device: GPUDevice }).device;
   if (options.lookAt) {
@@ -246,6 +279,25 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
     light.position.set(-lit.direction[0], -lit.direction[1], -lit.direction[2]);
     scene.add(light, light.target);
     scene.add(new THREE.AmbientLight(0xffffff, lit.ambient));
+    const sh = options.shadow;
+    if (sh) {
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFShadowMap;
+      const c = sh.camera;
+      light.target.position.set(...c.target);
+      light.position.set(...c.target).addScaledVector(new THREE.Vector3(...lit.direction).normalize(), -c.distance);
+      light.castShadow = true;
+      light.shadow.mapSize.set(sh.mapSize, sh.mapSize);
+      light.shadow.bias = sh.bias;
+      light.shadow.normalBias = sh.normalBias;
+      light.shadow.radius = sh.radius;
+      Object.assign(light.shadow.camera, { left: c.left, right: c.right, bottom: c.bottom, top: c.top, near: c.near, far: c.far });
+      light.shadow.camera.updateProjectionMatrix();
+      gltf.scene.traverse((o) => {
+        o.castShadow = true;
+        o.receiveShadow = true;
+      });
+    }
   }
   if (vrm && animated) {
     const restHips = vrm.humanoid.getNormalizedBoneNode('hips')!.position.clone();
@@ -352,7 +404,41 @@ function updateThree(vrm: ThreeVRM, dt: number, beforeSprings?: () => void): voi
   if (dt > 0) vrm.springBoneManager?.update(dt);
 }
 
+/** Rewrites a GLB's JSON chunk: deep-merges `patch` into the listed materials. */
+async function patchedModel(url: string, patch: Record<number, Record<string, unknown>>): Promise<string> {
+  const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+  const view = new DataView(bytes.buffer);
+  const jsonLength = view.getUint32(12, true);
+  const json = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + jsonLength)));
+  const merge = (target: Record<string, unknown>, source: Record<string, unknown>): void => {
+    for (const [key, value] of Object.entries(source)) {
+      const current = target[key];
+      if (value && typeof value === 'object' && !Array.isArray(value) && current && typeof current === 'object') {
+        merge(current as Record<string, unknown>, value as Record<string, unknown>);
+      } else {
+        target[key] = value;
+      }
+    }
+  };
+  for (const [index, properties] of Object.entries(patch)) merge(json.materials[Number(index)], properties);
+  let text = new TextEncoder().encode(JSON.stringify(json));
+  const padded = new Uint8Array((text.length + 3) & ~3).fill(0x20);
+  padded.set(text);
+  text = padded;
+  const rest = bytes.subarray(20 + jsonLength);
+  const out = new Uint8Array(20 + text.length + rest.length);
+  out.set(bytes.subarray(0, 12));
+  const outView = new DataView(out.buffer);
+  outView.setUint32(8, out.length, true);
+  outView.setUint32(12, text.length, true);
+  outView.setUint32(16, 0x4e4f534a, true); // JSON
+  out.set(text, 20);
+  out.set(rest, 20 + text.length);
+  return URL.createObjectURL(new Blob([out], { type: 'model/gltf-binary' }));
+}
+
 async function compare(options: CompareOptions): Promise<CompareResult> {
+  if (options.materialPatch) options = { ...options, model: await patchedModel(options.model, options.materialPatch) };
   const oursCanvas = document.querySelector<HTMLCanvasElement>('#ours')!;
   const threeCanvas = document.querySelector<HTMLCanvasElement>('#three')!;
   const ours = await renderOurs(oursCanvas, options);
@@ -403,6 +489,24 @@ async function compare(options: CompareOptions): Promise<CompareResult> {
     image: out.toDataURL('image/png'),
     warnings: ours.warnings,
   };
+  if (options.shadow) {
+    const plain = { ...options, shadow: undefined };
+    const changed = (lit: Uint8ClampedArray, unlit: Uint8ClampedArray, mask: Uint8Array): number => {
+      let n = 0, total = 0;
+      for (let i = 0; i < mask.length; i++) {
+        if (!mask[i]) continue;
+        total++;
+        let d = 0;
+        for (let c = 0; c < 3; c++) d = Math.max(d, Math.abs(lit[i * 4 + c]! - unlit[i * 4 + c]!));
+        if (d > 8) n++;
+      }
+      return total === 0 ? 0 : n / total;
+    };
+    result.shadowed = {
+      ours: changed(ours.pixels, (await renderOurs(oursCanvas, plain)).pixels, a),
+      three: changed(theirs, await renderThree(threeCanvas, plain), b),
+    };
+  }
   document.querySelector('#log')!.textContent = JSON.stringify({ ...result, image: undefined }, null, 2);
   return result;
 }

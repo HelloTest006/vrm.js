@@ -19,6 +19,7 @@ const wind = document.querySelector<HTMLInputElement>('#wind')!;
 const expressionPicker = document.querySelector<HTMLSelectElement>('#expression')!;
 const lightAngle = document.querySelector<HTMLInputElement>('#light')!;
 const ambientLevel = document.querySelector<HTMLInputElement>('#ambient')!;
+const shadows = document.querySelector<HTMLInputElement>('#shadows')!;
 const lookAtCamera = document.querySelector<HTMLInputElement>('#look')!;
 const playAnimation = document.querySelector<HTMLInputElement>('#play')!;
 const viewPicker = document.querySelector<HTMLSelectElement>('#view')!;
@@ -30,6 +31,8 @@ function applyLights(engine: Engine): void {
   const c = Math.cos(elevation);
   engine.light.direction = [-Math.sin(yaw) * c, -Math.sin(elevation), -Math.cos(yaw) * c];
   engine.ambient.intensity = (Number(ambientLevel.value) / 100) * Math.PI;
+  // Fitted to the avatar every frame; a soft two-texel filter.
+  engine.shadow = { enabled: shadows.checked, mapSize: 2048, radius: 2 };
 }
 const params = new URLSearchParams(location.search);
 
@@ -178,6 +181,7 @@ try {
   applyLights(engine);
   lightAngle.addEventListener('input', () => applyLights(engine));
   ambientLevel.addEventListener('input', () => applyLights(engine));
+  shadows.addEventListener('change', () => applyLights(engine));
   engine.onFrame = idle;
   applyOrbit(engine);
   installOrbitControls(engine);

@@ -14,6 +14,9 @@
 //
 // VARIANT 1 renders the MToon outline: the same vertices pushed out along
 // their normals, front faces culled.
+//
+// vsShadow / fsShadow render the light's shadow map (depth only); fs reads
+// it as three.js PCFShadowMap does.
 
 override VARIANT: u32 = 0u;
 
@@ -26,13 +29,16 @@ struct Frame {
   lightDirection: vec4f,  // xyz: unit vector towards the light, w: projection[1][1]
   lightColor: vec4f,      // rgb: colour x intensity
   ambient: vec4f,         // rgb: colour x intensity
+  lightViewProj: mat4x4f, // the shadow map's view-projection
+  shadow: vec4f,          // bias, normal bias, radius (texels), intensity
+  shadowInfo: vec4f,      // map size, enabled (0/1), framebuffer height, unused
 };
 
 struct Draw {
-  material: u32,
-  _pad0: u32,
-  _pad1: u32,
-  _pad2: u32,
+  material: u32,          // of the first primitive (each vertex names its own)
+  receiveShadow: u32,
+  vertexBase: u32,  // first vertex of the instance in `vertices`
+  _pad: u32,
 };
 
 struct Material {
@@ -48,6 +54,7 @@ struct Material {
   flags: vec4u,           // alpha mode, shading model, outline mode, FLAG_* bits
   uv: array<vec4f, 18>,   // two rows of a 2x3 UV transform per texture slot
   user: array<vec4f, 4>,  // free for custom shaders
+  layers: array<vec4u, 3>, // per texture slot: its layer in the slot's texture array
 };
 
 const ALPHA_OPAQUE: u32 = 0u;
@@ -71,20 +78,26 @@ const SLOT_MATCAP: u32 = 5u;
 const SLOT_EMISSIVE: u32 = 6u;
 const SLOT_OUTLINE_WIDTH: u32 = 7u;
 const SLOT_UV_MASK: u32 = 8u;
+// SHADING_STANDARD reuses two MToon-only slots.
+const SLOT_METALLIC_ROUGHNESS: u32 = 1u;
+const SLOT_OCCLUSION: u32 = 2u;
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> draws: array<Draw>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
+// Skinned vertices (see skinning.wgsl), 2 rows each: (position, normal
+// octahedral x), (normal octahedral y, uv, material).
+@group(0) @binding(3) var<storage, read> vertices: array<vec4f>;
 
-@group(1) @binding(0) var baseTexture: texture_2d<f32>;
-@group(1) @binding(1) var shadeTexture: texture_2d<f32>;
-@group(1) @binding(2) var shadingShiftTexture: texture_2d<f32>;
-@group(1) @binding(3) var normalTexture: texture_2d<f32>;
-@group(1) @binding(4) var rimTexture: texture_2d<f32>;
-@group(1) @binding(5) var matcapTexture: texture_2d<f32>;
-@group(1) @binding(6) var emissiveTexture: texture_2d<f32>;
-@group(1) @binding(7) var outlineWidthTexture: texture_2d<f32>;
-@group(1) @binding(8) var uvMaskTexture: texture_2d<f32>;
+@group(1) @binding(0) var baseTexture: texture_2d_array<f32>;
+@group(1) @binding(1) var shadeTexture: texture_2d_array<f32>;
+@group(1) @binding(2) var shadingShiftTexture: texture_2d_array<f32>;
+@group(1) @binding(3) var normalTexture: texture_2d_array<f32>;
+@group(1) @binding(4) var rimTexture: texture_2d_array<f32>;
+@group(1) @binding(5) var matcapTexture: texture_2d_array<f32>;
+@group(1) @binding(6) var emissiveTexture: texture_2d_array<f32>;
+@group(1) @binding(7) var outlineWidthTexture: texture_2d_array<f32>;
+@group(1) @binding(8) var uvMaskTexture: texture_2d_array<f32>;
 @group(1) @binding(9) var baseSampler: sampler;
 @group(1) @binding(10) var shadeSampler: sampler;
 @group(1) @binding(11) var shadingShiftSampler: sampler;
@@ -94,6 +107,9 @@ const SLOT_UV_MASK: u32 = 8u;
 @group(1) @binding(15) var emissiveSampler: sampler;
 @group(1) @binding(16) var outlineWidthSampler: sampler;
 @group(1) @binding(17) var uvMaskSampler: sampler;
+
+@group(2) @binding(0) var shadowMap: texture_depth_2d;
+@group(2) @binding(1) var shadowSampler: sampler_comparison;
 
 // ---------------------------------------------------------------------------
 // Types passed to hooks
@@ -114,6 +130,7 @@ struct Surface {
   viewDir: vec3f,    // world space, unit, towards the camera
   material: u32,
   outline: bool,
+  shadow: f32,       // 1 = lit, 0 = fully in the light's shadow
 };
 
 // ---------------------------------------------------------------------------
@@ -121,6 +138,11 @@ struct Surface {
 
 fn hasTexture(m: Material, slot: u32) -> bool {
   return (m.flags.w & (1u << slot)) != 0u;
+}
+
+// Textures are layers of texture arrays (equal-sized textures share one).
+fn slotLayer(m: Material, slot: u32) -> u32 {
+  return m.layers[slot / 4u][slot % 4u];
 }
 
 fn slotUv(m: Material, slot: u32, uv: vec2f) -> vec2f {
@@ -201,36 +223,57 @@ fn finalHook(s: Surface, color: vec4f) -> vec4f {
 // ---------------------------------------------------------------------------
 // Vertex stage
 
+fn octDecode(e: vec2f) -> vec3f {
+  var n = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  return normalize(n);
+}
+
+// Vertices are pulled from storage: the index buffer holds indices within
+// the draw's vertex range (one primitive, or a merged group of an avatar's
+// primitives), and the draw record says where the instance's range starts.
+// Each vertex names its material.
+fn fetchVertex(drawIndex: u32, vertexIndex: u32) -> VertexData {
+  let o = (draws[drawIndex].vertexBase + vertexIndex) * 2u;
+  let a = vertices[o];
+  let b = vertices[o + 1u];
+  return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, bitcast<u32>(b.w));
+}
+
 struct VertexOut {
   @builtin(position) position: vec4f,
   @location(0) worldPosition: vec3f,
   @location(1) normal: vec3f,
   @location(2) uv: vec2f,
   @location(3) @interpolate(flat) material: u32,
+  @location(4) shadowCoord: vec4f,
+  @location(5) @interpolate(flat) receiveShadow: u32,
 };
 
 @vertex
-fn vs(
-  @location(0) position: vec3f,
-  @location(1) normal: vec3f,
-  @location(2) uv: vec2f,
-  @builtin(instance_index) drawIndex: u32,
-) -> VertexOut {
-  let materialIndex = draws[drawIndex].material;
-  let v = vertexHook(VertexData(position, normal, uv, materialIndex));
+fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> VertexOut {
+  let v = vertexHook(fetchVertex(drawIndex, vertexIndex));
+  let materialIndex = v.material;
 
   var out: VertexOut;
   out.worldPosition = v.position;
   out.normal = v.normal;
   out.uv = v.uv;
   out.material = materialIndex;
+  out.receiveShadow = draws[drawIndex].receiveShadow;
+  // three.js shadowmap_vertex: the unoffset world position, pushed along
+  // the (side-flipped) world normal by the normal bias.
+  let shadowNormal = select(1.0, -1.0, VARIANT == 1u) * normalize(v.normal);
+  out.shadowCoord = frame.lightViewProj * vec4f(v.position + shadowNormal * frame.shadow.y, 1.0);
   if (VARIANT == 1u) {
     let m = materials[materialIndex];
     // three-vrm: width x unit normal x width texture (green), in world units,
     // or scaled by view depth over the projection's y scale in screen mode.
     var offset = m.misc.x * normalize(v.normal);
     let widthUv = slotUv(m, SLOT_OUTLINE_WIDTH, v.uv);
-    offset *= textureSampleLevel(outlineWidthTexture, outlineWidthSampler, widthUv, 0.0).g;
+    offset *= textureSampleLevel(outlineWidthTexture, outlineWidthSampler, widthUv, slotLayer(m, SLOT_OUTLINE_WIDTH), 0.0).g;
     if (m.flags.z == OUTLINE_SCREEN) {
       let viewZ = -(frame.view * vec4f(v.position, 1.0)).z;
       offset *= viewZ / frame.lightDirection.w;
@@ -243,6 +286,66 @@ fn vs(
     out.position = frame.viewProj * vec4f(v.position, 1.0);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Shadow map
+
+struct ShadowOut {
+  @builtin(position) position: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) @interpolate(flat) material: u32,
+};
+
+@vertex
+fn vsShadow(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> ShadowOut {
+  let v = vertexHook(fetchVertex(drawIndex, vertexIndex));
+  let materialIndex = v.material;
+  var out: ShadowOut;
+  out.position = frame.lightViewProj * vec4f(v.position, 1.0);
+  out.uv = v.uv;
+  out.material = materialIndex;
+  return out;
+}
+
+// Masked casters only (MeshDepthMaterial: the base texture's alpha against
+// the cutoff, no colour factor or UV animation).
+@fragment
+fn fsShadow(in: ShadowOut) {
+  let m = materials[in.material];
+  let alpha = textureSample(baseTexture, baseSampler, slotUv(m, SLOT_BASE, in.uv), slotLayer(m, SLOT_BASE)).a;
+  if (alpha < m.misc.y) {
+    discard;
+  }
+}
+
+fn interleavedGradientNoise(position: vec2f) -> f32 {
+  return fract(52.9829189 * fract(dot(position, vec2f(0.06711056, 0.00583715))));
+}
+
+fn vogelDiskSample(index: i32, count: i32, phi: f32) -> vec2f {
+  let goldenAngle = 2.399963229728653;
+  let r = sqrt((f32(index) + 0.5) / f32(count));
+  let theta = f32(index) * goldenAngle + phi;
+  return vec2f(cos(theta), sin(theta)) * r;
+}
+
+// three.js getShadow (PCFShadowMap, r187): five filtered comparisons on a
+// Vogel disk, rotated per pixel by interleaved gradient noise. GL's window
+// and texture y run up where WebGPU's run down; both are flipped so the
+// same pixels pick the same taps.
+fn shadowAt(coord: vec4f, fragCoord: vec2f) -> f32 {
+  var c = coord.xyz / coord.w;
+  c = vec3f(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5, c.z + frame.shadow.x);
+  let inFrustum = all(c.xy >= vec2f(0.0)) && all(c.xy <= vec2f(1.0)) && c.z <= 1.0;
+  let radius = frame.shadow.z / frame.shadowInfo.x * vec2f(1.0, -1.0);
+  let phi = interleavedGradientNoise(vec2f(fragCoord.x, frame.shadowInfo.z - fragCoord.y)) * 2.0 * PI;
+  var sum = 0.0;
+  for (var i = 0; i < 5; i++) {
+    sum += textureSampleCompareLevel(shadowMap, shadowSampler, c.xy + vogelDiskSample(i, 5, phi) * radius, c.z);
+  }
+  let shadow = select(1.0, sum * 0.2, inFrustum);
+  return mix(1.0, shadow, frame.shadow.w);
 }
 
 // ---------------------------------------------------------------------------
@@ -269,11 +372,16 @@ fn fresnelSchlick(f0: vec3f, f90: f32, dotVH: f32) -> vec3f {
   return f0 * (1.0 - fresnel) + f90 * fresnel;
 }
 
-// A metallic-roughness model for plain glTF materials: GGX specular and
-// Lambert diffuse for the directional light, Lambert for the ambient light.
-fn shadeStandard(m: Material, base: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32) -> vec3f {
-  let metallic = m.misc.z;
-  let roughness = clamp(max(m.misc.w, 0.045) + geometryRoughness, 0.045, 1.0);
+// glTF metallic-roughness as three.js MeshStandardMaterial without an
+// environment map: GGX specular and Lambert diffuse for the directional
+// light, Lambert for the ambient light (darkened by the occlusion texture).
+// `mr` is the metallicRoughness texel (green roughness, blue metallic),
+// `occlusion` the occlusion texel's red.
+fn shadeStandard(m: Material, base: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32, shadow: f32, mr: vec3f,
+                 occlusion: f32) -> vec3f {
+  let hasMr = hasTexture(m, SLOT_METALLIC_ROUGHNESS);
+  let metallic = m.misc.z * select(1.0, mr.b, hasMr);
+  let roughness = clamp(max(m.misc.w * select(1.0, mr.g, hasMr), 0.045) + geometryRoughness, 0.045, 1.0);
   let diffuse = base * (1.0 - metallic);
   let f0 = mix(vec3f(0.04), base, metallic);
   let l = frame.lightDirection.xyz;
@@ -290,9 +398,10 @@ fn shadeStandard(m: Material, base: vec3f, n: vec3f, v: vec3f, geometryRoughness
   let visibility = 0.5 / max(gv + gl, 1e-6);
   let denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
   let distribution = a2 / (PI * denom * denom);
-  let irradiance = dotNL * frame.lightColor.rgb;
+  let irradiance = dotNL * frame.lightColor.rgb * shadow;
   let direct = irradiance * (f * (visibility * distribution) + diffuse / PI * (1.0 - f));
-  return direct + frame.ambient.rgb * diffuse / PI;
+  let ao = select(1.0, (occlusion - 1.0) * m.shading.w + 1.0, hasTexture(m, SLOT_OCCLUSION));
+  return direct + frame.ambient.rgb * diffuse / PI * ao;
 }
 
 @fragment
@@ -304,7 +413,7 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
   // UV animation (masked by the mask texture's blue channel).
   var uv = in.uv;
   var mask = 1.0;
-  let maskSample = textureSample(uvMaskTexture, uvMaskSampler, slotUv(m, SLOT_UV_MASK, uv)).b;
+  let maskSample = textureSample(uvMaskTexture, uvMaskSampler, slotUv(m, SLOT_UV_MASK, uv), slotLayer(m, SLOT_UV_MASK)).b;
   if (hasTexture(m, SLOT_UV_MASK)) {
     mask = maskSample;
   }
@@ -316,13 +425,14 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
 
   // Every texture is sampled up front, in uniform control flow (WGSL
   // requires that for implicit-derivative sampling); flags pick what is used.
-  let baseSample = textureSample(baseTexture, baseSampler, slotUv(m, SLOT_BASE, uv));
-  let shadeSample = textureSample(shadeTexture, shadeSampler, slotUv(m, SLOT_SHADE, uv)).rgb;
-  let shiftSample = textureSample(shadingShiftTexture, shadingShiftSampler, slotUv(m, SLOT_SHADING_SHIFT, uv)).r;
+  let baseSample = textureSample(baseTexture, baseSampler, slotUv(m, SLOT_BASE, uv), slotLayer(m, SLOT_BASE));
+  // Standard materials read metallicRoughness and occlusion from these two.
+  let shadeSample = textureSample(shadeTexture, shadeSampler, slotUv(m, SLOT_SHADE, uv), slotLayer(m, SLOT_SHADE)).rgb;
+  let shiftSample = textureSample(shadingShiftTexture, shadingShiftSampler, slotUv(m, SLOT_SHADING_SHIFT, uv), slotLayer(m, SLOT_SHADING_SHIFT)).r;
   let normalUv = slotUv(m, SLOT_NORMAL, uv);
-  let normalSample = textureSample(normalTexture, normalSampler, normalUv).xyz;
-  let rimSample = textureSample(rimTexture, rimSampler, slotUv(m, SLOT_RIM, uv)).rgb;
-  let emissiveSample = textureSample(emissiveTexture, emissiveSampler, slotUv(m, SLOT_EMISSIVE, uv)).rgb;
+  let normalSample = textureSample(normalTexture, normalSampler, normalUv, slotLayer(m, SLOT_NORMAL)).xyz;
+  let rimSample = textureSample(rimTexture, rimSampler, slotUv(m, SLOT_RIM, uv), slotLayer(m, SLOT_RIM)).rgb;
+  let emissiveSample = textureSample(emissiveTexture, emissiveSampler, slotUv(m, SLOT_EMISSIVE, uv), slotLayer(m, SLOT_EMISSIVE)).rgb;
 
   // Normal. Double-sided surfaces face the viewer; the outline keeps the
   // outward normal (three-vrm flips it twice).
@@ -352,9 +462,13 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
   let mx = normalize(vec3f(viewView.z, 0.0, -viewView.x));
   let my = cross(viewView, mx);
   let sphereUv = 0.5 + 0.5 * vec2f(dot(mx, viewNormal), -dot(my, viewNormal));
-  let matcapSample = textureSample(matcapTexture, matcapSampler, slotUv(m, SLOT_MATCAP, sphereUv)).rgb;
+  let matcapSample = textureSample(matcapTexture, matcapSampler, slotUv(m, SLOT_MATCAP, sphereUv), slotLayer(m, SLOT_MATCAP)).rgb;
 
-  let surface = Surface(uv, in.worldPosition, n, viewDir, in.material, outline);
+  var shadow = 1.0;
+  if (frame.shadowInfo.y != 0.0 && in.receiveShadow != 0u) {
+    shadow = shadowAt(in.shadowCoord, in.position.xy);
+  }
+  let surface = Surface(uv, in.worldPosition, n, viewDir, in.material, outline, shadow);
 
   var base = baseColorHook(surface, m.baseColor * baseSample);
   if (m.flags.x == ALPHA_MASK && base.a < m.misc.y) {
@@ -372,7 +486,7 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
     let shift = m.shadeColor.w + shiftSample * shiftScale;
     let l = frame.lightDirection.xyz;
     let dotNL = clamp(dot(n, l), -1.0, 1.0);
-    let shading = shadingHook(surface, dotNL, shift, m.shading.x);
+    let shading = shadingHook(surface, dotNL, shift, m.shading.x) * shadow;
     let lightColor = frame.lightColor.rgb;
     let ambient = frame.ambient.rgb;
     color = lightColor * mix(shadeColor, base.rgb, shading) / PI + ambient * base.rgb / PI;
@@ -391,7 +505,7 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
       color = outlineHook(surface, color);
     }
   } else if (model == SHADING_STANDARD) {
-    color = shadeStandard(m, base.rgb, n, viewDir, geometryRoughness);
+    color = shadeStandard(m, base.rgb, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample);
     color += emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample);
   } else {
     color = base.rgb;

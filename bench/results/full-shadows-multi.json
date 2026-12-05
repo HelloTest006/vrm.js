@@ -1,0 +1,250 @@
+{
+  "recordedAt": "2026-12-05T11:42:41.310Z",
+  "environment": {
+    "browser": "chrome 158.0.8127.91",
+    "headless": true,
+    "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+    "cores": 4,
+    "os": "Windows_NT 10.0.22631",
+    "gpu": {
+      "three-vrm (three r187)": "ANGLE (Intel, Intel(R) UHD Graphics (0x00008A56) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "VRM.js (webgpu)": "intel gen-11"
+    },
+    "three": "0.187.0",
+    "threeVrm": "3.6.1"
+  },
+  "model": {
+    "file": "VRM1_Constraint_Twist_Sample.vrm",
+    "perAvatar": {
+      "springJoints": 57,
+      "colliders": 13,
+      "bones": 154,
+      "expressions": 18,
+      "constraints": 14
+    }
+  },
+  "runs": [
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": true
+      },
+      "updateMs": {
+        "mean": 1.100424999880294,
+        "median": 0.6100000068545341,
+        "p95": 3.3549999967217445,
+        "min": 0.16499999910593033,
+        "max": 7.2249999940395355
+      },
+      "renderCpuMs": {
+        "mean": 4.070208333308498,
+        "median": 4.487500000745058,
+        "p95": 7.350000001490116,
+        "min": 0.3500000014901161,
+        "max": 15.450000002980232
+      },
+      "totalCpuMs": {
+        "mean": 5.2385666665931545,
+        "median": 5.302499998360872,
+        "p95": 8.484999999403954,
+        "min": 0.5399999991059303,
+        "max": 15.965000003576279
+      },
+      "drawCalls": 40,
+      "triangles": 140232,
+      "loadMs": 1087.085000000894,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 1,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": true
+      },
+      "updateMs": {
+        "mean": 0.12830000006904205,
+        "median": 0.07500000298023224,
+        "p95": 0.5399999991059303,
+        "min": 0.030000001192092896,
+        "max": 1.0449999943375587
+      },
+      "renderCpuMs": {
+        "mean": 0.7107833334803582,
+        "median": 0.3999999985098839,
+        "p95": 2.2599999979138374,
+        "min": 0.10000000149011612,
+        "max": 7.429999999701977
+      },
+      "totalCpuMs": {
+        "mean": 0.8070416668181618,
+        "median": 0.45499999821186066,
+        "p95": 2.405000001192093,
+        "min": 0.10999999940395355,
+        "max": 7.454999998211861
+      },
+      "drawCalls": 33,
+      "triangles": 106586,
+      "loadMs": 1157.6499999985099,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 4,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": true
+      },
+      "updateMs": {
+        "mean": 3.732974999845028,
+        "median": 4.0625,
+        "p95": 5.839999996125698,
+        "min": 1.155000001192093,
+        "max": 9.294999994337559
+      },
+      "renderCpuMs": {
+        "mean": 7.88867500004669,
+        "median": 7.467500001192093,
+        "p95": 12.090000003576279,
+        "min": 2.5200000032782555,
+        "max": 19.884999997913837
+      },
+      "totalCpuMs": {
+        "mean": 11.709533333393434,
+        "median": 11.332499999552965,
+        "p95": 16.815000005066395,
+        "min": 3.8900000005960464,
+        "max": 25.45499999821186
+      },
+      "drawCalls": 160,
+      "triangles": 560928,
+      "loadMs": 921.7599999979138,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 4,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": true
+      },
+      "updateMs": {
+        "mean": 0.37792499986787637,
+        "median": 0.29500000178813934,
+        "p95": 1.0650000050663948,
+        "min": 0.12999999523162842,
+        "max": 3.064999997615814
+      },
+      "renderCpuMs": {
+        "mean": 1.0881249998758236,
+        "median": 0.8224999979138374,
+        "p95": 2.8799999952316284,
+        "min": 0.2749999985098839,
+        "max": 4.455000005662441
+      },
+      "totalCpuMs": {
+        "mean": 1.1721249998609224,
+        "median": 0.8999999985098839,
+        "p95": 2.989999994635582,
+        "min": 0.2850000038743019,
+        "max": 4.670000001788139
+      },
+      "drawCalls": 132,
+      "triangles": 426344,
+      "loadMs": 2200.85000000149,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "three-vrm (three r187)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 16,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": true
+      },
+      "updateMs": {
+        "mean": 8.103266666742662,
+        "median": 7.899999998509884,
+        "p95": 11.005000002682209,
+        "min": 3.935000002384186,
+        "max": 19.230000004172325
+      },
+      "renderCpuMs": {
+        "mean": 23.027916666815678,
+        "median": 22.605000004172325,
+        "p95": 28.520000003278255,
+        "min": 14.964999996125698,
+        "max": 45.73499999940395
+      },
+      "totalCpuMs": {
+        "mean": 31.337891666702927,
+        "median": 30.79500000178814,
+        "p95": 38.86999999731779,
+        "min": 19.38000000268221,
+        "max": 54.809999994933605
+      },
+      "drawCalls": 640,
+      "triangles": 2243712,
+      "loadMs": 1517.585000000894,
+      "timerResolutionIsolated": true
+    },
+    {
+      "implementation": "VRM.js (webgpu)",
+      "options": {
+        "model": "/models/VRM1_Constraint_Twist_Sample.vrm",
+        "avatars": 16,
+        "warmup": 120,
+        "frames": 600,
+        "render": true,
+        "mode": "full",
+        "shadows": true
+      },
+      "updateMs": {
+        "mean": 0.96500833346198,
+        "median": 0.8500000014901161,
+        "p95": 1.5600000023841858,
+        "min": 0.44999999552965164,
+        "max": 8.20499999821186
+      },
+      "renderCpuMs": {
+        "mean": 1.7953000002230206,
+        "median": 1.6400000005960464,
+        "p95": 2.839999996125698,
+        "min": 0.744999997317791,
+        "max": 9.21000000089407
+      },
+      "totalCpuMs": {
+        "mean": 1.9308916666110356,
+        "median": 1.7650000005960464,
+        "p95": 2.9900000020861626,
+        "min": 0.7899999991059303,
+        "max": 9.310000002384186
+      },
+      "drawCalls": 528,
+      "triangles": 1705376,
+      "loadMs": 14405.30000000447,
+      "timerResolutionIsolated": true
+    }
+  ]
+}

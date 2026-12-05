@@ -30,7 +30,7 @@ try {
   await page.goto(`http://localhost:${port}/viewer/?paused&model=${encodeURIComponent(model)}`);
   await page.waitForFunction(() => window.vrm || window.viewerError, null, { timeout: 60_000 });
 
-  const report = await page.evaluate(async () => {
+  const report = await page.evaluate(async (model) => {
     if (window.viewerError) return { error: window.viewerError };
     const engine = window.engine;
     const canvas = engine.canvas;
@@ -76,6 +76,55 @@ try {
     const firstPersonView = vrm.view;
     view.value = 'all';
     view.dispatchEvent(new Event('change'));
+    // M6: shadows are on by default and the core drew a shadow map.
+    engine.renderFrame(0);
+    const shadowMap = engine.world.shadowMatrix() !== null;
+
+    // Primitive merging changes draw calls, not pixels: the same frame with
+    // merging off. Blended runs keep their order, so any difference would
+    // come from depth ties between coplanar opaque triangles.
+    const grab = async () => {
+      engine.renderFrame(0);
+      await device.queue.onSubmittedWorkDone();
+      const c = new OffscreenCanvas(canvas.width, canvas.height);
+      const g = c.getContext('2d');
+      g.drawImage(canvas, 0, 0);
+      return { pixels: g.getImageData(0, 0, c.width, c.height).data, words: engine.world.commandWords };
+    };
+    const countDraws = () => {
+      const words = new Uint32Array(engine.core.memory.buffer, engine.world.commandPtr, engine.world.commandWords);
+      let n = 0;
+      for (let i = 0; i < words.length; i += words[i] >>> 16) if ((words[i] & 0xffff) === 16) n++;  // DrawIndexed
+      return n;
+    };
+    const merged = await grab();
+    const mergedDraws = countDraws();
+    engine.merging = false;
+    const unmerged = await grab();
+    const unmergedDraws = countDraws();
+    engine.merging = true;
+    let mergeDiffPixels = 0;
+    for (let i = 0; i < merged.pixels.length; i += 4) {
+      let d = 0;
+      for (let c = 0; c < 3; c++) d = Math.max(d, Math.abs(merged.pixels[i + c] - unmerged.pixels[i + c]));
+      if (d > 2) mergeDiffPixels++;
+    }
+
+    // A second copy of the model shares the first one's textures: its
+    // upload creates none. Disposing it leaves the first one intact.
+    const textureCreations = () => {
+      const words = new Uint32Array(engine.core.memory.buffer, engine.world.commandPtr, engine.world.commandWords);
+      let n = 0;
+      for (let i = 0; i < words.length; i += words[i] >>> 16) if ((words[i] & 0xffff) === 8) n++;
+      return n;
+    };
+    const copy2 = await vrm.constructor.load(model, { engine });
+    copy2.setPosition(1, 0, 0);
+    engine.renderFrame(0);
+    const secondCopyTextures = textureCreations();
+    copy2.dispose();
+    engine.renderFrame(0);
+    await device.queue.onSubmittedWorkDone();
     return {
       width: canvas.width,
       height: canvas.height,
@@ -84,13 +133,18 @@ try {
       animationTime: action?.time ?? null,
       animationWeight: action?.weight ?? null,
       firstPersonView,
+      shadowMap,
+      mergedDraws,
+      unmergedDraws,
+      mergeDiffPixels,
+      secondCopyTextures,
       frameMedianMs: samples[150],
       frameP95Ms: samples[284],
       commandWords: engine.world.commandWords,
       warnings: window.vrm.warnings,
       meta: window.vrm.meta?.name,
     };
-  });
+  }, model);
 
   if (screenshot) {
     await page.evaluate(() => window.engine.start());
@@ -108,6 +162,12 @@ try {
     ['look-at follows the camera', report.lookAtFollowsCamera !== false],
     ['animation plays and has faded in', report.animationTime > 0.9 && report.animationWeight === 1],
     ['first-person view switch', report.firstPersonView === 'firstPerson'],
+    ['shadow map rendered', report.shadowMap === true],
+    [
+      'merging: fewer or equal draws, same image',
+      report.mergedDraws <= report.unmergedDraws && report.mergeDiffPixels <= total * 0.0005,
+    ],
+    ['a second copy reuses the textures', report.secondCopyTextures === 0],
   ];
   for (const [name, ok] of checks) {
     console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`);

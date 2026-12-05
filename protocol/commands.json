@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 6,
   "notes": [
     "The core writes one command stream per frame as 32-bit words in WASM memory.",
     "Word 0 of each command is: opcode (low 16 bits) | total word count including the header (high 16 bits).",
@@ -8,7 +8,10 @@
     "A command with 'repeat' is followed by a count field (the last fixed field) and that many groups of the repeated fields.",
     "Ids are allocated by the core from one counter shared by every resource kind; 0 is never a valid id.",
     "Commands run strictly in stream order: a WriteBuffer after a CopyBuffer sees the copy's result.",
-    "CreatePipeline's variant is passed to the shader as the pipeline-overridable constant VARIANT when non-zero."
+    "CreatePipeline's variant is passed to the shader as the pipeline-overridable constant VARIANT when non-zero.",
+    "BeginPass target 0 is the surface; any other value is the id of a depth texture, rendered depth-only (shadow maps).",
+    "CreatePipeline with ShadowCaster renders depth only into a Depth32Float target with entry points vsShadow (and fsShadow with ShadowAlphaTest; no fragment stage otherwise).",
+    "CreateTextureArray makes an empty 2D texture array, bound with BindingType Texture2DArray; CopyTextureToLayer copies every mip level of a 2D texture (created by CreateTexture, same size, format and mip count) into one of its layers."
   ],
   "commands": [
     {
@@ -124,7 +127,8 @@
         "minFilter",
         "mipmapFilter",
         "addressU",
-        "addressV"
+        "addressV",
+        "compare"
       ]
     },
     {
@@ -256,6 +260,27 @@
         "dstOffset",
         "size"
       ]
+    },
+    {
+      "name": "CreateTextureArray",
+      "op": 25,
+      "fields": [
+        "id",
+        "width",
+        "height",
+        "layers",
+        "format",
+        "mipLevels"
+      ]
+    },
+    {
+      "name": "CopyTextureToLayer",
+      "op": 26,
+      "fields": [
+        "srcId",
+        "dstId",
+        "layer"
+      ]
     }
   ],
   "enums": {
@@ -287,7 +312,9 @@
     "PipelineFlags": {
       "DepthTest": 1,
       "DepthWrite": 2,
-      "AlphaBlend": 4
+      "AlphaBlend": 4,
+      "ShadowCaster": 8,
+      "ShadowAlphaTest": 16
     },
     "PassFlags": {
       "ClearColor": 1,
@@ -307,7 +334,10 @@
       "ReadOnlyStorageBuffer": 2,
       "StorageBuffer": 3,
       "Texture2D": 4,
-      "FilteringSampler": 5
+      "FilteringSampler": 5,
+      "DepthTexture2D": 6,
+      "ComparisonSampler": 7,
+      "Texture2DArray": 8
     },
     "BindingKind": {
       "Buffer": 1,
@@ -316,7 +346,8 @@
     },
     "TextureFormat": {
       "Rgba8Unorm": 1,
-      "Rgba8UnormSrgb": 2
+      "Rgba8UnormSrgb": 2,
+      "Depth32Float": 3
     },
     "TextureFlags": {
       "GenerateMips": 1
@@ -343,6 +374,10 @@
     },
     "Target": {
       "Surface": 0
+    },
+    "CompareFunction": {
+      "None": 0,
+      "LessEqual": 1
     }
   }
 }

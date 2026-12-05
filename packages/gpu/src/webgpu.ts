@@ -20,9 +20,11 @@ const {
   TextureFlags,
   FilterMode,
   AddressMode,
+  CompareFunction,
 } = protocol;
 
 const DEPTH_FORMAT: GPUTextureFormat = 'depth24plus';
+const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
 
 const VERTEX_FORMATS: Record<number, GPUVertexFormat> = {
   [VertexFormat.Float32x2]: 'float32x2',
@@ -91,8 +93,17 @@ function bindingLayout(binding: number, visibility: number, type: number): GPUBi
     case BindingType.Texture2D:
       entry.texture = { sampleType: 'float' };
       break;
+    case BindingType.Texture2DArray:
+      entry.texture = { sampleType: 'float', viewDimension: '2d-array' };
+      break;
     case BindingType.FilteringSampler:
       entry.sampler = { type: 'filtering' };
+      break;
+    case BindingType.DepthTexture2D:
+      entry.texture = { sampleType: 'depth' };
+      break;
+    case BindingType.ComparisonSampler:
+      entry.sampler = { type: 'comparison' };
       break;
     default:
       throw new Error(`VRM.js: unknown binding type ${type} in command stream`);
@@ -102,7 +113,23 @@ function bindingLayout(binding: number, visibility: number, type: number): GPUBi
 
 export interface WebGPUBackendOptions {
   powerPreference?: GPUPowerPreference;
+  /**
+   * Time every pass on the GPU with timestamp queries (when the adapter has
+   * 'timestamp-query'); results land in `gpuTimings` a few frames later.
+   */
+  gpuTiming?: boolean;
 }
+
+/** GPU time of the last timed frame, per kind of pass, in milliseconds. */
+export interface GpuTimings {
+  compute: number;  // joint palette, morphs, skinning
+  shadow: number;   // shadow map
+  main: number;     // the visible pass
+  /** Every timed pass in stream order: [kind, milliseconds] (kind 0 compute, 1 shadow, 2 main). */
+  passes: Array<[number, number]>;
+}
+
+const TIMED_PASSES = 8;
 
 export class WebGPUBackend implements GpuBackend {
   readonly kind = 'webgpu';
@@ -127,13 +154,27 @@ export class WebGPUBackend implements GpuBackend {
   readonly #images = new Map<number, ImageBitmap>();
   #nextImageSlot = 1;
   readonly #decoder = new TextDecoder();
+  // GPU pass timing (opt-in).
+  readonly #querySet: GPUQuerySet | null = null;
+  readonly #resolveBuffer: GPUBuffer | null = null;
+  readonly #readbacks: GPUBuffer[] = [];  // idle, ready to map
+  /** Per-pass GPU time of the most recent frame whose timestamps came back, or null. */
+  gpuTimings: GpuTimings | null = null;
 
   private constructor(
     canvas: HTMLCanvasElement | OffscreenCanvas,
     context: GPUCanvasContext,
     device: GPUDevice,
     adapterInfo: GPUAdapterInfo,
+    timing = false,
   ) {
+    if (timing) {
+      this.#querySet = device.createQuerySet({ type: 'timestamp', count: TIMED_PASSES * 2 });
+      this.#resolveBuffer = device.createBuffer({
+        size: TIMED_PASSES * 16,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+    }
     this.#canvas = canvas;
     this.#context = context;
     this.device = device;
@@ -159,10 +200,11 @@ export class WebGPUBackend implements GpuBackend {
       powerPreference: options.powerPreference ?? 'high-performance',
     });
     if (!adapter) throw new Error('VRM.js: no WebGPU adapter found');
-    const device = await adapter.requestDevice();
+    const timing = options.gpuTiming === true && adapter.features.has('timestamp-query');
+    const device = await adapter.requestDevice(timing ? { requiredFeatures: ['timestamp-query'] } : undefined);
     const context = canvas.getContext('webgpu') as GPUCanvasContext | null;
     if (!context) throw new Error('VRM.js: could not get a WebGPU canvas context');
-    return new WebGPUBackend(canvas, context, device, adapter.info);
+    return new WebGPUBackend(canvas, context, device, adapter.info, timing);
   }
 
   resize(width: number, height: number): void {
@@ -197,6 +239,13 @@ export class WebGPUBackend implements GpuBackend {
     };
     const encode = (): GPUCommandEncoder => (encoder ??= device.createCommandEncoder());
     const doomed: Array<GPUBuffer | GPUTexture> = [];
+    // Pass timing: which kind each timed pass is (0 compute, 1 shadow, 2 main).
+    const timed: number[] = [];
+    const timestamps = (kind: number): GPURenderPassTimestampWrites | undefined => {
+      if (!this.#querySet || timed.length >= TIMED_PASSES) return undefined;
+      const k = timed.push(kind) - 1;
+      return { querySet: this.#querySet, beginningOfPassWriteIndex: k * 2, endOfPassWriteIndex: k * 2 + 1 };
+    };
 
     for (let i = 0; i < wordCount; ) {
       const header = u32[i]!;
@@ -284,22 +333,29 @@ export class WebGPUBackend implements GpuBackend {
             });
           }
           while (buffers.length > 0 && [...buffers[buffers.length - 1]!.attributes].length === 0) buffers.pop();
-          const pipeline = device.createRenderPipeline({
-            layout,
-            vertex: { module, entryPoint: 'vs', buffers, constants },
-            fragment: {
+          const shadow = (flags & PipelineFlags.ShadowCaster) !== 0;
+          let fragment: GPUFragmentState | undefined;
+          if (!shadow) {
+            fragment = {
               module,
               entryPoint: 'fs',
               constants,
               targets: [{ format: this.#format, blend: flags & PipelineFlags.AlphaBlend ? ALPHA_BLEND : undefined }],
-            },
+            };
+          } else if (flags & PipelineFlags.ShadowAlphaTest) {
+            fragment = { module, entryPoint: 'fsShadow', constants, targets: [] };
+          }
+          const pipeline = device.createRenderPipeline({
+            layout,
+            vertex: { module, entryPoint: shadow ? 'vsShadow' : 'vs', buffers, constants },
+            fragment,
             primitive: {
               topology: lookup(TOPOLOGIES, u32[p + 3]!, 'topology'),
               cullMode: lookup(CULL_MODES, u32[p + 4]!, 'cull mode'),
               frontFace: 'ccw',
             },
             depthStencil: {
-              format: DEPTH_FORMAT,
+              format: shadow ? SHADOW_FORMAT : DEPTH_FORMAT,
               depthWriteEnabled: (flags & PipelineFlags.DepthWrite) !== 0,
               depthCompare: flags & PipelineFlags.DepthTest ? 'less' : 'always',
             },
@@ -355,15 +411,30 @@ export class WebGPUBackend implements GpuBackend {
               mipmapFilter: lookup(FILTERS, u32[p + 3]!, 'filter'),
               addressModeU: lookup(ADDRESS_MODES, u32[p + 4]!, 'address mode'),
               addressModeV: lookup(ADDRESS_MODES, u32[p + 5]!, 'address mode'),
+              compare: u32[p + 6]! === CompareFunction.LessEqual ? 'less-equal' : undefined,
             }),
           );
           break;
         }
         case Op.BeginPass: {
-          if (u32[p]! !== Target.Surface) throw new Error(`VRM.js: unknown render target ${u32[p]}`);
           const flags = u32[p + 1]!;
           if (pass || compute) throw new Error('VRM.js: nested pass in command stream');
+          if (u32[p]! !== Target.Surface) {
+            // Depth-only pass into a depth texture (a shadow map).
+            pass = encode().beginRenderPass({
+              colorAttachments: [],
+              timestampWrites: timestamps(1),
+              depthStencilAttachment: {
+                view: this.#get(this.#textures, u32[p]!, 'render target').view,
+                depthClearValue: f32[p + 6]!,
+                depthLoadOp: flags & PassFlags.ClearDepth ? 'clear' : 'load',
+                depthStoreOp: 'store',
+              },
+            });
+            break;
+          }
           pass = encode().beginRenderPass({
+            timestampWrites: timestamps(2),
             colorAttachments: [
               {
                 view: this.#context.getCurrentTexture().createView(),
@@ -410,7 +481,7 @@ export class WebGPUBackend implements GpuBackend {
           break;
         case Op.BeginComputePass:
           if (pass || compute) throw new Error('VRM.js: nested pass in command stream');
-          compute = encode().beginComputePass();
+          compute = encode().beginComputePass({ timestampWrites: timestamps(0) });
           break;
         case Op.Dispatch:
           compute!.dispatchWorkgroups(u32[p]!, u32[p + 1]!, u32[p + 2]!);
@@ -423,6 +494,31 @@ export class WebGPUBackend implements GpuBackend {
           if (pass || compute) throw new Error('VRM.js: ClearBuffer inside a pass');
           encode().clearBuffer(this.#get(this.#buffers, u32[p]!, 'buffer'), u32[p + 1]!, u32[p + 2]!);
           break;
+        case Op.CreateTextureArray: {
+          const texture = device.createTexture({
+            size: [u32[p + 1]!, u32[p + 2]!, u32[p + 3]!],
+            format: lookup(TEXTURE_FORMATS, u32[p + 4]!, 'texture format'),
+            mipLevelCount: u32[p + 5]!,
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+          });
+          this.#textures.set(u32[p]!, { texture, view: texture.createView({ dimension: '2d-array' }) });
+          break;
+        }
+        case Op.CopyTextureToLayer: {
+          if (pass || compute) throw new Error('VRM.js: CopyTextureToLayer inside a pass');
+          const src = this.#get(this.#textures, u32[p]!, 'texture').texture;
+          const dst = this.#get(this.#textures, u32[p + 1]!, 'texture array').texture;
+          const layer = u32[p + 2]!;
+          const levels = Math.min(src.mipLevelCount, dst.mipLevelCount);
+          for (let level = 0; level < levels; level++) {
+            encode().copyTextureToTexture(
+              { texture: src, mipLevel: level },
+              { texture: dst, mipLevel: level, origin: [0, 0, layer] },
+              [Math.max(1, src.width >> level), Math.max(1, src.height >> level), 1],
+            );
+          }
+          break;
+        }
         case Op.CopyBuffer:
           if (pass || compute) throw new Error('VRM.js: CopyBuffer inside a pass');
           encode().copyBufferToBuffer(
@@ -443,9 +539,46 @@ export class WebGPUBackend implements GpuBackend {
     }
 
     if (pass || compute) throw new Error('VRM.js: command stream ended inside a pass');
+    if (timed.length) this.#resolveTimings(encode(), timed);
     flush();
     for (const resource of doomed) resource.destroy();
   }
+
+  // Copies this frame's timestamps out and reads them back asynchronously.
+  // Frames are skipped while every readback buffer is still in flight.
+  #resolveTimings(encoder: GPUCommandEncoder, kinds: number[]): void {
+    const readback =
+      this.#readbacks.pop() ??
+      (this.#inFlight < 4
+        ? this.device.createBuffer({ size: TIMED_PASSES * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+        : null);
+    if (!readback) return;
+    ++this.#inFlight;
+    encoder.resolveQuerySet(this.#querySet!, 0, kinds.length * 2, this.#resolveBuffer!, 0);
+    encoder.copyBufferToBuffer(this.#resolveBuffer!, 0, readback, 0, kinds.length * 16);
+    queueMicrotask(() => {
+      readback.mapAsync(GPUMapMode.READ).then(
+        () => {
+          const t = new BigInt64Array(readback.getMappedRange(), 0, kinds.length * 2);
+          const out: GpuTimings = { compute: 0, shadow: 0, main: 0, passes: [] };
+          const keys = ['compute', 'shadow', 'main'] as const;
+          kinds.forEach((kind, k) => {
+            const ms = Math.max(0, Number(t[k * 2 + 1]! - t[k * 2]!)) / 1e6;
+            out[keys[kind]!] += ms;
+            out.passes.push([kind, ms]);
+          });
+          readback.unmap();
+          this.gpuTimings = out;
+          this.#readbacks.push(readback);
+          --this.#inFlight;
+        },
+        () => {
+          --this.#inFlight;  // device lost or destroyed
+        },
+      );
+    });
+  }
+  #inFlight = 0;
 
   destroy(): void {
     for (const buffer of this.#buffers.values()) buffer.destroy();
@@ -477,13 +610,28 @@ export class WebGPUBackend implements GpuBackend {
     formatCode: number,
     flags: number,
   ): void {
+    if (formatCode === TextureFormat.Depth32Float) {
+      // A render target (shadow map): no contents to upload.
+      const texture = this.device.createTexture({
+        size: [width, height],
+        format: SHADOW_FORMAT,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      this.#textures.set(id, { texture, view: texture.createView() });
+      return;
+    }
     const format = lookup(TEXTURE_FORMATS, formatCode, 'texture format');
     const mips = (flags & TextureFlags.GenerateMips) !== 0 && Math.max(width, height) > 1;
     const texture = this.device.createTexture({
       size: [width, height],
       format,
       mipLevelCount: mips ? mipLevelCount(width, height) : 1,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      // COPY_SRC: the core packs textures into arrays (CopyTextureToLayer).
+      usage:
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.RENDER_ATTACHMENT,
     });
 
     if (slot !== 0) {

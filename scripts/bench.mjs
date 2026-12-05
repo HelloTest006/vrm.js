@@ -1,6 +1,7 @@
 // Records benchmark numbers in a real browser.
 //   node scripts/bench.mjs [--mode full|pose|static] [--impl three-vrm,vrmjs] [--avatars 1]
-//                          [--frames 600] [--model file.vrm] [--no-render] [--headed]
+//                          [--frames 600] [--model file.vrm] [--no-render] [--shadows] [--spring-lod] [--no-merge] [--gpu-timing] [--viewport WxH]
+//                          [--out name] [--headed]
 //
 // Modes (see BenchOptions in bench/src/scenario.ts):
 //   full   (default) pose, emote, look at a moving target and simulate: three-vrm's vrm.update()
@@ -28,6 +29,15 @@ const option = (name, fallback) => {
 };
 
 const headed = args.includes('--headed');
+// Directional light shadows on both sides; results go to <mode>-shadows[-multi].json.
+const shadows = args.includes('--shadows');
+// VRM.js spring bone level of detail; results go to <mode>-springlod[...].json.
+const springLod = args.includes('--spring-lod');
+// VRM.js primitive merging off; results go to <mode>-nomerge[...].json.
+const merge = !args.includes('--no-merge');
+// Per-pass GPU time (timestamp queries); --gpu-timing.
+const gpuTiming = args.includes('--gpu-timing');
+if (gpuTiming) process.env.VRMJS_GPU_TIMING = '1';
 const render = !args.includes('--no-render');
 const mode = args.includes('--static') ? 'static' : option('mode', 'full');
 if (!['full', 'pose', 'springs', 'static'].includes(mode)) throw new Error(`unknown mode "${mode}"`);
@@ -36,6 +46,8 @@ const avatarCounts = option('avatars', '1').split(',').map(Number);
 const frames = Number(option('frames', '600'));
 const warmup = Number(option('warmup', '120'));
 const modelFile = option('model', 'VRM1_Constraint_Twist_Sample.vrm');
+// --viewport WxH (default 1280x720): fill-rate vs vertex-bound experiments.
+const [viewWidth, viewHeight] = option('viewport', '1280x720').split('x').map(Number);
 
 const PAGES = { 'three-vrm': 'three-vrm.html', vrmjs: 'vrmjs.html' };
 for (const impl of impls) {
@@ -59,10 +71,18 @@ try {
   for (const avatars of avatarCounts) {
     for (const impl of impls) {
       // A fresh page per run, so one run's garbage does not land in the next.
-      const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+      const page = await browser.newPage({ viewport: { width: viewWidth, height: viewHeight }, deviceScaleFactor: 1 });
       const errors = watchErrors(page);
       await page.goto(`http://localhost:${port}/${PAGES[impl]}`);
       await page.waitForFunction(() => typeof window.__runBench === 'function');
+      // --cpu-profile <dir>: a V8 CPU profile of each run (.cpuprofile).
+      const profileDir = option('cpu-profile');
+      const cdp = profileDir ? await page.context().newCDPSession(page) : null;
+      if (cdp) {
+        await cdp.send('Profiler.enable');
+        await cdp.send('Profiler.setSamplingInterval', { interval: 100 });
+        await cdp.send('Profiler.start');
+      }
       const result = await page.evaluate((options) => window.__runBench(options), {
         model: `/models/${modelFile}`,
         avatars,
@@ -70,7 +90,16 @@ try {
         frames,
         render,
         mode,
+        shadows,
+        springLod,
+        merge,
+        gpuTiming,
       });
+      if (cdp) {
+        const { profile } = await cdp.send('Profiler.stop');
+        mkdirSync(profileDir, { recursive: true });
+        writeFileSync(join(profileDir, `${impl}-${avatars}.cpuprofile`), JSON.stringify(profile));
+      }
       if (errors.length) throw new Error(`page errors during ${impl} ${avatars}-avatar run:\n${errors.join('\n')}`);
       runs.push(result);
       await page.close();
@@ -78,7 +107,13 @@ try {
       console.log(
         `${String(avatars).padStart(4)} avatars  ${result.implementation.padEnd(26)}` +
           (result.updateMs ? `update ${fmt(result.updateMs)}   ` : '') +
-          `render CPU ${fmt(result.renderCpuMs)}   total ${fmt(result.totalCpuMs)}   ${result.drawCalls} draws`,
+          `render CPU ${fmt(result.renderCpuMs)}   total ${fmt(result.totalCpuMs)}   ` +
+          (result.frameLatencyMs ? `latency ${fmt(result.frameLatencyMs)}   ` : '') +
+          (result.gpuMs
+            ? `GPU compute/shadow/main ${['compute', 'shadow', 'main'].map((k) => result.gpuMs[k]?.median.toFixed(2) ?? '-').join('/')} ms ` +
+              `(dispatches ${(result.gpuMs.computePasses ?? []).map((s) => s?.median.toFixed(2) ?? '-').join('/')})   `
+            : '') +
+          `${result.drawCalls} draws`,
       );
     }
   }
@@ -101,12 +136,15 @@ const report = {
     three: version('three'),
     threeVrm: version('@pixiv/three-vrm'),
   },
-  model: { file: modelFile, perAvatar: threeRun?.model },
+  model: { file: modelFile, perAvatar: threeRun?.model ?? runs[0]?.model },
   runs: runs.map(({ gpu, model, ...rest }) => rest),
 };
 const multi = avatarCounts.some((n) => n > 1);
 const outName = { full: 'full', pose: 'pose', springs: 'springs', static: 'static' }[mode];
-const outPath = join(benchDir, `results/${outName}${multi ? '-multi' : ''}.json`);
+// Runs on another model get their own files, so the committed results stay comparable.
+const modelTag = modelFile === 'VRM1_Constraint_Twist_Sample.vrm' ? '' : `-${modelFile.replace(/\.vrm$/i, '')}`;
+// --out <name> writes bench/results/<name>.json instead.
+const outPath = option('out') ? join(benchDir, `results/${option('out')}.json`) : join(benchDir, `results/${outName}${shadows ? '-shadows' : ''}${springLod ? '-springlod' : ''}${merge ? '' : '-nomerge'}${multi ? '-multi' : ''}${modelTag}.json`);
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n');
 console.log(`\nper avatar: ${JSON.stringify(report.model.perAvatar)}`);

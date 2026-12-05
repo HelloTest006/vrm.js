@@ -68,7 +68,10 @@ class SpringSystem {
   // Runs after node world matrices are up to date. Writes joint rotations
   // into `nodes.trs` and refreshes the world matrices of joints and of every
   // node below them.
-  void update(float dt, const float force[3], float maxStep, const SpringNodes& nodes);
+  // `frames` > 1 when the step covers several skipped frames (level of
+  // detail): drag and forces are scaled so motion per second stays close to
+  // the per-frame simulation's.
+  void update(float dt, const float force[3], float maxStep, const SpringNodes& nodes, uint32_t frames = 1);
 
   SpringParams* params() { return params_.empty() ? nullptr : params_.data(); }
   uint32_t jointCount() const { return static_cast<uint32_t>(joints_.size()); }
@@ -85,6 +88,7 @@ class SpringSystem {
     uint32_t chainStart, chainCount;        // into chains_: stale ancestors to refresh first
     uint32_t depth;
     bool active;                            // false for degenerate (zero-length) bones
+    bool stale;                             // a joint above moves it: refresh its world first
     math::Mat4 initialLocal;
     math::Quat initialLocalRotation;
     float childLocal[3];
@@ -96,7 +100,8 @@ class SpringSystem {
 
   void prepare(const SpringNodes& nodes);
   void resetJoint(Joint& joint, const SpringNodes& nodes);
-  void stepJoint(Joint& joint, const SpringParams& params, float dt, const float force[3], const SpringNodes& nodes);
+  void stepJoint(Joint& joint, const SpringParams& params, float dt, const float force[3], const SpringNodes& nodes,
+                 float frames);
   void refreshChain(const Joint& joint, const SpringNodes& nodes);
   void refreshWorld(uint32_t node, const SpringNodes& nodes);
 
