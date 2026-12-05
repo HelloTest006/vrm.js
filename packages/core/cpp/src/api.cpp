@@ -30,6 +30,45 @@ void vrm_world_destroy(vrm_world* world) {
   std::free(world);
 }
 
+void vrm_world_set_camera(vrm_world* world, const float* params9) {
+  if (params9) world->impl.setCamera(params9);
+}
+
+void vrm_world_set_clear_color(vrm_world* world, float r, float g, float b, float a) {
+  world->impl.setClearColor(r, g, b, a);
+}
+
+uint32_t vrm_world_add_texture(vrm_world* world, uint32_t imageSlot, const void* data, uint32_t width,
+                               uint32_t height, uint32_t format, uint32_t flags) {
+  return world->impl.addTexture(imageSlot, data, width, height, format, flags);
+}
+
+uint32_t vrm_world_add_sampler(vrm_world* world, uint32_t magFilter, uint32_t minFilter, uint32_t mipmapFilter,
+                               uint32_t addressU, uint32_t addressV) {
+  return world->impl.addSampler(magFilter, minFilter, mipmapFilter, addressU, addressV);
+}
+
+uint32_t vrm_world_add_material(vrm_world* world, const vrm_material_desc* desc) {
+  return desc ? world->impl.addMaterial(*desc) : 0;
+}
+
+uint32_t vrm_avatar_create(vrm_world* world, uint32_t nodeCount, const int32_t* parents, const float* trs) {
+  return world->impl.createAvatar(nodeCount, parents, trs);
+}
+
+void vrm_avatar_set_transform(vrm_world* world, uint32_t avatar, const float* matrix16) {
+  world->impl.setAvatarTransform(avatar, matrix16);
+}
+
+uint32_t vrm_avatar_add_skin(vrm_world* world, uint32_t avatar, uint32_t jointCount, const uint32_t* jointNodes,
+                             const float* inverseBind) {
+  return world->impl.addSkin(avatar, jointCount, jointNodes, inverseBind);
+}
+
+uint32_t vrm_avatar_add_primitive(vrm_world* world, uint32_t avatar, const vrm_primitive_desc* desc) {
+  return desc ? world->impl.addPrimitive(avatar, *desc) : 0;
+}
+
 void vrm_world_frame(vrm_world* world, float dt, uint32_t width, uint32_t height) {
   world->impl.frame(dt, width, height);
 }

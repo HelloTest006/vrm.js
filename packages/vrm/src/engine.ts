@@ -8,6 +8,15 @@ export interface EngineOptions {
   maxPixelRatio?: number;
 }
 
+export interface Camera {
+  position: [number, number, number];
+  target: [number, number, number];
+  /** Vertical field of view in degrees. */
+  fov: number;
+  near: number;
+  far: number;
+}
+
 /** Longest step handed to the simulation, so a background tab does not explode physics. */
 const MAX_DT = 0.1;
 
@@ -16,6 +25,11 @@ export class Engine {
   readonly core: Core;
   readonly world: World;
   readonly backend: GpuBackend;
+
+  /** Read every frame; mutate it freely. VRM 1.0 avatars face +Z. */
+  camera: Camera = { position: [0, 1.3, 2.5], target: [0, 1.0, 0], fov: 30, near: 0.05, far: 100 };
+  /** Clear colour, sRGB 0-1 RGBA. */
+  background: [number, number, number, number] = [0.07, 0.08, 0.11, 1];
 
   readonly #maxPixelRatio: number;
   #raf = 0;
@@ -39,6 +53,12 @@ export class Engine {
   renderFrame(dt: number): void {
     const ratio = Math.min(globalThis.devicePixelRatio || 1, this.#maxPixelRatio);
     this.backend.resize(Math.round(this.canvas.clientWidth * ratio), Math.round(this.canvas.clientHeight * ratio));
+
+    const c = this.camera;
+    this.world.setCamera({ position: c.position, target: c.target, fovY: (c.fov * Math.PI) / 180, near: c.near, far: c.far });
+    const [r, g, b, a] = this.background;
+    this.world.setClearColor(r, g, b, a);
+
     this.world.frame(dt, this.canvas.width, this.canvas.height);
     this.backend.execute(this.core.memory.buffer, this.world.commandPtr, this.world.commandWords);
   }

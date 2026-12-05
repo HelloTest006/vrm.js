@@ -1,13 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { Core } from './index.ts';
+import { AlphaMode, Core } from './index.ts';
 import { COMMANDS, Op } from './protocol.ts';
 
 const wasm = readFileSync(new URL('../dist/vrmjs_core.wasm', import.meta.url));
 
-/** Walks a command stream, checking it against the protocol layouts. */
-function decode(words: Uint32Array): number[] {
-  const ops: number[] = [];
+interface Decoded {
+  op: number;
+  at: number;
+}
+
+/** Walks a command stream, checking every command against the protocol layouts. */
+function decode(words: Uint32Array): Decoded[] {
+  const out: Decoded[] = [];
   let i = 0;
   while (i < words.length) {
     const op = words[i]! & 0xffff;
@@ -16,18 +21,21 @@ function decode(words: Uint32Array): number[] {
     expect(layout, `unknown opcode ${op} at word ${i}`).toBeDefined();
     const payload = total - 1;
     if (layout!.repeat) {
-      const extra = payload - layout!.fields.length;
-      expect(extra).toBeGreaterThanOrEqual(0);
-      expect(extra % layout!.repeat.length).toBe(0);
+      const count = words[i + layout!.fields.length]!; // the count is the last fixed field
+      expect(payload, `${layout!.name} payload`).toBe(layout!.fields.length + count * layout!.repeat.length);
     } else {
       expect(payload, `${layout!.name} payload`).toBe(layout!.fields.length);
     }
-    ops.push(op);
+    out.push({ op, at: i });
     i += total;
   }
   expect(i).toBe(words.length);
-  return ops;
+  return out;
 }
+
+const count = (cmds: Decoded[], op: number): number => cmds.filter((c) => c.op === op).length;
+
+const IDENTITY_TRS = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1];
 
 describe('core wasm', () => {
   it('imports nothing beyond what the loader provides', () => {
@@ -35,48 +43,97 @@ describe('core wasm', () => {
     expect(imports.map((i) => `${i.module}.${i.name}`)).toEqual(['env.emscripten_notify_memory_growth']);
   });
 
-  it('emits resource creation once, then a steady-state frame', async () => {
+  it('emits shared resources once, then a steady-state empty frame', async () => {
     const core = await Core.create({ wasm });
     const world = core.createWorld();
 
     world.frame(1 / 60, 800, 600);
     const first = decode(world.commands());
-    expect(first.filter((op) => op === Op.CreateBuffer)).toHaveLength(2);
-    expect(first.filter((op) => op === Op.CreatePipeline)).toHaveLength(1);
-    expect(first.filter((op) => op === Op.Draw)).toHaveLength(1);
+    expect(count(first, Op.CreateShader)).toBe(1);
+    expect(count(first, Op.CreatePipelineLayout)).toBe(1);
+    expect(count(first, Op.BeginPass)).toBe(1);
 
     world.frame(1 / 60, 800, 600);
-    const second = decode(world.commands());
-    expect(second).toEqual([Op.WriteBuffer, Op.BeginPass, Op.SetPipeline, Op.SetBindGroup, Op.SetVertexBuffer, Op.Draw, Op.EndPass]);
-
+    const second = decode(world.commands()).map((c) => c.op);
+    // Only the camera uniform changes; joint, draw and material data are empty or unchanged.
+    expect(second).toEqual([Op.WriteBuffer, Op.BeginPass, Op.EndPass]);
     world.destroy();
   });
 
-  it('points shader source and uniform data into core memory', async () => {
+  it('points shader source into core memory', async () => {
     const core = await Core.create({ wasm });
     const world = core.createWorld();
     world.frame(0, 400, 400);
     const words = world.commands();
-    const bytes = new Uint8Array(core.memory.buffer);
+    const shader = decode(words).find((c) => c.op === Op.CreateShader)!;
+    const bytes = new Uint8Array(core.memory.buffer, words[shader.at + 2]!, words[shader.at + 3]!);
+    const src = new TextDecoder().decode(bytes);
+    expect(src).toContain('fn vs(');
+    expect(src).toContain('fn fs(');
+    world.destroy();
+  });
 
-    let sawShader = false;
-    let sawUniform = false;
-    for (let i = 0; i < words.length; i += words[i]! >>> 16) {
-      const op = words[i]! & 0xffff;
-      if (op === Op.CreateShader) {
-        const src = new TextDecoder().decode(bytes.subarray(words[i + 2]!, words[i + 2]! + words[i + 3]!));
-        expect(src).toContain('@vertex');
-        expect(src).toContain('@fragment');
-        sawShader = true;
-      } else if (op === Op.WriteBuffer) {
-        // dt = 0 on a square surface: the transform is the identity matrix.
-        const m = new Float32Array(core.memory.buffer, words[i + 3]!, 16);
-        // (`+ 0` folds the -0 that -sin(0) produces into 0.)
-        expect(Array.from(m, (x) => x + 0)).toEqual([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-        sawUniform = true;
-      }
+  it('draws a skinned primitive and survives memory growth', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    const avatar = world.createAvatar(new Int32Array([-1, 0]), new Float32Array([...IDENTITY_TRS, ...IDENTITY_TRS]));
+    const skin = world.addSkin(avatar, new Uint32Array([0, 1]), null);
+    const material = world.addMaterial({
+      baseColor: [1, 0.5, 0.25, 1],
+      alphaMode: AlphaMode.Mask,
+      alphaCutoff: 0.3,
+      doubleSided: true,
+    });
+    expect(material).toBe(1);
+
+    // Large enough to force the core's memory to grow during the copy.
+    const vertexCount = 200_000;
+    const before = core.memory.buffer.byteLength;
+    const positions = new Float32Array(vertexCount * 3).map((_, i) => i % 7);
+    const joints = new Uint16Array(vertexCount * 4);
+    const weights = new Float32Array(vertexCount * 4);
+    for (let v = 0; v < vertexCount; v++) {
+      joints[v * 4] = v & 1;
+      weights[v * 4] = 1;
     }
-    expect(sawShader && sawUniform).toBe(true);
+    const indices = new Uint32Array([0, 1, 2, 2, 1, vertexCount - 1]);
+    world.addPrimitive(avatar, { node: 0, skin, material, positions, joints, weights, indices });
+    expect(core.memory.buffer.byteLength).toBeGreaterThan(before);
+
+    world.frame(1 / 60, 800, 600);
+    const words = world.commands();
+    const cmds = decode(words);
+    const draw = cmds.find((c) => c.op === Op.DrawIndexed)!;
+    expect(words[draw.at + 1]).toBe(6); // index count
+    expect(words[draw.at + 5]).toBe(0); // first instance = draw slot 0
+
+    // The vertex buffer upload points at 48-byte interleaved vertices.
+    const vertexUpload = cmds.filter((c) => c.op === Op.CreateBuffer).find((c) => words[c.at + 3] === vertexCount * 48)!;
+    expect(vertexUpload).toBeDefined();
+    const vertices = new DataView(core.memory.buffer, words[vertexUpload.at + 4]!, vertexCount * 48);
+    expect(vertices.getFloat32(48 * 1 + 0, true)).toBe(3); // vertex 1 position.x = (3 % 7)
+    expect(vertices.getUint16(48 * 1 + 32, true)).toBe(1); // vertex 1 joint 0
+    expect(vertices.getUint16(48 * 1 + 40, true)).toBe(65535); // weight 1.0
+
+    world.destroy();
+  });
+
+  it('rejects invalid input with an error instead of corrupting state', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    expect(() => world.createAvatar(new Int32Array([1, 0]), new Float32Array([...IDENTITY_TRS, ...IDENTITY_TRS]))).toThrow(
+      /invalid node hierarchy/,
+    );
+    const avatar = world.createAvatar(new Int32Array([-1]), new Float32Array(IDENTITY_TRS));
+    expect(() =>
+      world.addPrimitive(avatar, {
+        node: 0,
+        skin: 0,
+        material: 0,
+        positions: new Float32Array(9),
+        indices: new Uint16Array([0, 1, 5]),
+      }),
+    ).toThrow(/rejected primitive/);
     world.destroy();
   });
 });

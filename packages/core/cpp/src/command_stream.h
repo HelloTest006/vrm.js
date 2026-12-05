@@ -35,6 +35,13 @@ class CommandStream {
     ((*p++ = static_cast<uint32_t>(words)), ...);
   }
 
+  void append(const CommandStream& other) {
+    if (other.len_ == 0) return;
+    reserve(len_ + other.len_);
+    std::memcpy(data_ + len_, other.data_, other.len_ * sizeof(uint32_t));
+    len_ += other.len_;
+  }
+
   static uint32_t f32(float value) {
     uint32_t bits;
     std::memcpy(&bits, &value, sizeof bits);

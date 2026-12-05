@@ -4,24 +4,28 @@
 
 namespace vrmjs::protocol {
 
-inline constexpr uint32_t kVersion = 1;
+inline constexpr uint32_t kVersion = 2;
 
 namespace Op {
 enum : uint32_t {
   CreateBuffer = 1,
   WriteBuffer = 2,
   CreateShader = 3,
-  CreatePipeline = 4,
-  CreateBindGroup = 5,
-  BeginPass = 6,
-  SetPipeline = 7,
-  SetBindGroup = 8,
-  SetVertexBuffer = 9,
-  SetIndexBuffer = 10,
-  Draw = 11,
-  DrawIndexed = 12,
-  EndPass = 13,
-  Destroy = 14,
+  CreateBindGroupLayout = 4,
+  CreatePipelineLayout = 5,
+  CreatePipeline = 6,
+  CreateBindGroup = 7,
+  CreateTexture = 8,
+  CreateSampler = 9,
+  BeginPass = 10,
+  SetPipeline = 11,
+  SetBindGroup = 12,
+  SetVertexBuffer = 13,
+  SetIndexBuffer = 14,
+  Draw = 15,
+  DrawIndexed = 16,
+  EndPass = 17,
+  Destroy = 18,
 };
 }
 
@@ -40,6 +44,8 @@ enum : uint32_t {
   Float32x3 = 2,
   Float32x4 = 3,
   Unorm8x4 = 4,
+  Uint16x4 = 5,
+  Unorm16x4 = 6,
 };
 }
 
@@ -81,12 +87,70 @@ enum : uint32_t {
 };
 }
 
+namespace ShaderStage {
+enum : uint32_t {
+  Vertex = 1,
+  Fragment = 2,
+  Compute = 4,
+};
+}
+
+namespace BindingType {
+enum : uint32_t {
+  UniformBuffer = 1,
+  ReadOnlyStorageBuffer = 2,
+  StorageBuffer = 3,
+  Texture2D = 4,
+  FilteringSampler = 5,
+};
+}
+
+namespace BindingKind {
+enum : uint32_t {
+  Buffer = 1,
+  Texture = 2,
+  Sampler = 3,
+};
+}
+
+namespace TextureFormat {
+enum : uint32_t {
+  Rgba8Unorm = 1,
+  Rgba8UnormSrgb = 2,
+};
+}
+
+namespace TextureFlags {
+enum : uint32_t {
+  GenerateMips = 1,
+};
+}
+
+namespace FilterMode {
+enum : uint32_t {
+  Nearest = 0,
+  Linear = 1,
+};
+}
+
+namespace AddressMode {
+enum : uint32_t {
+  Repeat = 0,
+  ClampToEdge = 1,
+  MirrorRepeat = 2,
+};
+}
+
 namespace ResourceKind {
 enum : uint32_t {
   Buffer = 1,
   Shader = 2,
   Pipeline = 3,
   BindGroup = 4,
+  Texture = 5,
+  Sampler = 6,
+  BindGroupLayout = 7,
+  PipelineLayout = 8,
 };
 }
 

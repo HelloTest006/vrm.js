@@ -32,6 +32,12 @@ importers:
       '@pixiv/three-vrm':
         specifier: ^3.6.1
         version: 3.6.1(three@0.187.0)
+      '@vrmjs/core':
+        specifier: workspace:*
+        version: link:../packages/core
+      '@vrmjs/vrm':
+        specifier: workspace:*
+        version: link:../packages/vrm
       three:
         specifier: ^0.187.0
         version: 0.187.0
@@ -54,6 +60,8 @@ importers:
         specifier: workspace:*
         version: link:../core
 
+  packages/loader: {}
+
   packages/vrm:
     dependencies:
       '@vrmjs/core':
@@ -62,6 +70,9 @@ importers:
       '@vrmjs/gpu':
         specifier: workspace:*
         version: link:../gpu
+      '@vrmjs/loader':
+        specifier: workspace:*
+        version: link:../loader
 
 packages:
 

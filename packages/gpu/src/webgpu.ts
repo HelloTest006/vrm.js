@@ -1,8 +1,26 @@
 import { protocol } from '@vrmjs/core';
 import type { GpuBackend } from './backend.ts';
+import { MipGenerator, mipLevelCount } from './mipmaps.ts';
 
-const { Op, BufferUsage, VertexFormat, Topology, CullMode, PipelineFlags, PassFlags, IndexFormat, ResourceKind, Target } =
-  protocol;
+const {
+  Op,
+  BufferUsage,
+  VertexFormat,
+  Topology,
+  CullMode,
+  PipelineFlags,
+  PassFlags,
+  IndexFormat,
+  ResourceKind,
+  Target,
+  ShaderStage,
+  BindingType,
+  BindingKind,
+  TextureFormat,
+  TextureFlags,
+  FilterMode,
+  AddressMode,
+} = protocol;
 
 const DEPTH_FORMAT: GPUTextureFormat = 'depth24plus';
 
@@ -11,6 +29,8 @@ const VERTEX_FORMATS: Record<number, GPUVertexFormat> = {
   [VertexFormat.Float32x3]: 'float32x3',
   [VertexFormat.Float32x4]: 'float32x4',
   [VertexFormat.Unorm8x4]: 'unorm8x4',
+  [VertexFormat.Uint16x4]: 'uint16x4',
+  [VertexFormat.Unorm16x4]: 'unorm16x4',
 };
 
 const TOPOLOGIES: Record<number, GPUPrimitiveTopology> = {
@@ -25,6 +45,22 @@ const CULL_MODES: Record<number, GPUCullMode> = {
   [CullMode.Front]: 'front',
 };
 
+const TEXTURE_FORMATS: Record<number, GPUTextureFormat> = {
+  [TextureFormat.Rgba8Unorm]: 'rgba8unorm',
+  [TextureFormat.Rgba8UnormSrgb]: 'rgba8unorm-srgb',
+};
+
+const FILTERS: Record<number, GPUFilterMode> = {
+  [FilterMode.Nearest]: 'nearest',
+  [FilterMode.Linear]: 'linear',
+};
+
+const ADDRESS_MODES: Record<number, GPUAddressMode> = {
+  [AddressMode.Repeat]: 'repeat',
+  [AddressMode.ClampToEdge]: 'clamp-to-edge',
+  [AddressMode.MirrorRepeat]: 'mirror-repeat',
+};
+
 const ALPHA_BLEND: GPUBlendState = {
   color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
   alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
@@ -34,6 +70,34 @@ function lookup<T>(table: Record<number, T>, value: number, what: string): T {
   const result = table[value];
   if (result === undefined) throw new Error(`VRM.js: unknown ${what} ${value} in command stream`);
   return result;
+}
+
+function bindingLayout(binding: number, visibility: number, type: number): GPUBindGroupLayoutEntry {
+  let stages = 0;
+  if (visibility & ShaderStage.Vertex) stages |= GPUShaderStage.VERTEX;
+  if (visibility & ShaderStage.Fragment) stages |= GPUShaderStage.FRAGMENT;
+  if (visibility & ShaderStage.Compute) stages |= GPUShaderStage.COMPUTE;
+  const entry: GPUBindGroupLayoutEntry = { binding, visibility: stages };
+  switch (type) {
+    case BindingType.UniformBuffer:
+      entry.buffer = { type: 'uniform' };
+      break;
+    case BindingType.ReadOnlyStorageBuffer:
+      entry.buffer = { type: 'read-only-storage' };
+      break;
+    case BindingType.StorageBuffer:
+      entry.buffer = { type: 'storage' };
+      break;
+    case BindingType.Texture2D:
+      entry.texture = { sampleType: 'float' };
+      break;
+    case BindingType.FilteringSampler:
+      entry.sampler = { type: 'filtering' };
+      break;
+    default:
+      throw new Error(`VRM.js: unknown binding type ${type} in command stream`);
+  }
+  return entry;
 }
 
 export interface WebGPUBackendOptions {
@@ -48,12 +112,19 @@ export class WebGPUBackend implements GpuBackend {
   readonly #canvas: HTMLCanvasElement | OffscreenCanvas;
   readonly #context: GPUCanvasContext;
   readonly #format: GPUTextureFormat;
+  readonly #mips: MipGenerator;
   #depth: GPUTexture | null = null;
 
   readonly #buffers = new Map<number, GPUBuffer>();
   readonly #shaders = new Map<number, GPUShaderModule>();
+  readonly #bindGroupLayouts = new Map<number, GPUBindGroupLayout>();
+  readonly #pipelineLayouts = new Map<number, GPUPipelineLayout>();
   readonly #pipelines = new Map<number, GPURenderPipeline>();
   readonly #bindGroups = new Map<number, GPUBindGroup>();
+  readonly #textures = new Map<number, { texture: GPUTexture; view: GPUTextureView }>();
+  readonly #samplers = new Map<number, GPUSampler>();
+  readonly #images = new Map<number, ImageBitmap>();
+  #nextImageSlot = 1;
   readonly #decoder = new TextDecoder();
 
   private constructor(
@@ -67,6 +138,7 @@ export class WebGPUBackend implements GpuBackend {
     this.device = device;
     this.adapterInfo = adapterInfo;
     this.#format = navigator.gpu.getPreferredCanvasFormat();
+    this.#mips = new MipGenerator(device);
     context.configure({ device, format: this.#format, alphaMode: 'premultiplied' });
     device.addEventListener('uncapturederror', (event) => {
       console.error('VRM.js WebGPU error:', event.error.message);
@@ -99,6 +171,12 @@ export class WebGPUBackend implements GpuBackend {
     if (this.#canvas.height !== height) this.#canvas.height = height;
   }
 
+  registerImage(image: ImageBitmap): number {
+    const slot = this.#nextImageSlot++;
+    this.#images.set(slot, image);
+    return slot;
+  }
+
   execute(memory: ArrayBuffer, byteOffset: number, wordCount: number): void {
     const u32 = new Uint32Array(memory, byteOffset, wordCount);
     const f32 = new Float32Array(memory, byteOffset, wordCount);
@@ -123,15 +201,14 @@ export class WebGPUBackend implements GpuBackend {
           if (usage & BufferUsage.Index) gpuUsage |= GPUBufferUsage.INDEX;
           if (usage & BufferUsage.Uniform) gpuUsage |= GPUBufferUsage.UNIFORM;
           if (usage & BufferUsage.Storage) gpuUsage |= GPUBufferUsage.STORAGE;
-          // WebGPU write sizes must be multiples of 4 bytes.
-          const buffer = device.createBuffer({ size: (size + 3) & ~3, usage: gpuUsage });
-          if (dataPtr !== 0) device.queue.writeBuffer(buffer, 0, new Uint8Array(memory, dataPtr, size));
+          const buffer = device.createBuffer({ size, usage: gpuUsage });
+          if (dataPtr !== 0) device.queue.writeBuffer(buffer, 0, memory, dataPtr, size);
           this.#buffers.set(u32[p]!, buffer);
           break;
         }
         case Op.WriteBuffer: {
           const buffer = this.#get(this.#buffers, u32[p]!, 'buffer');
-          device.queue.writeBuffer(buffer, u32[p + 1]!, new Uint8Array(memory, u32[p + 2]!, u32[p + 3]!));
+          device.queue.writeBuffer(buffer, u32[p + 1]!, memory, u32[p + 2]!, u32[p + 3]!);
           break;
         }
         case Op.CreateShader: {
@@ -139,32 +216,47 @@ export class WebGPUBackend implements GpuBackend {
           this.#shaders.set(u32[p]!, device.createShaderModule({ code }));
           break;
         }
+        case Op.CreateBindGroupLayout: {
+          const entries: GPUBindGroupLayoutEntry[] = [];
+          for (let e = 0; e < u32[p + 1]!; e++) {
+            const q = p + 2 + e * 3;
+            entries.push(bindingLayout(u32[q]!, u32[q + 1]!, u32[q + 2]!));
+          }
+          this.#bindGroupLayouts.set(u32[p]!, device.createBindGroupLayout({ entries }));
+          break;
+        }
+        case Op.CreatePipelineLayout: {
+          const bindGroupLayouts: GPUBindGroupLayout[] = [];
+          for (let l = 0; l < u32[p + 1]!; l++) {
+            bindGroupLayouts.push(this.#get(this.#bindGroupLayouts, u32[p + 2 + l]!, 'bind group layout'));
+          }
+          this.#pipelineLayouts.set(u32[p]!, device.createPipelineLayout({ bindGroupLayouts }));
+          break;
+        }
         case Op.CreatePipeline: {
           const module = this.#get(this.#shaders, u32[p + 1]!, 'shader');
-          const flags = u32[p + 4]!;
-          const attrCount = u32[p + 6]!;
+          const layout = this.#get(this.#pipelineLayouts, u32[p + 2]!, 'pipeline layout');
+          const flags = u32[p + 5]!;
           const attributes: GPUVertexAttribute[] = [];
-          for (let a = 0; a < attrCount; a++) {
-            const q = p + 7 + a * 3;
+          for (let a = 0; a < u32[p + 7]!; a++) {
+            const q = p + 8 + a * 3;
             attributes.push({
               shaderLocation: u32[q]!,
               format: lookup(VERTEX_FORMATS, u32[q + 1]!, 'vertex format'),
               offset: u32[q + 2]!,
             });
           }
-          // Layouts are derived from the shader for now. M1 moves to explicit
-          // layouts so bind groups can be shared between pipelines.
           const pipeline = device.createRenderPipeline({
-            layout: 'auto',
-            vertex: { module, entryPoint: 'vs', buffers: [{ arrayStride: u32[p + 5]!, attributes }] },
+            layout,
+            vertex: { module, entryPoint: 'vs', buffers: [{ arrayStride: u32[p + 6]!, attributes }] },
             fragment: {
               module,
               entryPoint: 'fs',
               targets: [{ format: this.#format, blend: flags & PipelineFlags.AlphaBlend ? ALPHA_BLEND : undefined }],
             },
             primitive: {
-              topology: lookup(TOPOLOGIES, u32[p + 2]!, 'topology'),
-              cullMode: lookup(CULL_MODES, u32[p + 3]!, 'cull mode'),
+              topology: lookup(TOPOLOGIES, u32[p + 3]!, 'topology'),
+              cullMode: lookup(CULL_MODES, u32[p + 4]!, 'cull mode'),
               frontFace: 'ccw',
             },
             depthStencil: {
@@ -177,19 +269,46 @@ export class WebGPUBackend implements GpuBackend {
           break;
         }
         case Op.CreateBindGroup: {
-          const pipeline = this.#get(this.#pipelines, u32[p + 1]!, 'pipeline');
-          const entryCount = u32[p + 3]!;
+          const layout = this.#get(this.#bindGroupLayouts, u32[p + 1]!, 'bind group layout');
           const entries: GPUBindGroupEntry[] = [];
-          for (let e = 0; e < entryCount; e++) {
-            const q = p + 4 + e * 4;
-            entries.push({
-              binding: u32[q]!,
-              resource: { buffer: this.#get(this.#buffers, u32[q + 1]!, 'buffer'), offset: u32[q + 2]!, size: u32[q + 3]! },
-            });
+          for (let e = 0; e < u32[p + 2]!; e++) {
+            const q = p + 3 + e * 5;
+            const binding = u32[q]!;
+            const id = u32[q + 2]!;
+            switch (u32[q + 1]!) {
+              case BindingKind.Buffer:
+                entries.push({
+                  binding,
+                  resource: { buffer: this.#get(this.#buffers, id, 'buffer'), offset: u32[q + 3]!, size: u32[q + 4]! },
+                });
+                break;
+              case BindingKind.Texture:
+                entries.push({ binding, resource: this.#get(this.#textures, id, 'texture').view });
+                break;
+              case BindingKind.Sampler:
+                entries.push({ binding, resource: this.#get(this.#samplers, id, 'sampler') });
+                break;
+              default:
+                throw new Error(`VRM.js: unknown binding kind ${u32[q + 1]} in command stream`);
+            }
           }
-          this.#bindGroups.set(
+          this.#bindGroups.set(u32[p]!, device.createBindGroup({ layout, entries }));
+          break;
+        }
+        case Op.CreateTexture: {
+          this.#createTexture(memory, u32[p]!, u32[p + 1]!, u32[p + 2]!, u32[p + 3]!, u32[p + 4]!, u32[p + 5]!, u32[p + 6]!);
+          break;
+        }
+        case Op.CreateSampler: {
+          this.#samplers.set(
             u32[p]!,
-            device.createBindGroup({ layout: pipeline.getBindGroupLayout(u32[p + 2]!), entries }),
+            device.createSampler({
+              magFilter: lookup(FILTERS, u32[p + 1]!, 'filter'),
+              minFilter: lookup(FILTERS, u32[p + 2]!, 'filter'),
+              mipmapFilter: lookup(FILTERS, u32[p + 3]!, 'filter'),
+              addressModeU: lookup(ADDRESS_MODES, u32[p + 4]!, 'address mode'),
+              addressModeV: lookup(ADDRESS_MODES, u32[p + 5]!, 'address mode'),
+            }),
           );
           break;
         }
@@ -241,25 +360,9 @@ export class WebGPUBackend implements GpuBackend {
           pass!.end();
           pass = null;
           break;
-        case Op.Destroy: {
-          const id = u32[p + 1]!;
-          switch (u32[p]!) {
-            case ResourceKind.Buffer:
-              this.#buffers.get(id)?.destroy();
-              this.#buffers.delete(id);
-              break;
-            case ResourceKind.Shader:
-              this.#shaders.delete(id);
-              break;
-            case ResourceKind.Pipeline:
-              this.#pipelines.delete(id);
-              break;
-            case ResourceKind.BindGroup:
-              this.#bindGroups.delete(id);
-              break;
-          }
+        case Op.Destroy:
+          this.#destroy(u32[p]!, u32[p + 1]!);
           break;
-        }
         default:
           throw new Error(`VRM.js: unknown opcode ${op} at word ${i}`);
       }
@@ -272,14 +375,95 @@ export class WebGPUBackend implements GpuBackend {
 
   destroy(): void {
     for (const buffer of this.#buffers.values()) buffer.destroy();
+    for (const { texture } of this.#textures.values()) texture.destroy();
+    for (const image of this.#images.values()) image.close();
     this.#buffers.clear();
+    this.#textures.clear();
+    this.#images.clear();
     this.#shaders.clear();
+    this.#bindGroupLayouts.clear();
+    this.#pipelineLayouts.clear();
     this.#pipelines.clear();
     this.#bindGroups.clear();
+    this.#samplers.clear();
     this.#depth?.destroy();
     this.#depth = null;
     this.#context.unconfigure();
     this.device.destroy();
+  }
+
+  #createTexture(
+    memory: ArrayBuffer,
+    id: number,
+    slot: number,
+    dataPtr: number,
+    width: number,
+    height: number,
+    formatCode: number,
+    flags: number,
+  ): void {
+    const format = lookup(TEXTURE_FORMATS, formatCode, 'texture format');
+    const mips = (flags & TextureFlags.GenerateMips) !== 0 && Math.max(width, height) > 1;
+    const texture = this.device.createTexture({
+      size: [width, height],
+      format,
+      mipLevelCount: mips ? mipLevelCount(width, height) : 1,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+
+    if (slot !== 0) {
+      const image = this.#images.get(slot);
+      if (!image) throw new Error(`VRM.js: command stream references unknown image slot ${slot}`);
+      this.#images.delete(slot);
+      this.device.queue.copyExternalImageToTexture({ source: image }, { texture, premultipliedAlpha: false }, [
+        width,
+        height,
+      ]);
+      image.close();
+    } else {
+      this.device.queue.writeTexture({ texture }, memory, { offset: dataPtr, bytesPerRow: width * 4 }, [width, height]);
+    }
+
+    if (mips) {
+      // Submitted on its own so the chain is ready before any frame samples it.
+      const encoder = this.device.createCommandEncoder();
+      this.#mips.generate(encoder, texture);
+      this.device.queue.submit([encoder.finish()]);
+    }
+    this.#textures.set(id, { texture, view: texture.createView() });
+  }
+
+  #destroy(kind: number, id: number): void {
+    switch (kind) {
+      case ResourceKind.Buffer:
+        this.#buffers.get(id)?.destroy();
+        this.#buffers.delete(id);
+        break;
+      case ResourceKind.Texture:
+        this.#textures.get(id)?.texture.destroy();
+        this.#textures.delete(id);
+        break;
+      case ResourceKind.Shader:
+        this.#shaders.delete(id);
+        break;
+      case ResourceKind.Pipeline:
+        this.#pipelines.delete(id);
+        break;
+      case ResourceKind.BindGroup:
+        this.#bindGroups.delete(id);
+        break;
+      case ResourceKind.Sampler:
+        this.#samplers.delete(id);
+        break;
+      case ResourceKind.BindGroupLayout:
+        this.#bindGroupLayouts.delete(id);
+        break;
+      case ResourceKind.PipelineLayout:
+        this.#pipelineLayouts.delete(id);
+        break;
+      default:
+        throw new Error(`VRM.js: unknown resource kind ${kind} in command stream`);
+    }
   }
 
   #get<T>(map: Map<number, T>, id: number, what: string): T {

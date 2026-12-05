@@ -2,12 +2,14 @@ import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  // Sample models are downloaded into bench/public/models (pnpm bench:fetch).
+  publicDir: resolve(import.meta.dirname, '../bench/public'),
   build: {
     target: 'es2022',
     rollupOptions: {
       input: {
         index: resolve(import.meta.dirname, 'index.html'),
-        triangle: resolve(import.meta.dirname, 'triangle/index.html'),
+        viewer: resolve(import.meta.dirname, 'viewer/index.html'),
       },
     },
   },

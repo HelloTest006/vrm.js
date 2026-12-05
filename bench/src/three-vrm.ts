@@ -5,7 +5,7 @@
 import * as THREE from 'three';
 import { GLTFLoader, type GLTFParser } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
-import { DT, emptyPose, gridPosition, poseAt, summarize, type BenchOptions, type BenchResult } from './scenario.ts';
+import { benchCamera, DT, emptyPose, gridPosition, poseAt, summarize, type BenchOptions, type BenchResult } from './scenario.ts';
 
 declare global {
   interface Window {
@@ -102,11 +102,10 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     lookTargets.push(target);
   });
 
-  const rows = Math.ceil(avatars.length / Math.ceil(Math.sqrt(avatars.length)));
-  const camera = new THREE.PerspectiveCamera(35, 1280 / 720, 0.1, 200);
-  const distance = 3 + Math.sqrt(avatars.length) * 1.6;
-  camera.position.set(0, 1.4 + distance * 0.25, distance);
-  camera.lookAt(0, 1, -rows * 0.6);
+  const view = benchCamera(avatars.length);
+  const camera = new THREE.PerspectiveCamera(view.fov, 1280 / 720, 0.1, 200);
+  camera.position.set(...view.position);
+  camera.lookAt(...view.target);
 
   const pose = emptyPose();
   const applyPose = (frame: number): void => {
@@ -135,11 +134,13 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
   };
 
   const step = (frame: number, updateOut: Float64Array | null, renderOut: Float64Array | null, slot: number): void => {
-    applyPose(frame);
-    const t0 = performance.now();
-    for (let i = 0; i < avatars.length; i++) avatars[i]!.update(DT);
-    const t1 = performance.now();
-    if (updateOut) updateOut[slot] = t1 - t0;
+    if (!options.static) {
+      applyPose(frame);
+      const t0 = performance.now();
+      for (let i = 0; i < avatars.length; i++) avatars[i]!.update(DT);
+      const t1 = performance.now();
+      if (updateOut) updateOut[slot] = t1 - t0;
+    }
     if (options.render) {
       const t2 = performance.now();
       renderer.render(scene, camera);
@@ -161,7 +162,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
 
   log.textContent = 'measuring';
   await yieldToBrowser();
-  const updateSamples = new Float64Array(options.frames);
+  const updateSamples = options.static ? null : new Float64Array(options.frames);
   const renderSamples = options.render ? new Float64Array(options.frames) : null;
   for (let f = 0; f < options.frames; f++) {
     step(options.warmup + f, updateSamples, renderSamples, f);
@@ -172,7 +173,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
     implementation: `three-vrm (three r${THREE.REVISION})`,
     options,
     model: describeModel(avatars[0]!),
-    updateMs: summarize(updateSamples),
+    updateMs: updateSamples ? summarize(updateSamples) : null,
     renderCpuMs: renderSamples ? summarize(renderSamples) : null,
     drawCalls: options.render ? renderer.info.render.calls : null,
     triangles: options.render ? renderer.info.render.triangles : null,
@@ -195,5 +196,6 @@ if (params.has('avatars')) {
     warmup: Number(params.get('warmup') ?? 120),
     frames: Number(params.get('frames') ?? 600),
     render: params.get('render') !== '0',
+    static: params.has('static'),
   });
 }

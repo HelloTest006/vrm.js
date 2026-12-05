@@ -1,0 +1,83 @@
+// Golden test: renders each sample model with VRM.js and with three.js from
+// the same cameras and compares silhouettes and colours.
+//   node scripts/golden.mjs [--headed]
+// Writes side-by-side images to build/golden/.
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'vite';
+import { launchBrowser, watchErrors } from './lib/browser.mjs';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const headed = process.argv.includes('--headed');
+const outDir = join(root, 'build/golden');
+
+const MODELS = ['VRM1_Constraint_Twist_Sample.vrm', 'Seed-san.vrm'];
+const VIEWS = {
+  full: { width: 480, height: 640, camera: { position: [0, 0.85, 3.4], target: [0, 0.8, 0], fov: 30 } },
+  face: { width: 480, height: 480, camera: { position: [0.25, 1.42, 0.8], target: [0, 1.36, 0], fov: 30 } },
+  back: { width: 480, height: 640, camera: { position: [-1.2, 1.3, -3.0], target: [0, 0.8, 0], fov: 30 } },
+};
+
+// On the reference machine both renderers agree to the pixel (IoU >= 0.9999,
+// mean colour diff < 0.01). The margins allow for rasterization and
+// filtering differences between GPU vendors, not for real regressions.
+const MIN_IOU = 0.995;
+const MAX_MEAN_COLOR_DIFF = 2;
+const MAX_COLOR_OUTLIERS = 0.005;
+
+for (const model of MODELS) {
+  if (!existsSync(join(root, 'bench/public/models', model))) {
+    console.error(`Missing bench/public/models/${model}. Run: pnpm bench:fetch`);
+    process.exit(1);
+  }
+}
+mkdirSync(outDir, { recursive: true });
+
+const server = await createServer({ root: join(root, 'bench'), logLevel: 'error', server: { port: 0 } });
+await server.listen();
+const { port } = server.httpServer.address();
+const { browser, channel } = await launchBrowser({ headed });
+console.log(`browser: ${channel} ${browser.version()}${headed ? '' : ' (headless)'}\n`);
+
+let failed = false;
+try {
+  for (const model of MODELS) {
+    for (const [view, setup] of Object.entries(VIEWS)) {
+      // A fresh page per comparison: the world cannot remove avatars yet.
+      const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
+      const errors = watchErrors(page);
+      await page.goto(`http://localhost:${port}/compare.html`);
+      await page.waitForFunction(() => typeof window.__compare === 'function');
+      const result = await page.evaluate((options) => window.__compare(options), { model: `/models/${model}`, ...setup });
+      await page.close();
+
+      const file = join(outDir, `${model.replace(/\.vrm$/, '')}-${view}.png`);
+      writeFileSync(file, Buffer.from(result.image.split(',')[1], 'base64'));
+
+      const checks = [
+        [`silhouette IoU ${result.iou.toFixed(4)} >= ${MIN_IOU}`, result.iou >= MIN_IOU],
+        [`mean colour diff ${result.meanColorDiff.toFixed(2)} <= ${MAX_MEAN_COLOR_DIFF}`, result.meanColorDiff <= MAX_MEAN_COLOR_DIFF],
+        [
+          `colour outliers ${(result.colorOutlierFraction * 100).toFixed(2)}% <= ${MAX_COLOR_OUTLIERS * 100}%`,
+          result.colorOutlierFraction <= MAX_COLOR_OUTLIERS,
+        ],
+        ['model covers > 1% of the view', result.oursPixels > setup.width * setup.height * 0.01],
+        ['no console errors', errors.length === 0],
+        ['no load warnings', result.warnings.length === 0],
+      ];
+      console.log(`${model} / ${view}   (${result.oursPixels} px vs ${result.threePixels} px)`);
+      for (const [name, ok] of checks) {
+        console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}`);
+        if (!ok) failed = true;
+      }
+      for (const error of errors) console.log(`  console: ${error}`);
+      for (const warning of result.warnings) console.log(`  warning: ${warning}`);
+    }
+  }
+} finally {
+  await browser.close();
+  await server.close();
+}
+console.log(`\nimages: ${outDir}`);
+process.exit(failed ? 1 : 0);

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VRM.js viewer</title>
+    <link rel="icon" href="data:," />
+    <style>
+      html, body { margin: 0; height: 100%; background: #12141c; color: #e8eaf0; font: 14px/1.4 system-ui, sans-serif; overflow: hidden; }
+      canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+      canvas:active { cursor: grabbing; }
+      #panel { position: fixed; left: 12px; top: 10px; display: flex; flex-direction: column; gap: 6px; max-width: calc(100% - 24px); }
+      #status { opacity: 0.85; white-space: pre-wrap; }
+      select { font: inherit; background: #1d2030; color: inherit; border: 1px solid #3a3f55; border-radius: 4px; padding: 2px 6px; }
+      #drop { position: fixed; inset: 0; display: none; place-items: center; background: rgba(18, 20, 28, 0.85); font-size: 20px; }
+      body.dragging #drop { display: grid; }
+    </style>
+  </head>
+  <body>
+    <canvas id="canvas"></canvas>
+    <div id="panel">
+      <select id="model" aria-label="Model">
+        <option value="/models/VRM1_Constraint_Twist_Sample.vrm">VRM1 Constraint Twist Sample</option>
+        <option value="/models/Seed-san.vrm">Seed-san</option>
+      </select>
+      <div id="status">loading…</div>
+    </div>
+    <div id="drop">Drop a .vrm file</div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

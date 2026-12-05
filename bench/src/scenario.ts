@@ -12,6 +12,11 @@ export interface BenchOptions {
   frames: number;
   /** Also time the render call. */
   render: boolean;
+  /**
+   * Static scene: no posing, expressions or simulation, only rendering. Used
+   * to compare renderers before VRM.js can pose avatars (milestone M2).
+   */
+  static?: boolean;
 }
 
 export interface Stats {
@@ -27,8 +32,8 @@ export interface BenchResult {
   options: BenchOptions;
   /** Per-avatar content, so results from different models are comparable. */
   model: { springJoints: number; colliders: number; bones: number; expressions: number; constraints: number };
-  /** Milliseconds per frame spent updating all avatars (physics, constraints, expressions, lookAt). */
-  updateMs: Stats;
+  /** Milliseconds per frame spent updating all avatars (physics, constraints, expressions, lookAt); null when static. */
+  updateMs: Stats | null;
   /** Milliseconds per frame of CPU time in the render call (scene traversal, skinning upload, draw submission). */
   renderCpuMs: Stats | null;
   drawCalls: number | null;
@@ -108,4 +113,11 @@ export function summarize(samples: Float64Array): Stats {
     min: sorted[0]!,
     max: sorted[n - 1]!,
   };
+}
+
+/** Camera framing every implementation uses for `count` avatars on the grid. */
+export function benchCamera(count: number): { position: [number, number, number]; target: [number, number, number]; fov: number } {
+  const rows = Math.ceil(count / Math.ceil(Math.sqrt(count)));
+  const distance = 3 + Math.sqrt(count) * 1.6;
+  return { position: [0, 1.4 + distance * 0.25, distance], target: [0, 1, -rows * 0.6], fov: 35 };
 }

@@ -5,6 +5,8 @@
   "type": "module",
   "dependencies": {
     "@pixiv/three-vrm": "^3.6.1",
+    "@vrmjs/core": "workspace:*",
+    "@vrmjs/vrm": "workspace:*",
     "three": "^0.187.0"
   },
   "devDependencies": {

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>VRM.js golden: VRM.js vs three.js</title>
+    <link rel="icon" href="data:," />
+    <style>
+      html, body { margin: 0; background: #12141c; color: #e8eaf0; font: 13px/1.4 ui-monospace, monospace; }
+      #row { display: flex; gap: 8px; padding: 8px; }
+      canvas { display: block; }
+      #log { padding: 0 8px; white-space: pre; }
+    </style>
+  </head>
+  <body>
+    <div id="row">
+      <canvas id="ours"></canvas>
+      <canvas id="three"></canvas>
+    </div>
+    <div id="log"></div>
+    <script type="module" src="./src/compare.ts"></script>
+  </body>
+</html>

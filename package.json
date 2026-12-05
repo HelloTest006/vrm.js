@@ -10,10 +10,12 @@
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json",
     "dev": "vite examples",
-    "smoke": "node scripts/smoke-triangle.mjs",
+    "smoke": "node scripts/smoke-viewer.mjs",
+    "golden": "node scripts/golden.mjs",
     "bench:fetch": "node scripts/fetch-models.mjs",
     "bench:baseline": "node scripts/bench.mjs",
-    "bench:multi": "node scripts/bench.mjs --avatars 1,4,16"
+    "bench:multi": "node scripts/bench.mjs --avatars 1,4,16",
+    "bench:static": "node scripts/bench.mjs --static"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

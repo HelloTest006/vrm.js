@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@vrmjs/core": "workspace:*",
-    "@vrmjs/gpu": "workspace:*"
+    "@vrmjs/gpu": "workspace:*",
+    "@vrmjs/loader": "workspace:*"
   }
 }

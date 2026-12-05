@@ -1,0 +1,123 @@
+import { Engine, VRM, type VRMSource } from '@vrmjs/vrm';
+
+declare global {
+  interface Window {
+    /** Exposed for tests and for poking at the engine from devtools. */
+    engine?: Engine;
+    vrm?: VRM;
+    viewerError?: string;
+    /** Loads a model; resolves once it is in the world. */
+    loadModel?: (source: VRMSource) => Promise<VRM>;
+  }
+}
+
+const canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
+const status = document.querySelector<HTMLDivElement>('#status')!;
+const picker = document.querySelector<HTMLSelectElement>('#model')!;
+const params = new URLSearchParams(location.search);
+
+// ---- Orbit camera ----
+const orbit = { yaw: 0, pitch: 0.05, distance: 3.2, target: [0, 0.85, 0] as [number, number, number] };
+
+function applyOrbit(engine: Engine): void {
+  const cp = Math.cos(orbit.pitch);
+  engine.camera.position = [
+    orbit.target[0] + Math.sin(orbit.yaw) * cp * orbit.distance,
+    orbit.target[1] + Math.sin(orbit.pitch) * orbit.distance,
+    orbit.target[2] + Math.cos(orbit.yaw) * cp * orbit.distance,
+  ];
+  engine.camera.target = [...orbit.target];
+}
+
+function installOrbitControls(engine: Engine): void {
+  let dragging: { x: number; y: number; pan: boolean } | null = null;
+  canvas.addEventListener('pointerdown', (e) => {
+    dragging = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey };
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - dragging.x;
+    const dy = e.clientY - dragging.y;
+    dragging.x = e.clientX;
+    dragging.y = e.clientY;
+    if (dragging.pan) {
+      orbit.target[1] += dy * 0.002 * orbit.distance;
+    } else {
+      orbit.yaw -= dx * 0.008;
+      orbit.pitch = Math.max(-1.4, Math.min(1.4, orbit.pitch + dy * 0.006));
+    }
+    applyOrbit(engine);
+  });
+  canvas.addEventListener('pointerup', () => (dragging = null));
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      orbit.distance = Math.max(0.3, Math.min(20, orbit.distance * Math.exp(e.deltaY * 0.001)));
+      applyOrbit(engine);
+    },
+    { passive: false },
+  );
+}
+
+// ---- Loading ----
+let loaded: VRM | null = null;
+
+async function load(engine: Engine, source: VRMSource): Promise<VRM> {
+  status.textContent = 'loading…';
+  const started = performance.now();
+  const vrm = await VRM.load(source, { engine });
+  // The world cannot remove avatars yet (milestone M2), so park the old one
+  // far out of view instead.
+  loaded?.setPosition(0, -1000, 0);
+  loaded = vrm;
+  window.vrm = vrm;
+  const name = vrm.meta?.name || 'glTF model';
+  const authors = vrm.meta?.authors.join(', ');
+  status.textContent =
+    `${name}${authors ? ` by ${authors}` : ''} · VRM ${vrm.specVersion ?? '-'} · ` +
+    `${Math.round(performance.now() - started)} ms · ${engine.backend.kind}` +
+    (vrm.warnings.length ? `\n${vrm.warnings.length} warning(s), see console` : '');
+  for (const warning of vrm.warnings) console.warn(warning);
+  return vrm;
+}
+
+try {
+  const engine = await Engine.create(canvas);
+  window.engine = engine;
+  applyOrbit(engine);
+  installOrbitControls(engine);
+  window.loadModel = (source) => load(engine, source);
+
+  const initial = params.get('model') ?? picker.value;
+  picker.value = initial;
+  picker.addEventListener('change', () => {
+    load(engine, picker.value).catch(showError);
+  });
+
+  document.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    document.body.classList.add('dragging');
+  });
+  document.addEventListener('dragleave', () => document.body.classList.remove('dragging'));
+  document.addEventListener('drop', (e) => {
+    e.preventDefault();
+    document.body.classList.remove('dragging');
+    const file = e.dataTransfer?.files[0];
+    if (file) load(engine, file).catch(showError);
+  });
+
+  // `?paused` leaves the loop off so a test can drive frames itself.
+  if (!params.has('paused')) engine.start();
+  if (!params.has('empty')) await load(engine, initial);
+} catch (error) {
+  showError(error);
+}
+
+function showError(error: unknown): void {
+  window.viewerError = String(error);
+  status.textContent = String(error);
+  console.error(error);
+}
