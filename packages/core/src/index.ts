@@ -26,6 +26,12 @@ interface CoreExports {
   vrm_world_remove_texture(world: number, texture: number): void;
   vrm_world_remove_sampler(world: number, sampler: number): void;
   vrm_world_remove_material(world: number, material: number): void;
+  vrm_world_create_shader(world: number, hooks: number, length: number): number;
+  vrm_world_set_material_shader(world: number, material: number, shader: number): number;
+  vrm_world_set_material_user(world: number, material: number, values: number): void;
+  vrm_world_set_material_color(world: number, material: number, type: number, rgba: number): void;
+  vrm_world_set_light(world: number, direction: number, color: number): void;
+  vrm_world_set_ambient(world: number, color: number): void;
   vrm_avatar_create(world: number, nodeCount: number, parents: number, trs: number): number;
   vrm_avatar_destroy(world: number, avatar: number): void;
   vrm_avatar_node_trs(world: number, avatar: number): number;
@@ -156,11 +162,66 @@ export class Core {
 export const AlphaMode = { Opaque: 0, Mask: 1, Blend: 2 } as const;
 export type AlphaMode = (typeof AlphaMode)[keyof typeof AlphaMode];
 
+export const Shading = { Unlit: 0, MToon: 1, Standard: 2 } as const;
+export type Shading = (typeof Shading)[keyof typeof Shading];
+
+export const OutlineMode = { None: 0, World: 1, Screen: 2 } as const;
+export type OutlineMode = (typeof OutlineMode)[keyof typeof OutlineMode];
+
+/** Material texture slots (VRM_TEXTURE_* in core.h). */
+export const TextureSlot = {
+  Base: 0,
+  Shade: 1,
+  ShadingShift: 2,
+  Normal: 3,
+  Rim: 4,
+  Matcap: 5,
+  Emissive: 6,
+  OutlineWidth: 7,
+  UvAnimationMask: 8,
+} as const;
+export type TextureSlot = (typeof TextureSlot)[keyof typeof TextureSlot];
+export const TEXTURE_SLOT_COUNT = 9;
+/** Floats of per-material data custom shaders read as `user` (4 x vec4). */
+export const MATERIAL_USER_FLOATS = 16;
+
+export type Rgb = readonly [number, number, number];
+export type UvTransform = readonly [number, number, number, number, number, number];
+
+export interface TextureBinding {
+  /** Texture handle from `addTexture`. */
+  texture: number;
+  /** Sampler handle from `addSampler`, or 0 for the default. */
+  sampler?: number;
+  /** 2x3 row-major affine UV transform; defaults to identity. */
+  uvTransform?: UvTransform;
+}
+
+/** MToon parameters, named as in VRMC_materials_mtoon (defaults are the schema's). */
+export interface MToonDesc {
+  shadeColor?: Rgb;
+  shadingShift?: number;
+  shadingToony?: number;
+  shadingShiftTextureScale?: number;
+  giEqualization?: number;
+  rimColor?: Rgb;
+  rimLightingMix?: number;
+  rimFresnelPower?: number;
+  rimLift?: number;
+  matcapColor?: Rgb;
+  outlineMode?: OutlineMode;
+  outlineWidth?: number;
+  outlineColor?: Rgb;
+  outlineLightingMix?: number;
+  /** Scroll x, scroll y (UV per second), rotation (radians per second). */
+  uvAnimation?: Rgb;
+}
+
 export interface MaterialDesc {
   /** Linear RGBA. */
   baseColor: readonly [number, number, number, number];
-  /** 2x3 row-major affine UV transform; defaults to identity. */
-  uvTransform?: readonly [number, number, number, number, number, number];
+  /** 2x3 row-major affine UV transform of the base texture; defaults to identity. */
+  uvTransform?: UvTransform;
   alphaMode: AlphaMode;
   alphaCutoff?: number;
   doubleSided: boolean;
@@ -171,7 +232,24 @@ export interface MaterialDesc {
   /** Sampler handle from `addSampler`, or 0 for the default. */
   sampler?: number;
   renderQueueOffset?: number;
+  /** Defaults to unlit. */
+  shading?: Shading;
+  /** Custom shader handle from `createShader`, or 0 for the built-in shader. */
+  shader?: number;
+  /** Textures of the other slots (the base texture is above). */
+  textures?: Partial<Record<Exclude<TextureSlot, 0>, TextureBinding>>;
+  mtoon?: MToonDesc;
+  emissive?: Rgb;
+  emissiveStrength?: number;
+  normalScale?: number;
+  /** Standard shading. */
+  metallic?: number;
+  roughness?: number;
 }
+
+/** Material colours that can be set and that expressions can bind (VRM_COLOR_BIND_*). */
+export const MaterialColor = { Color: 0, Emission: 1, Shade: 2, Matcap: 3, Rim: 4, Outline: 5 } as const;
+export type MaterialColor = (typeof MaterialColor)[keyof typeof MaterialColor];
 
 export interface PrimitiveDesc {
   /** Node that places a non-skinned primitive. */
@@ -344,22 +422,113 @@ export class World {
 
   addMaterial(desc: MaterialDesc): number {
     const uv = desc.uvTransform ?? IDENTITY_UV;
+    const m = desc.mtoon ?? {};
+    const f = (v: number) => ['f', v] as const;
+    const u = (v: number) => ['u', v] as const;
+    const rgb = (c: Rgb | undefined, fallback: Rgb) => (c ?? fallback).map(f);
+    const slots = Array.from({ length: TEXTURE_SLOT_COUNT }, (_, i) =>
+      i === 0 ? undefined : desc.textures?.[i as Exclude<TextureSlot, 0>],
+    );
     try {
       const ptr = this.#scratch.words([
-        ['f', desc.baseColor[0]],
-        ['f', desc.baseColor[1]],
-        ['f', desc.baseColor[2]],
-        ['f', desc.baseColor[3]],
-        ...uv.map((v) => ['f', v] as const),
-        ['f', desc.alphaCutoff ?? 0.5],
-        ['u', desc.alphaMode],
-        ['u', desc.doubleSided ? 1 : 0],
-        ['u', desc.depthWrite ? 1 : 0],
-        ['u', desc.baseColorTexture ?? 0],
-        ['u', desc.sampler ?? 0],
+        ...desc.baseColor.map(f),
+        ...uv.map(f),
+        f(desc.alphaCutoff ?? 0.5),
+        u(desc.alphaMode),
+        u(desc.doubleSided ? 1 : 0),
+        u(desc.depthWrite ? 1 : 0),
+        u(desc.baseColorTexture ?? 0),
+        u(desc.sampler ?? 0),
         ['i', desc.renderQueueOffset ?? 0],
+        u(desc.shading ?? Shading.Unlit),
+        u(desc.shader ?? 0),
+        ...slots.map((t) => u(t?.texture ?? 0)),
+        ...slots.map((t) => u(t?.sampler ?? 0)),
+        ...slots.flatMap((t) => (t ? (t.uvTransform ?? IDENTITY_UV) : [0, 0, 0, 0, 0, 0]).map(f)),
+        ...rgb(m.shadeColor, [0, 0, 0]),
+        f(m.shadingShift ?? 0),
+        f(m.shadingToony ?? 0.9),
+        f(m.shadingShiftTextureScale ?? 1),
+        f(m.giEqualization ?? 0.9),
+        ...rgb(m.rimColor, [0, 0, 0]),
+        f(m.rimLightingMix ?? 1),
+        f(m.rimFresnelPower ?? 5),
+        f(m.rimLift ?? 0),
+        ...rgb(m.matcapColor, [1, 1, 1]),
+        ...rgb(desc.emissive, [0, 0, 0]),
+        f(desc.emissiveStrength ?? 1),
+        f(desc.normalScale ?? 1),
+        ...rgb(m.outlineColor, [0, 0, 0]),
+        f(m.outlineLightingMix ?? 1),
+        f(m.outlineWidth ?? 0),
+        u(m.outlineMode ?? OutlineMode.None),
+        ...rgb(m.uvAnimation, [0, 0, 0]),
+        f(desc.metallic ?? 1),
+        f(desc.roughness ?? 1),
       ]);
       return this.#check(this.#exports.vrm_world_add_material(this.#live(), ptr), 'material');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /**
+   * Creates a shader from WGSL hook functions (see material.wgsl): each
+   * function named like a hook replaces that hook; the others keep their
+   * defaults. Compile errors are reported on the console when the shader
+   * reaches the GPU.
+   */
+  createShader(hooks: string): number {
+    const bytes = new TextEncoder().encode(hooks);
+    try {
+      return this.#check(this.#exports.vrm_world_create_shader(this.#live(), this.#scratch.copy(bytes), bytes.length), 'shader');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Switches a material to a custom shader (0 for the built-in one). */
+  setMaterialShader(material: number, shader: number): void {
+    if (!this.#exports.vrm_world_set_material_shader(this.#live(), material, shader)) {
+      throw new Error(`VRM.js: cannot set shader ${shader} on material ${material}`);
+    }
+  }
+
+  /** Sets the 16 floats (4 x vec4) a custom shader reads as `materials[i].user`. */
+  setMaterialUser(material: number, values: ArrayLike<number>): void {
+    const data = new Float32Array(MATERIAL_USER_FLOATS);
+    data.set(Array.from(values).slice(0, MATERIAL_USER_FLOATS));
+    try {
+      this.#exports.vrm_world_set_material_user(this.#live(), material, this.#scratch.copy(data));
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Sets a material colour (linear); expressions blend from the new value. Alpha applies to `Color` only. */
+  setMaterialColor(material: number, type: MaterialColor, rgba: readonly number[]): void {
+    const data = new Float32Array([rgba[0] ?? 0, rgba[1] ?? 0, rgba[2] ?? 0, rgba[3] ?? 1]);
+    try {
+      this.#exports.vrm_world_set_material_color(this.#live(), material, type, this.#scratch.copy(data));
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** The directional light: travel direction, and linear colour already multiplied by intensity. */
+  setLight(direction: Rgb, color: Rgb): void {
+    try {
+      const s = this.#scratch;
+      this.#exports.vrm_world_set_light(this.#live(), s.copy(new Float32Array(direction)), s.copy(new Float32Array(color)));
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** The ambient light: linear colour already multiplied by intensity. */
+  setAmbient(color: Rgb): void {
+    try {
+      this.#exports.vrm_world_set_ambient(this.#live(), this.#scratch.copy(new Float32Array(color)));
     } finally {
       this.#scratch.free();
     }

@@ -1,6 +1,7 @@
 import { accessorComponents, readAccessor, readAccessorFloat, type BufferResolver } from './accessor.ts';
 import { LoaderError, isGlb, parseGlb } from './glb.ts';
-import type { Gltf, GltfMaterial, GltfSampler } from './gltf.ts';
+import type { Gltf, GltfSampler } from './gltf.ts';
+import { readMaterial, type ModelMaterial } from './materials.ts';
 import { decompose } from './matrix.ts';
 import { readSpringBone, type SpringBoneInfo } from './springs.ts';
 import { readVrm, type VrmInfo } from './vrm.ts';
@@ -65,26 +66,6 @@ export interface ModelImage {
   mimeType: string;
 }
 
-export type ModelAlphaMode = 'OPAQUE' | 'MASK' | 'BLEND';
-
-export interface ModelMaterial {
-  name: string;
-  /** Linear RGBA. */
-  baseColor: [number, number, number, number];
-  baseColorTexture: {
-    /** Index into `textures`. */
-    texture: number;
-    /** 2x3 row-major affine UV transform (KHR_texture_transform). */
-    uvTransform: [number, number, number, number, number, number];
-  } | null;
-  alphaMode: ModelAlphaMode;
-  alphaCutoff: number;
-  doubleSided: boolean;
-  /** Whether a blended material writes depth (MToon transparentWithZWrite). */
-  depthWrite: boolean;
-  renderQueueOffset: number;
-}
-
 export interface ModelData {
   gltf: Gltf;
   nodes: ModelNode[];
@@ -102,7 +83,12 @@ export interface ModelData {
 }
 
 /** Required extensions the loader can honour. Others make the file unloadable. */
-const SUPPORTED_REQUIRED = new Set(['KHR_materials_unlit', 'KHR_texture_transform', 'KHR_mesh_quantization']);
+const SUPPORTED_REQUIRED = new Set([
+  'KHR_materials_unlit',
+  'KHR_materials_emissive_strength',
+  'KHR_texture_transform',
+  'KHR_mesh_quantization',
+]);
 
 const GL_NEAREST = 9728;
 const GL_LINEAR = 9729;
@@ -125,44 +111,6 @@ function sampler(source: GltfSampler | undefined): ModelSampler {
     mipmapFilter: min === GL_NEAREST_MIPMAP_NEAREST || min === GL_LINEAR_MIPMAP_NEAREST ? 'nearest' : 'linear',
     addressU: wrap(source?.wrapS),
     addressV: wrap(source?.wrapT),
-  };
-}
-
-function uvTransform(
-  transform: { offset?: number[]; rotation?: number; scale?: number[] } | undefined,
-): [number, number, number, number, number, number] {
-  if (!transform) return [1, 0, 0, 0, 1, 0];
-  const [ox, oy] = transform.offset ?? [0, 0];
-  const [sx, sy] = transform.scale ?? [1, 1];
-  const r = transform.rotation ?? 0;
-  const c = Math.cos(r);
-  const s = Math.sin(r);
-  // KHR_texture_transform: T * R * S, with R = [c s; -s c].
-  return [c * sx!, s * sy!, ox!, -s * sx!, c * sy!, oy!];
-}
-
-function material(source: GltfMaterial, textureCount: number, warnings: string[]): ModelMaterial {
-  const pbr = source.pbrMetallicRoughness;
-  const factor = pbr?.baseColorFactor ?? [1, 1, 1, 1];
-  const info = pbr?.baseColorTexture;
-  let baseColorTexture: ModelMaterial['baseColorTexture'] = null;
-  if (info && info.index < textureCount) {
-    const transform = info.extensions?.KHR_texture_transform;
-    const texCoord = transform?.texCoord ?? info.texCoord ?? 0;
-    if (texCoord !== 0) warnings.push(`material "${source.name}": TEXCOORD_${texCoord} is not supported; using TEXCOORD_0`);
-    baseColorTexture = { texture: info.index, uvTransform: uvTransform(transform) };
-  }
-  const mtoon = source.extensions?.VRMC_materials_mtoon;
-  const alphaMode = source.alphaMode ?? 'OPAQUE';
-  return {
-    name: source.name ?? '',
-    baseColor: [factor[0] ?? 1, factor[1] ?? 1, factor[2] ?? 1, factor[3] ?? 1],
-    baseColorTexture,
-    alphaMode: alphaMode === 'MASK' || alphaMode === 'BLEND' ? alphaMode : 'OPAQUE',
-    alphaCutoff: source.alphaCutoff ?? 0.5,
-    doubleSided: source.doubleSided === true,
-    depthWrite: mtoon?.transparentWithZWrite === true,
-    renderQueueOffset: Math.trunc(mtoon?.renderQueueOffsetNumber ?? 0),
   };
 }
 
@@ -363,7 +311,7 @@ export function loadModel(data: ArrayBuffer | Uint8Array): ModelData {
     }
     return { image: texture.source, sampler: sampler(texture.sampler === undefined ? undefined : gltf.samplers?.[texture.sampler]) };
   });
-  const materials = (gltf.materials ?? []).map((m) => material(m, textures.length, warnings));
+  const materials = (gltf.materials ?? []).map((m) => readMaterial(m, textures.length, warnings));
 
   const images: ModelImage[] = (gltf.images ?? []).map((image, index) => {
     if (image.bufferView !== undefined) {

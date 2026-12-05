@@ -232,7 +232,18 @@ export class WebGPUBackend implements GpuBackend {
         }
         case Op.CreateShader: {
           const code = this.#decoder.decode(new Uint8Array(memory, u32[p + 1]!, u32[p + 2]!));
-          this.#shaders.set(u32[p]!, device.createShaderModule({ code }));
+          const module = device.createShaderModule({ code });
+          this.#shaders.set(u32[p]!, module);
+          // Custom shader hooks are user code: surface their compile errors,
+          // with line numbers relative to the hooks (after the //#user marker).
+          const userLine = code.split('\n').indexOf('//#user') + 1;
+          void module.getCompilationInfo().then((info) => {
+            for (const m of info.messages) {
+              if (m.type !== 'error') continue;
+              const where = userLine > 0 && m.lineNum > userLine ? `hook line ${m.lineNum - userLine}` : `line ${m.lineNum}`;
+              console.error(`VRM.js: shader error at ${where}:${m.linePos}: ${m.message}`);
+            }
+          });
           break;
         }
         case Op.CreateBindGroupLayout: {
@@ -256,12 +267,14 @@ export class WebGPUBackend implements GpuBackend {
           const module = this.#get(this.#shaders, u32[p + 1]!, 'shader');
           const layout = this.#get(this.#pipelineLayouts, u32[p + 2]!, 'pipeline layout');
           const flags = u32[p + 5]!;
+          const variant = u32[p + 6]!;
+          const constants = variant ? { VARIANT: variant } : undefined;
           const buffers: GPUVertexBufferLayout[] = [
-            { arrayStride: u32[p + 6]!, attributes: [] },
             { arrayStride: u32[p + 7]!, attributes: [] },
+            { arrayStride: u32[p + 8]!, attributes: [] },
           ];
-          for (let a = 0; a < u32[p + 8]!; a++) {
-            const q = p + 9 + a * 4;
+          for (let a = 0; a < u32[p + 9]!; a++) {
+            const q = p + 10 + a * 4;
             const slot = buffers[u32[q]!];
             if (!slot) throw new Error(`VRM.js: vertex buffer slot ${u32[q]} out of range`);
             (slot.attributes as GPUVertexAttribute[]).push({
@@ -273,10 +286,11 @@ export class WebGPUBackend implements GpuBackend {
           while (buffers.length > 0 && [...buffers[buffers.length - 1]!.attributes].length === 0) buffers.pop();
           const pipeline = device.createRenderPipeline({
             layout,
-            vertex: { module, entryPoint: 'vs', buffers },
+            vertex: { module, entryPoint: 'vs', buffers, constants },
             fragment: {
               module,
               entryPoint: 'fs',
+              constants,
               targets: [{ format: this.#format, blend: flags & PipelineFlags.AlphaBlend ? ALPHA_BLEND : undefined }],
             },
             primitive: {

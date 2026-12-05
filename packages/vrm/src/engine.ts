@@ -1,5 +1,6 @@
 import { Core, type WasmSource, type World } from '@vrmjs/core';
 import { WebGPUBackend, type GpuBackend } from '@vrmjs/gpu';
+import type { Shader } from './vrm.ts';
 
 export interface EngineOptions {
   /** Override where the core binary is loaded from. */
@@ -15,6 +16,20 @@ export interface Camera {
   fov: number;
   near: number;
   far: number;
+}
+
+/** A directional light, as three.js DirectionalLight (colour is linear). */
+export interface DirectionalLight {
+  /** The way the light travels (from the light into the scene). */
+  direction: [number, number, number];
+  color: [number, number, number];
+  intensity: number;
+}
+
+/** An ambient light, as three.js AmbientLight (colour is linear). */
+export interface AmbientLight {
+  color: [number, number, number];
+  intensity: number;
 }
 
 /** Longest step handed to the simulation, so a background tab does not explode physics. */
@@ -38,6 +53,13 @@ export class Engine {
    * default) steps once per frame, exactly like three-vrm.
    */
   springMaxStep = 0;
+  /**
+   * The key light. The default matches three-vrm's examples: white,
+   * intensity pi, shining from the front right, above.
+   */
+  light: DirectionalLight = { direction: [-1, -1, -1], color: [1, 1, 1], intensity: Math.PI };
+  /** Ambient light (none by default). */
+  ambient: AmbientLight = { color: [1, 1, 1], intensity: 0 };
   /** Called at the start of every frame with the step in seconds: the place to pose avatars. */
   onFrame: ((dt: number) => void) | null = null;
 
@@ -45,6 +67,7 @@ export class Engine {
   #raf = 0;
   #lastTime = 0;
   #disposed = false;
+  #lightKey = '';
 
   private constructor(canvas: HTMLCanvasElement, core: Core, backend: GpuBackend, options: EngineOptions) {
     this.canvas = canvas;
@@ -71,9 +94,36 @@ export class Engine {
     this.world.setClearColor(r, g, b, a);
     this.world.setSpringForce(this.wind[0], this.wind[1], this.wind[2]);
     this.world.setSpringMaxStep(this.springMaxStep);
+    const { light: l, ambient: am } = this;
+    const key = `${l.direction}|${l.color}|${l.intensity}|${am.color}|${am.intensity}`;
+    if (key !== this.#lightKey) {
+      this.#lightKey = key;
+      this.world.setLight(l.direction, [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity]);
+      this.world.setAmbient([am.color[0] * am.intensity, am.color[1] * am.intensity, am.color[2] * am.intensity]);
+    }
 
     this.world.frame(dt, this.canvas.width, this.canvas.height);
     this.backend.execute(this.core.memory.buffer, this.world.commandPtr, this.world.commandWords);
+  }
+
+  /**
+   * Compiles a custom shader from WGSL hook functions. Each function named
+   * like one of the material shader's hooks replaces it:
+   *
+   *   vertexHook(v: VertexData) -> VertexData
+   *   baseColorHook(s: Surface, color: vec4f) -> vec4f
+   *   shadingHook(s: Surface, dotNL: f32, shift: f32, toony: f32) -> f32
+   *   rimHook(s: Surface, rim: vec3f) -> vec3f
+   *   emissiveHook(s: Surface, emissive: vec3f) -> vec3f
+   *   outlineHook(s: Surface, lit: vec3f) -> vec3f
+   *   finalHook(s: Surface, color: vec4f) -> vec4f
+   *
+   * Hooks can call `time()`, `userParam(s, i)` (per-material vec4s set with
+   * `vrm.materials.setUser`) and read `frame` and `materials[s.material]`.
+   * Apply it with `vrm.materials.setShader(shader)`.
+   */
+  createShader(hooks: string): Shader {
+    return { handle: this.world.createShader(hooks) };
   }
 
   get running(): boolean {

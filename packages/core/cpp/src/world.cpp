@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 #include "generated/protocol.h"
 #include "generated/shaders.h"
@@ -14,7 +15,7 @@ using namespace protocol;
 
 namespace {
 
-constexpr uint32_t kFrameUniformBytes = 64;
+constexpr uint32_t kFrameUniformBytes = 192;
 constexpr uint32_t kParamsBytes = 16;
 constexpr uint32_t kNone = 0xffffffffu;
 constexpr uint32_t kNoMorph = 0xffffffffu;
@@ -23,6 +24,9 @@ constexpr uint32_t kMaxWorkgroupsPerDimension = 65535;
 const uint32_t kWhitePixel = 0xffffffffu;
 const char kMorphEntry[] = "morph";
 const char kSkinEntry[] = "skin";
+constexpr uint32_t kFlagDoubleSided = 0x10000u;
+constexpr uint32_t kOutlineVariant = 1;
+
 
 constexpr float kMorphEpsilon = 1e-7f;   // smaller deltas are dropped at load
 constexpr float kWeightEpsilon = 1e-6f;  // smaller weights are not applied
@@ -36,6 +40,57 @@ void dispatchFor(CommandStream& out, uint32_t invocations) {
 }
 
 }  // namespace
+
+// Splices custom hook functions into the material shader template: each
+// "//#hook name" ... "//#end" block whose function the user code defines is
+// dropped, and the user code is appended.
+std::string composeShader(const char* hooks, uint32_t length) {
+  const std::string user(hooks ? hooks : "", length);
+  const std::string_view source(shaders::material_wgsl, sizeof shaders::material_wgsl - 1);
+  auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+  auto word = [](char c) { return c == '_' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z'); };
+  auto defines = [&](std::string_view name) {
+    for (size_t at = user.find("fn"); at != std::string::npos; at = user.find("fn", at + 2)) {
+      if (at > 0 && word(user[at - 1])) continue;
+      size_t i = at + 2;
+      if (i >= user.size() || !space(user[i])) continue;
+      while (i < user.size() && space(user[i])) ++i;
+      if (user.compare(i, name.size(), name) != 0) continue;
+      i += name.size();
+      while (i < user.size() && space(user[i])) ++i;
+      if (i < user.size() && user[i] == '(') return true;
+    }
+    return false;
+  };
+  std::string out;
+  out.reserve(source.size() + user.size() + 1);
+  constexpr std::string_view kHook = "//#hook ";
+  constexpr std::string_view kEnd = "//#end";
+  size_t pos = 0;
+  while (pos < source.size()) {
+    const size_t start = source.find(kHook, pos);
+    if (start == std::string_view::npos) {
+      out.append(source.substr(pos));
+      break;
+    }
+    const size_t nameEnd = source.find('\n', start);
+    const size_t end = source.find(kEnd, start);
+    if (nameEnd == std::string_view::npos || end == std::string_view::npos) {
+      out.append(source.substr(pos));
+      break;
+    }
+    std::string_view name = source.substr(start + kHook.size(), nameEnd - start - kHook.size());
+    while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.remove_suffix(1);
+    const size_t blockEnd = end + kEnd.size();
+    out.append(source.substr(pos, start - pos));
+    if (!defines(name)) out.append(source.substr(start, blockEnd - start));
+    pos = blockEnd;
+  }
+  // The host reports compile errors relative to this marker.
+  out.append("\n//#user\n");
+  out.append(user);
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -82,21 +137,32 @@ void World::releaseStaging() {
 }
 
 void World::createSharedResources() {
-  renderShader_ = newId();
-  setup_.emit(Op::CreateShader, renderShader_, CommandStream::ptr(shaders::unlit_wgsl), sizeof shaders::unlit_wgsl - 1);
+  shaders_.push_back({newId()});
+  setup_.emit(Op::CreateShader, shaders_[0].gpuId, CommandStream::ptr(shaders::material_wgsl),
+              sizeof shaders::material_wgsl - 1);
   skinShader_ = newId();
   setup_.emit(Op::CreateShader, skinShader_, CommandStream::ptr(shaders::skinning_wgsl),
               sizeof shaders::skinning_wgsl - 1);
 
   frameLayout_ = newId();
   setup_.emit(Op::CreateBindGroupLayout, frameLayout_, 3,
-              0, ShaderStage::Vertex, BindingType::UniformBuffer,
+              0, ShaderStage::Vertex | ShaderStage::Fragment, BindingType::UniformBuffer,
               1, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer,
               2, ShaderStage::Vertex | ShaderStage::Fragment, BindingType::ReadOnlyStorageBuffer);
+  // Group 1: one texture per slot (bindings 0-8), then their samplers (9-17).
   materialLayout_ = newId();
-  setup_.emit(Op::CreateBindGroupLayout, materialLayout_, 2,
-              0, ShaderStage::Fragment, BindingType::Texture2D,
-              1, ShaderStage::Fragment, BindingType::FilteringSampler);
+  {
+    uint32_t words[2 + VRM_TEXTURE_SLOTS * 2 * 3];
+    uint32_t n = 0;
+    words[n++] = materialLayout_;
+    words[n++] = VRM_TEXTURE_SLOTS * 2;
+    for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS * 2; ++i) {
+      words[n++] = i;
+      words[n++] = ShaderStage::Vertex | ShaderStage::Fragment;
+      words[n++] = i < VRM_TEXTURE_SLOTS ? BindingType::Texture2D : BindingType::FilteringSampler;
+    }
+    std::memcpy(setup_.begin(Op::CreateBindGroupLayout, n), words, n * sizeof(uint32_t));
+  }
   renderPipelineLayout_ = newId();
   setup_.emit(Op::CreatePipelineLayout, renderPipelineLayout_, 2, frameLayout_, materialLayout_);
 
@@ -202,24 +268,36 @@ void World::recreateBindGroups() {
   bindGroupsDirty_ = false;
 }
 
-uint32_t World::pipelineFor(bool doubleSided, bool blend, bool depthWrite) {
-  const uint32_t key = (doubleSided ? 1u : 0u) | (blend ? 2u : 0u) | (depthWrite ? 4u : 0u);
-  if (pipelines_[key] != 0) return pipelines_[key];
+uint32_t World::pipelineFor(uint32_t shader, bool doubleSided, bool blend, bool depthWrite, bool outline) {
+  const uint64_t key = uint64_t(shader) << 8 | (doubleSided ? 1u : 0u) | (blend ? 2u : 0u) | (depthWrite ? 4u : 0u) |
+                       (outline ? 8u : 0u);
+  for (const auto& [k, id] : pipelines_) {
+    if (k == key) return id;
+  }
 
   uint32_t flags = PipelineFlags::DepthTest;
   if (depthWrite) flags |= PipelineFlags::DepthWrite;
   if (blend) flags |= PipelineFlags::AlphaBlend;
+  // The outline is the back faces of the pushed-out mesh (three-vrm: BackSide).
+  const uint32_t cull = outline ? CullMode::Front : doubleSided ? CullMode::None : CullMode::Back;
 
   // Slot 0: skinned position + normal (written by the skin kernel).
   // Slot 1: texture coordinates (static).
   const uint32_t id = newId();
-  out().emit(Op::CreatePipeline, id, renderShader_, renderPipelineLayout_, Topology::TriangleList,
-             doubleSided ? CullMode::None : CullMode::Back, flags, 24, 8, 3,
+  out().emit(Op::CreatePipeline, id, shaders_[shader].gpuId, renderPipelineLayout_, Topology::TriangleList, cull,
+             flags, outline ? kOutlineVariant : 0u, 24, 8, 3,
              0, 0, VertexFormat::Float32x3, 0,
              0, 1, VertexFormat::Float32x3, 12,
              1, 2, VertexFormat::Float32x2, 0);
-  pipelines_[key] = id;
+  pipelines_.emplace_back(key, id);
   return id;
+}
+
+void World::assignPipelines(Material& material, const GpuMaterial& gpu) {
+  material.pipeline = pipelineFor(material.shader, material.doubleSided, material.blend, material.depthWrite, false);
+  const bool outline = gpu.flags[1] == VRM_SHADING_MTOON && gpu.flags[2] != VRM_OUTLINE_NONE && gpu.misc[0] > 0;
+  material.outlinePipeline =
+      outline ? pipelineFor(material.shader, false, material.blend, material.depthWrite, true) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -287,33 +365,84 @@ void World::removeSampler(uint32_t handle) {
 }
 
 uint32_t World::addMaterial(const vrm_material_desc& desc) {
-  if (desc.alphaMode > VRM_ALPHA_BLEND) return 0;
-  if (desc.baseColorTexture > textures_.size() || desc.sampler > samplers_.size()) return 0;
-  if (desc.baseColorTexture && textures_[desc.baseColorTexture - 1].gpuId == 0) return 0;
-  if (desc.sampler && samplers_[desc.sampler - 1].gpuId == 0) return 0;
+  if (desc.alphaMode > VRM_ALPHA_BLEND || desc.shading > VRM_SHADING_STANDARD) return 0;
+  if (desc.outlineMode > VRM_OUTLINE_SCREEN || desc.shader >= shaders_.size()) return 0;
+  if (desc.shader && shaders_[desc.shader].gpuId == 0) return 0;
+  auto validTexture = [this](uint32_t t) { return t <= textures_.size() && (t == 0 || textures_[t - 1].gpuId != 0); };
+  auto validSampler = [this](uint32_t s) { return s <= samplers_.size() && (s == 0 || samplers_[s - 1].gpuId != 0); };
+  if (!validTexture(desc.baseColorTexture) || !validSampler(desc.sampler)) return 0;
+  for (uint32_t i = 1; i < VRM_TEXTURE_SLOTS; ++i) {
+    if (!validTexture(desc.textures[i]) || !validSampler(desc.samplers[i])) return 0;
+  }
+
+  // Slot textures and transforms; slot 0 is the base colour texture.
+  uint32_t textures[VRM_TEXTURE_SLOTS], samplers[VRM_TEXTURE_SLOTS];
+  float uv[VRM_TEXTURE_SLOTS][6];
+  static constexpr float kIdentity[6] = {1, 0, 0, 0, 1, 0};
+  for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS; ++i) {
+    textures[i] = i == 0 ? desc.baseColorTexture : desc.textures[i];
+    samplers[i] = i == 0 ? desc.sampler : desc.samplers[i];
+    const float* t = i == 0 ? desc.uvTransform : desc.uvTransforms + i * 6;
+    bool zero = true;
+    for (int k = 0; k < 6; ++k) zero = zero && t[k] == 0.0f;
+    std::memcpy(uv[i], zero && i != 0 ? kIdentity : t, sizeof uv[i]);
+  }
+
+  GpuMaterial gpu{};
+  auto rgb = [](float* dst, const float* src, float w) { dst[0] = src[0], dst[1] = src[1], dst[2] = src[2], dst[3] = w; };
+  std::memcpy(gpu.baseColor, desc.baseColor, sizeof gpu.baseColor);
+  rgb(gpu.shadeColor, desc.shadeColor, desc.shadingShift);
+  rgb(gpu.rimColor, desc.rimColor, desc.rimLightingMix);
+  rgb(gpu.matcapColor, desc.matcapColor, desc.rimFresnelPower);
+  rgb(gpu.emissive, desc.emissive, desc.emissiveStrength);
+  rgb(gpu.outlineColor, desc.outlineColor, desc.outlineLightingMix);
+  gpu.shading[0] = desc.shadingToony, gpu.shading[1] = desc.rimLift;
+  gpu.shading[2] = desc.normalScale, gpu.shading[3] = desc.shadingShiftTextureScale;
+  gpu.misc[0] = desc.outlineWidth, gpu.misc[1] = desc.alphaCutoff;
+  gpu.misc[2] = desc.metallic, gpu.misc[3] = desc.roughness;
+  rgb(gpu.uvAnimation, desc.uvAnimation, desc.giEqualization);
+  gpu.flags[0] = desc.alphaMode;
+  gpu.flags[1] = desc.shading;
+  gpu.flags[2] = desc.outlineMode;
+  for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS; ++i) {
+    if (textures[i]) gpu.flags[3] |= 1u << i;
+    gpu.uv[i * 2][0] = uv[i][0], gpu.uv[i * 2][1] = uv[i][1], gpu.uv[i * 2][2] = uv[i][2];
+    gpu.uv[i * 2 + 1][0] = uv[i][3], gpu.uv[i * 2 + 1][1] = uv[i][4], gpu.uv[i * 2 + 1][2] = uv[i][5];
+  }
+  if (desc.doubleSided) gpu.flags[3] |= kFlagDoubleSided;
 
   const bool blend = desc.alphaMode == VRM_ALPHA_BLEND;
   Material material;
   material.alive = true;
+  material.shader = desc.shader;
   material.blend = blend;
+  material.doubleSided = desc.doubleSided != 0;
+  material.depthWrite = !blend || desc.depthWrite != 0;
   material.renderQueueOffset = desc.renderQueueOffset;
-  material.pipeline = pipelineFor(desc.doubleSided != 0, blend, !blend || desc.depthWrite != 0);
-  std::memcpy(material.initialBaseColor, desc.baseColor, sizeof material.initialBaseColor);
-  std::memcpy(material.initialUv, desc.uvTransform, sizeof material.initialUv);
+  assignPipelines(material, gpu);
+  std::memcpy(material.initialColors[VRM_COLOR_BIND_COLOR], gpu.baseColor, 16);
+  std::memcpy(material.initialColors[VRM_COLOR_BIND_EMISSION], gpu.emissive, 16);
+  std::memcpy(material.initialColors[VRM_COLOR_BIND_SHADE], gpu.shadeColor, 16);
+  std::memcpy(material.initialColors[VRM_COLOR_BIND_MATCAP], gpu.matcapColor, 16);
+  std::memcpy(material.initialColors[VRM_COLOR_BIND_RIM], gpu.rimColor, 16);
+  std::memcpy(material.initialColors[VRM_COLOR_BIND_OUTLINE], gpu.outlineColor, 16);
+  std::memcpy(material.initialUv, uv, sizeof material.initialUv);
 
-  const uint32_t texture = desc.baseColorTexture ? textures_[desc.baseColorTexture - 1].gpuId : whiteTexture_;
-  const uint32_t sampler = desc.sampler ? samplers_[desc.sampler - 1].gpuId : defaultSampler_;
   material.bindGroup = newId();
-  out().emit(Op::CreateBindGroup, material.bindGroup, materialLayout_, 2,
-             0, BindingKind::Texture, texture, 0, 0,
-             1, BindingKind::Sampler, sampler, 0, 0);
-
-  GpuMaterial gpu{};
-  std::memcpy(gpu.baseColor, desc.baseColor, sizeof gpu.baseColor);
-  gpu.uvRow0[0] = desc.uvTransform[0], gpu.uvRow0[1] = desc.uvTransform[1], gpu.uvRow0[2] = desc.uvTransform[2];
-  gpu.uvRow1[0] = desc.uvTransform[3], gpu.uvRow1[1] = desc.uvTransform[4], gpu.uvRow1[2] = desc.uvTransform[5];
-  gpu.alphaCutoff = desc.alphaCutoff;
-  gpu.alphaMode = desc.alphaMode;
+  uint32_t* w = out().begin(Op::CreateBindGroup, 3 + VRM_TEXTURE_SLOTS * 2 * 5);
+  *w++ = material.bindGroup;
+  *w++ = materialLayout_;
+  *w++ = VRM_TEXTURE_SLOTS * 2;
+  for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS; ++i) {
+    *w++ = i, *w++ = BindingKind::Texture;
+    *w++ = textures[i] ? textures_[textures[i] - 1].gpuId : whiteTexture_;
+    *w++ = 0, *w++ = 0;
+  }
+  for (uint32_t i = 0; i < VRM_TEXTURE_SLOTS; ++i) {
+    *w++ = VRM_TEXTURE_SLOTS + i, *w++ = BindingKind::Sampler;
+    *w++ = samplers[i] ? samplers_[samplers[i] - 1].gpuId : defaultSampler_;
+    *w++ = 0, *w++ = 0;
+  }
   materialsDirty_ = true;
 
   // Handle n refers to materials_[n]; the default material is index 0.
@@ -335,6 +464,61 @@ void World::removeMaterial(uint32_t handle) {
   materials_[handle].alive = false;
   freeMaterials_.push_back(handle);
 }
+
+uint32_t World::createShader(const char* hooks, uint32_t length) {
+  if (length > (1u << 20)) return 0;
+  const std::string source = composeShader(hooks, length);
+  void* copy = stage(static_cast<uint32_t>(source.size()));
+  if (!copy) return 0;
+  std::memcpy(copy, source.data(), source.size());
+  const uint32_t id = newId();
+  out().emit(Op::CreateShader, id, CommandStream::ptr(copy), static_cast<uint32_t>(source.size()));
+  shaders_.push_back({id});
+  return static_cast<uint32_t>(shaders_.size() - 1);
+}
+
+bool World::setMaterialShader(uint32_t handle, uint32_t shader) {
+  if (handle >= materials_.size() || !materials_[handle].alive) return false;
+  if (shader >= shaders_.size() || shaders_[shader].gpuId == 0) return false;
+  Material& material = materials_[handle];
+  material.shader = shader;
+  assignPipelines(material, gpuMaterials_[handle]);
+  return true;
+}
+
+void World::setMaterialUser(uint32_t handle, const float* values) {
+  if (handle >= materials_.size() || !materials_[handle].alive) return;
+  std::memcpy(gpuMaterials_[handle].user, values, sizeof gpuMaterials_[handle].user);
+  materialsDirty_ = true;
+}
+
+float* World::colorField(GpuMaterial& gpu, uint32_t type) {
+  switch (type) {
+    case VRM_COLOR_BIND_COLOR: return gpu.baseColor;
+    case VRM_COLOR_BIND_EMISSION: return gpu.emissive;
+    case VRM_COLOR_BIND_SHADE: return gpu.shadeColor;
+    case VRM_COLOR_BIND_MATCAP: return gpu.matcapColor;
+    case VRM_COLOR_BIND_RIM: return gpu.rimColor;
+    default: return gpu.outlineColor;
+  }
+}
+
+void World::setMaterialColor(uint32_t handle, uint32_t type, const float* rgba) {
+  if (handle >= materials_.size() || !materials_[handle].alive || type > VRM_COLOR_BIND_OUTLINE) return;
+  // Only the base colour has a meaningful alpha; the others pack a parameter there.
+  const int n = type == VRM_COLOR_BIND_COLOR ? 4 : 3;
+  std::memcpy(materials_[handle].initialColors[type], rgba, n * sizeof(float));
+  std::memcpy(colorField(gpuMaterials_[handle], type), rgba, n * sizeof(float));
+  materialsDirty_ = true;
+}
+
+void World::setLight(const float* direction, const float* color) {
+  const float len = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
+  if (!(len > 0) || !std::isfinite(len)) return;
+  for (int i = 0; i < 3; ++i) lightDirection_[i] = direction[i] / len, lightColor_[i] = color[i];
+}
+
+void World::setAmbient(const float* color) { std::memcpy(ambient_, color, sizeof ambient_); }
 
 // ---------------------------------------------------------------------------
 // Avatars
@@ -613,6 +797,12 @@ bool World::setMorphWeight(uint32_t handle, uint32_t node, uint32_t index, float
   return false;
 }
 
+uint32_t World::lastOutlineCount() const {
+  uint32_t n = 0;
+  for (const DrawItem& d : drawList_) n += d.outline ? 1 : 0;
+  return n;
+}
+
 float World::morphWeight(uint32_t handle, uint32_t node, uint32_t index) const {
   if (handle == 0 || handle > avatars_.size() || !avatars_[handle - 1]) return 0;
   for (const MorphGroup& group : avatars_[handle - 1]->morphGroups) {
@@ -798,40 +988,56 @@ void World::evaluateExpressions(Avatar& a) {
     for (const MorphBind& bind : e.morphBinds) a.morphGroups[bind.group].final[bind.index] += w * bind.weight;
   }
 
-  // Materials: initial value plus each expression's weighted delta.
+  // Materials: initial value plus each expression's weighted delta. Texture
+  // transform binds move the slots three-vrm moves for MToon (all but the
+  // shading shift and matcap textures), each from its own initial transform.
+  static constexpr uint32_t kUvBindSlots[] = {VRM_TEXTURE_BASE,         VRM_TEXTURE_NORMAL, VRM_TEXTURE_EMISSIVE,
+                                              VRM_TEXTURE_SHADE,        VRM_TEXTURE_RIM,    VRM_TEXTURE_OUTLINE_WIDTH,
+                                              VRM_TEXTURE_UV_ANIMATION_MASK};
   for (uint32_t m : a.boundMaterials) {
     if (!materials_[m].alive) continue;
     const Material& mat = materials_[m];
-    float color[4];
-    std::memcpy(color, mat.initialBaseColor, sizeof color);
-    float scale[2] = {mat.initialUv[0], mat.initialUv[4]};
-    float offset[2] = {mat.initialUv[2], mat.initialUv[5]};
+    float colors[6][4];
+    std::memcpy(colors, mat.initialColors, sizeof colors);
+    float uv[VRM_TEXTURE_SLOTS][6];
+    std::memcpy(uv, mat.initialUv, sizeof uv);
     for (size_t i = 0; i < count; ++i) {
       const float w = a.expressionOutput[i];
       if (w == 0.0f) continue;
       for (const ColorBind& bind : a.expressions[i].colorBinds) {
-        // Only the base colour exists until MToon (milestone M4); the other
-        // bind types are kept and will apply once their properties exist.
-        if (bind.material != m || bind.type != VRM_COLOR_BIND_COLOR) continue;
-        for (int c = 0; c < 4; ++c) color[c] += (bind.value[c] - mat.initialBaseColor[c]) * w;
+        if (bind.material != m) continue;
+        const float* initial = mat.initialColors[bind.type];
+        const int n = bind.type == VRM_COLOR_BIND_COLOR ? 4 : 3;
+        for (int c = 0; c < n; ++c) colors[bind.type][c] += (bind.value[c] - initial[c]) * w;
       }
       for (const UvBind& bind : a.expressions[i].uvBinds) {
         if (bind.material != m) continue;
-        scale[0] += (bind.scale[0] - mat.initialUv[0]) * w;
-        scale[1] += (bind.scale[1] - mat.initialUv[4]) * w;
-        offset[0] += (bind.offset[0] - mat.initialUv[2]) * w;
-        offset[1] += (bind.offset[1] - mat.initialUv[5]) * w;
+        for (uint32_t slot : kUvBindSlots) {
+          const float* initial = mat.initialUv[slot];
+          uv[slot][0] += (bind.scale[0] - initial[0]) * w;
+          uv[slot][4] += (bind.scale[1] - initial[4]) * w;
+          uv[slot][2] += (bind.offset[0] - initial[2]) * w;
+          uv[slot][5] += (bind.offset[1] - initial[5]) * w;
+        }
       }
     }
     GpuMaterial& gpu = gpuMaterials_[m];
-    const float row0[3] = {scale[0], mat.initialUv[1], offset[0]};
-    const float row1[3] = {mat.initialUv[3], scale[1], offset[1]};
-    if (std::memcmp(gpu.baseColor, color, sizeof color) != 0 || std::memcmp(gpu.uvRow0, row0, sizeof row0) != 0 ||
-        std::memcmp(gpu.uvRow1, row1, sizeof row1) != 0) {
-      std::memcpy(gpu.baseColor, color, sizeof color);
-      std::memcpy(gpu.uvRow0, row0, sizeof row0);
-      std::memcpy(gpu.uvRow1, row1, sizeof row1);
-      materialsDirty_ = true;
+    for (uint32_t type = 0; type <= VRM_COLOR_BIND_OUTLINE; ++type) {
+      float* field = colorField(gpu, type);
+      const size_t bytes = (type == VRM_COLOR_BIND_COLOR ? 4 : 3) * sizeof(float);
+      if (std::memcmp(field, colors[type], bytes) != 0) {
+        std::memcpy(field, colors[type], bytes);
+        materialsDirty_ = true;
+      }
+    }
+    for (uint32_t slot : kUvBindSlots) {
+      float* row0 = gpu.uv[slot * 2];
+      float* row1 = gpu.uv[slot * 2 + 1];
+      if (std::memcmp(row0, uv[slot], 12) != 0 || std::memcmp(row1, uv[slot] + 3, 12) != 0) {
+        std::memcpy(row0, uv[slot], 12);
+        std::memcpy(row1, uv[slot] + 3, 12);
+        materialsDirty_ = true;
+      }
     }
   }
 }
@@ -936,17 +1142,27 @@ void World::buildDrawList() {
   drawList_.clear();
   for (const auto& a : avatars_) {
     if (!a) continue;
-    for (const Primitive& prim : a->primitives) drawList_.push_back({a.get(), &prim});
+    for (const Primitive& prim : a->primitives) {
+      drawList_.push_back({a.get(), &prim, false});
+      // MToon outlines draw right after their surface (three-vrm adds them
+      // as a second material group of the same mesh).
+      if (materials_[prim.material].outlinePipeline) drawList_.push_back({a.get(), &prim, true});
+    }
   }
 
   // Opaque and masked first, grouped by pipeline then material to minimise
   // state changes; blended last, by render queue offset, then load order.
-  std::stable_sort(drawList_.begin(), drawList_.end(), [this](const DrawItem& a, const DrawItem& b) {
+  auto pipelineOf = [this](const DrawItem& d) {
+    const Material& m = materials_[d.primitive->material];
+    return d.outline ? m.outlinePipeline : m.pipeline;
+  };
+  std::stable_sort(drawList_.begin(), drawList_.end(), [&](const DrawItem& a, const DrawItem& b) {
     const Material& ma = materials_[a.primitive->material];
     const Material& mb = materials_[b.primitive->material];
     if (ma.blend != mb.blend) return !ma.blend;
     if (ma.blend) return ma.renderQueueOffset < mb.renderQueueOffset;
-    if (ma.pipeline != mb.pipeline) return ma.pipeline < mb.pipeline;
+    const uint32_t pa = pipelineOf(a), pb = pipelineOf(b);
+    if (pa != pb) return pa < pb;
     return a.primitive->material < b.primitive->material;
   });
 
@@ -965,7 +1181,17 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   const float aspect = height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 1.0f;
   const math::Mat4 proj = math::perspective(camera_[6], aspect, camera_[7], camera_[8]);
   const math::Mat4 view = math::lookAt(camera_, camera_ + 3);
-  math::mul(proj.m, view.m, viewProj_);
+  FrameUniform& f = frameUniformData_;
+  math::mul(proj.m, view.m, f.viewProj);
+  std::memcpy(f.view, view.m, sizeof f.view);
+  f.cameraPosition[0] = camera_[0], f.cameraPosition[1] = camera_[1], f.cameraPosition[2] = camera_[2];
+  f.cameraPosition[3] = time_;
+  for (int i = 0; i < 3; ++i) {
+    f.lightDirection[i] = -lightDirection_[i];
+    f.lightColor[i] = lightColor_[i];
+    f.ambient[i] = ambient_[i];
+  }
+  f.lightDirection[3] = proj.m[5];
 
   // CPU side: pose -> node transforms -> expressions -> joint palette -> morphs.
   palette_.resize(size_t(paletteSlots_.highWater()) * 16);
@@ -996,7 +1222,8 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   params_[2] = static_cast<uint32_t>(activeTargets_.size());
   params_[3] = 0;
 
-  cmds_.emit(Op::WriteBuffer, frameUniform_, 0, CommandStream::ptr(viewProj_), kFrameUniformBytes);
+  static_assert(sizeof(FrameUniform) == kFrameUniformBytes);
+  cmds_.emit(Op::WriteBuffer, frameUniform_, 0, CommandStream::ptr(&frameUniformData_), kFrameUniformBytes);
   cmds_.emit(Op::WriteBuffer, paramsUniform_, 0, CommandStream::ptr(params_), kParamsBytes);
   if (!palette_.empty()) {
     cmds_.emit(Op::WriteBuffer, paletteBuffer_.id, 0, CommandStream::ptr(palette_.data()),
@@ -1045,8 +1272,9 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     for (uint32_t i = 0; i < drawList_.size(); ++i) {
       const Primitive& prim = *drawList_[i].primitive;
       const Material& mat = materials_[prim.material];
-      if (mat.pipeline != pipeline) {
-        pipeline = mat.pipeline;
+      const uint32_t wanted = drawList_[i].outline ? mat.outlinePipeline : mat.pipeline;
+      if (wanted != pipeline) {
+        pipeline = wanted;
         cmds_.emit(Op::SetPipeline, pipeline);
       }
       if (prim.material != material) {

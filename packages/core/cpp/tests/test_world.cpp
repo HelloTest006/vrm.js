@@ -433,7 +433,8 @@ void testMorphsAndExpressions() {
   CHECK(near(world.morphWeight(avatar, 0, 1), 0));
   const GpuMaterial& gpu = world.gpuMaterial(material);
   CHECK(near(gpu.baseColor[0], 1) && near(gpu.baseColor[1], 0.5f) && near(gpu.baseColor[3], 1));
-  CHECK(near(gpu.uvRow0[0], 1.5f) && near(gpu.uvRow0[2], 0.25f) && near(gpu.uvRow1[1], 1));
+  CHECK(near(gpu.uv[0][0], 1.5f) && near(gpu.uv[0][2], 0.25f) && near(gpu.uv[1][1], 1));
+  CHECK(near(gpu.uv[VRM_TEXTURE_SHADE * 2][0], 1.5f) && near(gpu.uv[VRM_TEXTURE_MATCAP * 2][0], 1));
 
   // A base weight adds under the expressions.
   CHECK(world.setMorphWeight(avatar, 0, 1, 0.25f));
@@ -451,6 +452,93 @@ void testMorphsAndExpressions() {
   world.frame(0, 100, 100);
   CHECK(countOp(world, Op::ClearBuffer) == 0);
   CHECK(countOp(world, Op::WriteBuffer) == 4);  // frame, params, palette, draws
+}
+
+void testMaterials() {
+  vrmjs::World world;
+  const int32_t parent = -1;
+  const float positions[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+  const float normals[9] = {0, 0, 1, 0, 0, 1, 0, 0, 1};
+
+  // Validation.
+  vrm_material_desc bad = whiteMaterial();
+  bad.shading = 7;
+  CHECK(world.addMaterial(bad) == 0);
+  bad = whiteMaterial();
+  bad.outlineMode = 5;
+  CHECK(world.addMaterial(bad) == 0);
+  bad = whiteMaterial();
+  bad.shader = 3;
+  CHECK(world.addMaterial(bad) == 0);
+  bad = whiteMaterial();
+  bad.textures[VRM_TEXTURE_MATCAP] = 9;
+  CHECK(world.addMaterial(bad) == 0);
+
+  // An outlined MToon material draws twice; a zero width does not outline.
+  vrm_material_desc toon = whiteMaterial();
+  toon.shading = VRM_SHADING_MTOON;
+  toon.outlineMode = VRM_OUTLINE_WORLD;
+  toon.outlineWidth = 0.01f;
+  toon.shadeColor[0] = 0.5f;
+  toon.shadingShift = -0.1f;
+  const uint32_t outlined = world.addMaterial(toon);
+  toon.outlineWidth = 0;
+  const uint32_t plain = world.addMaterial(toon);
+  CHECK(outlined != 0 && plain != 0);
+  // Unset slot transforms default to identity; texture bits follow bindings.
+  const GpuMaterial& g = world.gpuMaterial(outlined);
+  CHECK(near(g.uv[VRM_TEXTURE_SHADE * 2][0], 1) && near(g.uv[VRM_TEXTURE_SHADE * 2 + 1][1], 1));
+  CHECK(g.flags[1] == VRM_SHADING_MTOON && (g.flags[3] & 0x1ffu) == 0);
+  CHECK(near(g.shadeColor[0], 0.5f) && near(g.shadeColor[3], -0.1f));
+
+  vrm_primitive_desc desc{};
+  desc.vertexCount = 3;
+  desc.positions = positions;
+  desc.normals = normals;
+  const uint32_t avatar = world.createAvatar(1, &parent, kIdentityTrs);
+  desc.material = outlined;
+  CHECK(world.addPrimitive(avatar, desc) == 1);
+  desc.material = plain;
+  CHECK(world.addPrimitive(avatar, desc) == 2);
+  world.frame(0, 100, 100);
+  CHECK(world.lastDrawCount() == 3);
+  CHECK(world.lastOutlineCount() == 1);
+  CHECK(countOp(world, Op::DrawIndexed) == 3);
+  // Surface pipelines for both materials are shared; the outline has its own.
+  CHECK(countOp(world, Op::SetPipeline) == 3);  // skin + surface + outline
+
+  // Custom shaders: a hook replaces its default, the rest stay.
+  const char hooks[] = "fn shadingHook(s: Surface, dotNL: f32, shift: f32, toony: f32) -> f32 { return 1.0; }";
+  const std::string composed = vrmjs::composeShader(hooks, sizeof hooks - 1);
+  CHECK(composed.find("return linearstep(-1.0 + toony") == std::string::npos);
+  CHECK(composed.find("fn rimHook(") != std::string::npos);
+  CHECK(composed.find(hooks) != std::string::npos);
+  CHECK(vrmjs::composeShader("fn shadingHookX() {}", 20).find("return linearstep(-1.0 + toony") != std::string::npos);
+  const uint32_t shader = world.createShader(hooks, sizeof hooks - 1);
+  CHECK(shader == 1);
+  CHECK(world.setMaterialShader(plain, shader));
+  CHECK(!world.setMaterialShader(plain, 5));
+  world.frame(0, 100, 100);
+  CHECK(countOp(world, Op::CreateShader) == 1);
+  CHECK(countOp(world, Op::SetPipeline) == 4);
+
+  // Colours: set directly, and blended by expressions from the new value.
+  const float red[4] = {1, 0, 0, 1};
+  world.setMaterialColor(outlined, VRM_COLOR_BIND_OUTLINE, red);
+  CHECK(near(world.gpuMaterial(outlined).outlineColor[0], 1));
+  const uint32_t colorMaterial = outlined;
+  const uint32_t rimType = VRM_COLOR_BIND_RIM;
+  const float green[4] = {0, 1, 0, 0};
+  vrm_expression_desc e{};
+  e.colorBindCount = 1;
+  e.colorBindMaterials = &colorMaterial;
+  e.colorBindTypes = &rimType;
+  e.colorBindValues = green;
+  CHECK(world.addExpression(avatar, e) == 1);
+  world.expressionWeights(avatar)[0] = 0.5f;
+  world.frame(0, 100, 100);
+  CHECK(near(world.gpuMaterial(outlined).rimColor[1], 0.5f));
+  CHECK(near(world.gpuMaterial(outlined).rimColor[3], 0));  // packed parameter untouched
 }
 
 void testRemoval() {
@@ -719,6 +807,7 @@ int main() {
   testBufferGrowth();
   testHumanoid();
   testMorphsAndExpressions();
+  testMaterials();
   testRemoval();
   testSprings();
   if (failures == 0) std::printf("test_world: all checks passed\n");

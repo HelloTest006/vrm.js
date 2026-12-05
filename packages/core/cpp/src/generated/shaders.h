@@ -3,201 +3,395 @@
 
 namespace vrmjs::shaders {
 
-inline constexpr char skinning_wgsl[] = R"wgsl(// Per-frame vertex processing for every avatar in the world.
-//
-//  morph: applies the active morph targets. Each invocation handles one
-//         sparse entry of one active target and adds weight x delta into a
-//         per-vertex accumulator. Deltas are added as fixed-point integers
-//         with atomics, so any number of targets can touch the same vertex
-//         in a single dispatch without racing.
-//  skin:  for every vertex, adds the morph accumulator (if the vertex has
-//         one) to the rest position and normal, applies the 4-joint linear
-//         blend skin, and writes the result to the buffer the render pass
-//         reads as its vertex input.
-
-struct Params {
-  vertexCount: u32,
-  entryTotal: u32,
-  activeCount: u32,
-  _pad: u32,
-};
-
-struct ActiveTarget {
-  entryStart: u32,
-  entryCount: u32,
-  prefix: u32,   // first global entry index of this target in this dispatch
-  weight: f32,
-};
-
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> palette: array<mat4x4f>;
-// 14 words per vertex: position xyz, normal xyz, 4 joint indices,
-// 4 unorm16 weights packed in 2 words, morph slot, padding.
-@group(0) @binding(2) var<storage, read> source: array<u32>;
-@group(0) @binding(3) var<storage, read_write> accum: array<atomic<i32>>;
-// 6 floats per vertex: position xyz, normal xyz.
-@group(0) @binding(4) var<storage, read_write> skinned: array<f32>;
-// 7 words per entry: morph slot (u32), position delta xyz, normal delta xyz.
-@group(0) @binding(5) var<storage, read> entries: array<u32>;
-@group(0) @binding(6) var<storage, read> activeTargets: array<ActiveTarget>;
-
-const SOURCE_STRIDE: u32 = 14u;
-const NO_MORPH: u32 = 0xffffffffu;
-const MORPH_SCALE: f32 = 1048576.0;  // 2^20: ~1 micrometre resolution
-// Invocations per row of a 2D dispatch (65535 workgroups of 64).
-const ROW: u32 = 4194240u;
-
-@compute @workgroup_size(64)
-fn morph(@builtin(global_invocation_id) id: vec3u) {
-  let i = id.x + id.y * ROW;
-  if (i >= params.entryTotal) {
-    return;
-  }
-  // Find the active target this entry belongs to: the last one whose
-  // prefix is <= i.
-  var lo = 0u;
-  var hi = params.activeCount - 1u;
-  while (lo < hi) {
-    let mid = (lo + hi + 1u) / 2u;
-    if (activeTargets[mid].prefix <= i) {
-      lo = mid;
-    } else {
-      hi = mid - 1u;
-    }
-  }
-  let morphTarget = activeTargets[lo];
-  let e = (morphTarget.entryStart + (i - morphTarget.prefix)) * 7u;
-  let slot = entries[e] * 6u;
-  for (var c = 0u; c < 6u; c++) {
-    let delta = bitcast<f32>(entries[e + 1u + c]) * morphTarget.weight;
-    atomicAdd(&accum[slot + c], i32(round(delta * MORPH_SCALE)));
-  }
-}
-
-fn readVec3(base: u32) -> vec3f {
-  return vec3f(bitcast<f32>(source[base]), bitcast<f32>(source[base + 1u]), bitcast<f32>(source[base + 2u]));
-}
-
-fn readAccum(base: u32) -> vec3f {
-  return vec3f(
-    f32(atomicLoad(&accum[base])),
-    f32(atomicLoad(&accum[base + 1u])),
-    f32(atomicLoad(&accum[base + 2u])),
-  ) / MORPH_SCALE;
-}
-
-@compute @workgroup_size(64)
-fn skin(@builtin(global_invocation_id) id: vec3u) {
-  let v = id.x + id.y * ROW;
-  if (v >= params.vertexCount) {
-    return;
-  }
-  let s = v * SOURCE_STRIDE;
-  var position = readVec3(s);
-  var normal = readVec3(s + 3u);
-  let slot = source[s + 12u];
-  if (slot != NO_MORPH) {
-    position += readAccum(slot * 6u);
-    normal += readAccum(slot * 6u + 3u);
-  }
-
-  let joints = vec4u(source[s + 6u], source[s + 7u], source[s + 8u], source[s + 9u]);
-  let w01 = unpack2x16unorm(source[s + 10u]);
-  let w23 = unpack2x16unorm(source[s + 11u]);
-  let m = palette[joints.x] * w01.x + palette[joints.y] * w01.y + palette[joints.z] * w23.x + palette[joints.w] * w23.y;
-
-  let p = m * vec4f(position, 1.0);
-  var n = (m * vec4f(normal, 0.0)).xyz;
-  let len = length(n);
-  n = select(vec3f(0.0, 1.0, 0.0), n / len, len > 1e-12);
-
-  let o = v * 6u;
-  skinned[o] = p.x;
-  skinned[o + 1u] = p.y;
-  skinned[o + 2u] = p.z;
-  skinned[o + 3u] = n.x;
-  skinned[o + 4u] = n.y;
-  skinned[o + 5u] = n.z;
-}
-)wgsl";
-
-inline constexpr char unlit_wgsl[] = R"wgsl(// Unlit material: base colour texture x factor, with glTF alpha modes.
-// Vertices arrive already skinned and morphed (see skinning.wgsl), in world space.
-
+inline constexpr char material_wgsl[] = R"wgsl(override VARIANT: u32 = 0u;
+const PI: f32 = 3.141592653589793;
 struct Frame {
-  viewProj: mat4x4f,
+viewProj: mat4x4f,
+view: mat4x4f,
+cameraPosition: vec4f,
+lightDirection: vec4f,
+lightColor: vec4f,
+ambient: vec4f,
 };
-
 struct Draw {
-  material: u32,
-  _pad0: u32,
-  _pad1: u32,
-  _pad2: u32,
+material: u32,
+_pad0: u32,
+_pad1: u32,
+_pad2: u32,
 };
-
 struct Material {
-  baseColor: vec4f,
-  uvRow0: vec4f,
-  uvRow1: vec4f,
-  alphaCutoff: f32,
-  alphaMode: u32,
-  _pad0: u32,
-  _pad1: u32,
+baseColor: vec4f,
+shadeColor: vec4f,
+rimColor: vec4f,
+matcapColor: vec4f,
+emissive: vec4f,
+outlineColor: vec4f,
+shading: vec4f,
+misc: vec4f,
+uvAnimation: vec4f,
+flags: vec4u,
+uv: array<vec4f, 18>,
+user: array<vec4f, 4>,
 };
-
 const ALPHA_OPAQUE: u32 = 0u;
 const ALPHA_MASK: u32 = 1u;
-
+const SHADING_UNLIT: u32 = 0u;
+const SHADING_MTOON: u32 = 1u;
+const SHADING_STANDARD: u32 = 2u;
+const OUTLINE_SCREEN: u32 = 2u;
+const FLAG_DOUBLE_SIDED: u32 = 0x10000u;
+const SLOT_BASE: u32 = 0u;
+const SLOT_SHADE: u32 = 1u;
+const SLOT_SHADING_SHIFT: u32 = 2u;
+const SLOT_NORMAL: u32 = 3u;
+const SLOT_RIM: u32 = 4u;
+const SLOT_MATCAP: u32 = 5u;
+const SLOT_EMISSIVE: u32 = 6u;
+const SLOT_OUTLINE_WIDTH: u32 = 7u;
+const SLOT_UV_MASK: u32 = 8u;
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> draws: array<Draw>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
-
-@group(1) @binding(0) var baseColorTexture: texture_2d<f32>;
-@group(1) @binding(1) var baseColorSampler: sampler;
-
-struct VertexOut {
-  @builtin(position) position: vec4f,
-  @location(0) uv: vec2f,
-  @location(1) @interpolate(flat) material: u32,
+@group(1) @binding(0) var baseTexture: texture_2d<f32>;
+@group(1) @binding(1) var shadeTexture: texture_2d<f32>;
+@group(1) @binding(2) var shadingShiftTexture: texture_2d<f32>;
+@group(1) @binding(3) var normalTexture: texture_2d<f32>;
+@group(1) @binding(4) var rimTexture: texture_2d<f32>;
+@group(1) @binding(5) var matcapTexture: texture_2d<f32>;
+@group(1) @binding(6) var emissiveTexture: texture_2d<f32>;
+@group(1) @binding(7) var outlineWidthTexture: texture_2d<f32>;
+@group(1) @binding(8) var uvMaskTexture: texture_2d<f32>;
+@group(1) @binding(9) var baseSampler: sampler;
+@group(1) @binding(10) var shadeSampler: sampler;
+@group(1) @binding(11) var shadingShiftSampler: sampler;
+@group(1) @binding(12) var normalSampler: sampler;
+@group(1) @binding(13) var rimSampler: sampler;
+@group(1) @binding(14) var matcapSampler: sampler;
+@group(1) @binding(15) var emissiveSampler: sampler;
+@group(1) @binding(16) var outlineWidthSampler: sampler;
+@group(1) @binding(17) var uvMaskSampler: sampler;
+struct VertexData {
+position: vec3f,
+normal: vec3f,
+uv: vec2f,
+material: u32,
 };
-
+struct Surface {
+uv: vec2f,
+position: vec3f,
+normal: vec3f,
+viewDir: vec3f,
+material: u32,
+outline: bool,
+};
+fn hasTexture(m: Material, slot: u32) -> bool {
+return (m.flags.w & (1u << slot)) != 0u;
+}
+fn slotUv(m: Material, slot: u32, uv: vec2f) -> vec2f {
+let h = vec3f(uv, 1.0);
+return vec2f(dot(m.uv[slot * 2u].xyz, h), dot(m.uv[slot * 2u + 1u].xyz, h));
+}
+fn time() -> f32 {
+return frame.cameraPosition.w;
+}
+fn userParam(s: Surface, index: u32) -> vec4f {
+return materials[s.material].user[index];
+}
+fn linearstep(a: f32, b: f32, t: f32) -> f32 {
+return clamp((t - a) / (b - a), 0.0, 1.0);
+}
+fn linearToSrgb(c: vec3f) -> vec3f {
+let low = c * 12.92;
+let high = 1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055;
+return select(high, low, c <= vec3f(0.0031308));
+}
+//#hook vertexHook
+fn vertexHook(v: VertexData) -> VertexData {
+return v;
+}
+//#end
+//#hook baseColorHook
+fn baseColorHook(s: Surface, color: vec4f) -> vec4f {
+return color;
+}
+//#end
+//#hook shadingHook
+fn shadingHook(s: Surface, dotNL: f32, shift: f32, toony: f32) -> f32 {
+return linearstep(-1.0 + toony, 1.0 - toony, dotNL + shift);
+}
+//#end
+//#hook rimHook
+fn rimHook(s: Surface, rim: vec3f) -> vec3f {
+return rim;
+}
+//#end
+//#hook emissiveHook
+fn emissiveHook(s: Surface, emissive: vec3f) -> vec3f {
+return emissive;
+}
+//#end
+//#hook outlineHook
+fn outlineHook(s: Surface, lit: vec3f) -> vec3f {
+let m = materials[s.material];
+return m.outlineColor.rgb * mix(vec3f(1.0), lit, m.outlineColor.w);
+}
+//#end
+//#hook finalHook
+fn finalHook(s: Surface, color: vec4f) -> vec4f {
+return color;
+}
+//#end
+struct VertexOut {
+@builtin(position) position: vec4f,
+@location(0) worldPosition: vec3f,
+@location(1) normal: vec3f,
+@location(2) uv: vec2f,
+@location(3) @interpolate(flat) material: u32,
+};
 @vertex
 fn vs(
-  @location(0) position: vec3f,
-  @location(1) normal: vec3f,
-  @location(2) uv: vec2f,
-  @builtin(instance_index) drawIndex: u32,
+@location(0) position: vec3f,
+@location(1) normal: vec3f,
+@location(2) uv: vec2f,
+@builtin(instance_index) drawIndex: u32,
 ) -> VertexOut {
-  let materialIndex = draws[drawIndex].material;
-  let material = materials[materialIndex];
-  let uvh = vec3f(uv, 1.0);
-
-  var out: VertexOut;
-  out.position = frame.viewProj * vec4f(position, 1.0);
-  out.uv = vec2f(dot(material.uvRow0.xyz, uvh), dot(material.uvRow1.xyz, uvh));
-  out.material = materialIndex;
-  return out;
+let materialIndex = draws[drawIndex].material;
+let v = vertexHook(VertexData(position, normal, uv, materialIndex));
+var out: VertexOut;
+out.worldPosition = v.position;
+out.normal = v.normal;
+out.uv = v.uv;
+out.material = materialIndex;
+if (VARIANT == 1u) {
+let m = materials[materialIndex];
+var offset = m.misc.x * normalize(v.normal);
+let widthUv = slotUv(m, SLOT_OUTLINE_WIDTH, v.uv);
+offset *= textureSampleLevel(outlineWidthTexture, outlineWidthSampler, widthUv, 0.0).g;
+if (m.flags.z == OUTLINE_SCREEN) {
+let viewZ = -(frame.view * vec4f(v.position, 1.0)).z;
+offset *= viewZ / frame.lightDirection.w;
 }
-
-fn linearToSrgb(c: vec3f) -> vec3f {
-  let low = c * 12.92;
-  let high = 1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055;
-  return select(high, low, c <= vec3f(0.0031308));
+out.position = frame.viewProj * vec4f(v.position + offset, 1.0);
+out.position.z += 5e-7 * out.position.w;
+} else {
+out.position = frame.viewProj * vec4f(v.position, 1.0);
 }
-
+return out;
+}
+fn tangentFrame(position: vec3f, n: vec3f, uv: vec2f) -> mat3x3f {
+let q0 = dpdx(position);
+let q1 = -dpdy(position);
+let st0 = dpdx(uv);
+let st1 = -dpdy(uv);
+let q1perp = cross(q1, n);
+let q0perp = cross(n, q0);
+let t = q1perp * st0.x + q0perp * st1.x;
+let b = q1perp * st0.y + q0perp * st1.y;
+let det = max(dot(t, t), dot(b, b));
+let scale = select(inverseSqrt(det), 0.0, det == 0.0);
+return mat3x3f(t * scale, b * scale, n);
+}
+fn fresnelSchlick(f0: vec3f, f90: f32, dotVH: f32) -> vec3f {
+let fresnel = exp2((-5.55473 * dotVH - 6.98316) * dotVH);
+return f0 * (1.0 - fresnel) + f90 * fresnel;
+}
+fn shadeStandard(m: Material, base: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32) -> vec3f {
+let metallic = m.misc.z;
+let roughness = clamp(max(m.misc.w, 0.045) + geometryRoughness, 0.045, 1.0);
+let diffuse = base * (1.0 - metallic);
+let f0 = mix(vec3f(0.04), base, metallic);
+let l = frame.lightDirection.xyz;
+let h = normalize(l + v);
+let dotNL = clamp(dot(n, l), 0.0, 1.0);
+let dotNV = clamp(dot(n, v), 0.0, 1.0);
+let dotNH = clamp(dot(n, h), 0.0, 1.0);
+let dotVH = clamp(dot(v, h), 0.0, 1.0);
+let alpha = roughness * roughness;
+let a2 = alpha * alpha;
+let f = fresnelSchlick(f0, 1.0, dotVH);
+let gv = dotNL * sqrt(a2 + (1.0 - a2) * dotNV * dotNV);
+let gl = dotNV * sqrt(a2 + (1.0 - a2) * dotNL * dotNL);
+let visibility = 0.5 / max(gv + gl, 1e-6);
+let denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
+let distribution = a2 / (PI * denom * denom);
+let irradiance = dotNL * frame.lightColor.rgb;
+let direct = irradiance * (f * (visibility * distribution) + diffuse / PI * (1.0 - f));
+return direct + frame.ambient.rgb * diffuse / PI;
+}
 @fragment
-fn fs(in: VertexOut) -> @location(0) vec4f {
-  let material = materials[in.material];
-  var color = textureSample(baseColorTexture, baseColorSampler, in.uv) * material.baseColor;
-  if (material.alphaMode == ALPHA_MASK) {
-    if (color.a < material.alphaCutoff) {
-      discard;
-    }
-    color.a = 1.0;
-  } else if (material.alphaMode == ALPHA_OPAQUE) {
-    color.a = 1.0;
-  }
-  return vec4f(linearToSrgb(clamp(color.rgb, vec3f(0.0), vec3f(1.0))), color.a);
+fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4f {
+let m = materials[in.material];
+let outline = VARIANT == 1u;
+let t = time();
+var uv = in.uv;
+var mask = 1.0;
+let maskSample = textureSample(uvMaskTexture, uvMaskSampler, slotUv(m, SLOT_UV_MASK, uv)).b;
+if (hasTexture(m, SLOT_UV_MASK)) {
+mask = maskSample;
+}
+let phase = m.uvAnimation.z * t * mask;
+let c = cos(phase);
+let s = sin(phase);
+uv = mat2x2f(c, -s, s, c) * (uv - 0.5) + 0.5;
+uv += m.uvAnimation.xy * t * mask;
+let baseSample = textureSample(baseTexture, baseSampler, slotUv(m, SLOT_BASE, uv));
+let shadeSample = textureSample(shadeTexture, shadeSampler, slotUv(m, SLOT_SHADE, uv)).rgb;
+let shiftSample = textureSample(shadingShiftTexture, shadingShiftSampler, slotUv(m, SLOT_SHADING_SHIFT, uv)).r;
+let normalUv = slotUv(m, SLOT_NORMAL, uv);
+let normalSample = textureSample(normalTexture, normalSampler, normalUv).xyz;
+let rimSample = textureSample(rimTexture, rimSampler, slotUv(m, SLOT_RIM, uv)).rgb;
+let emissiveSample = textureSample(emissiveTexture, emissiveSampler, slotUv(m, SLOT_EMISSIVE, uv)).rgb;
+let geometric = normalize(in.normal);
+var n = geometric;
+let doubleSided = (m.flags.w & FLAG_DOUBLE_SIDED) != 0u && !outline;
+let faceDirection = select(-1.0, 1.0, frontFacing || !doubleSided);
+n *= faceDirection;
+var tbn = tangentFrame(in.worldPosition, select(n, -n, outline), normalUv);
+tbn[0] *= faceDirection;
+tbn[1] *= faceDirection;
+let dxy = max(abs(dpdx(n)), abs(dpdy(n)));
+let geometryRoughness = max(max(dxy.x, dxy.y), dxy.z);
+if (hasTexture(m, SLOT_NORMAL)) {
+var mapN = normalSample * 2.0 - 1.0;
+mapN = vec3f(mapN.xy * vec2f(m.shading.z, -m.shading.z), mapN.z);
+n = normalize(tbn * mapN);
+}
+let viewDir = normalize(frame.cameraPosition.xyz - in.worldPosition);
+let viewNormal = (frame.view * vec4f(n, 0.0)).xyz;
+let viewView = (frame.view * vec4f(viewDir, 0.0)).xyz;
+let mx = normalize(vec3f(viewView.z, 0.0, -viewView.x));
+let my = cross(viewView, mx);
+let sphereUv = 0.5 + 0.5 * vec2f(dot(mx, viewNormal), -dot(my, viewNormal));
+let matcapSample = textureSample(matcapTexture, matcapSampler, slotUv(m, SLOT_MATCAP, sphereUv)).rgb;
+let surface = Surface(uv, in.worldPosition, n, viewDir, in.material, outline);
+var base = baseColorHook(surface, m.baseColor * baseSample);
+if (m.flags.x == ALPHA_MASK && base.a < m.misc.y) {
+discard;
+}
+if (m.flags.x != 2u) {
+base.a = 1.0;
+}
+var color: vec3f;
+let model = m.flags.y;
+if (model == SHADING_MTOON) {
+let shadeColor = m.shadeColor.rgb * shadeSample;
+let shiftScale = select(0.0, m.shading.w, hasTexture(m, SLOT_SHADING_SHIFT));
+let shift = m.shadeColor.w + shiftSample * shiftScale;
+let l = frame.lightDirection.xyz;
+let dotNL = clamp(dot(n, l), -1.0, 1.0);
+let shading = shadingHook(surface, dotNL, shift, m.shading.x);
+let lightColor = frame.lightColor.rgb;
+let ambient = frame.ambient.rgb;
+color = lightColor * mix(shadeColor, base.rgb, shading) / PI + ambient * base.rgb / PI;
+let rimLight = (lightColor + ambient) / PI;
+let rimMix = mix(vec3f(1.0), rimLight, m.rimColor.w);
+var rim = m.rimColor.rgb * pow(clamp(1.0 - dot(viewDir, n) + m.shading.y, 0.0, 1.0), m.matcapColor.w);
+if (hasTexture(m, SLOT_MATCAP)) {
+rim += m.matcapColor.rgb * matcapSample;
+}
+rim *= rimSample;
+color += rimMix * rimHook(surface, rim);
+color += emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample);
+if (outline) {
+color = outlineHook(surface, color);
+}
+} else if (model == SHADING_STANDARD) {
+color = shadeStandard(m, base.rgb, n, viewDir, geometryRoughness);
+color += emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample);
+} else {
+color = base.rgb;
+}
+let result = finalHook(surface, vec4f(color, base.a));
+return vec4f(linearToSrgb(clamp(result.rgb, vec3f(0.0), vec3f(1.0))), result.a);
+}
+)wgsl";
+
+inline constexpr char skinning_wgsl[] = R"wgsl(struct Params {
+vertexCount: u32,
+entryTotal: u32,
+activeCount: u32,
+_pad: u32,
+};
+struct ActiveTarget {
+entryStart: u32,
+entryCount: u32,
+prefix: u32,
+weight: f32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> palette: array<mat4x4f>;
+@group(0) @binding(2) var<storage, read> source: array<u32>;
+@group(0) @binding(3) var<storage, read_write> accum: array<atomic<i32>>;
+@group(0) @binding(4) var<storage, read_write> skinned: array<f32>;
+@group(0) @binding(5) var<storage, read> entries: array<u32>;
+@group(0) @binding(6) var<storage, read> activeTargets: array<ActiveTarget>;
+const SOURCE_STRIDE: u32 = 14u;
+const NO_MORPH: u32 = 0xffffffffu;
+const MORPH_SCALE: f32 = 1048576.0;
+const ROW: u32 = 4194240u;
+@compute @workgroup_size(64)
+fn morph(@builtin(global_invocation_id) id: vec3u) {
+let i = id.x + id.y * ROW;
+if (i >= params.entryTotal) {
+return;
+}
+var lo = 0u;
+var hi = params.activeCount - 1u;
+while (lo < hi) {
+let mid = (lo + hi + 1u) / 2u;
+if (activeTargets[mid].prefix <= i) {
+lo = mid;
+} else {
+hi = mid - 1u;
+}
+}
+let morphTarget = activeTargets[lo];
+let e = (morphTarget.entryStart + (i - morphTarget.prefix)) * 7u;
+let slot = entries[e] * 6u;
+for (var c = 0u; c < 6u; c++) {
+let delta = bitcast<f32>(entries[e + 1u + c]) * morphTarget.weight;
+atomicAdd(&accum[slot + c], i32(round(delta * MORPH_SCALE)));
+}
+}
+fn readVec3(base: u32) -> vec3f {
+return vec3f(bitcast<f32>(source[base]), bitcast<f32>(source[base + 1u]), bitcast<f32>(source[base + 2u]));
+}
+fn readAccum(base: u32) -> vec3f {
+return vec3f(
+f32(atomicLoad(&accum[base])),
+f32(atomicLoad(&accum[base + 1u])),
+f32(atomicLoad(&accum[base + 2u])),
+) / MORPH_SCALE;
+}
+@compute @workgroup_size(64)
+fn skin(@builtin(global_invocation_id) id: vec3u) {
+let v = id.x + id.y * ROW;
+if (v >= params.vertexCount) {
+return;
+}
+let s = v * SOURCE_STRIDE;
+var position = readVec3(s);
+var normal = readVec3(s + 3u);
+let slot = source[s + 12u];
+if (slot != NO_MORPH) {
+position += readAccum(slot * 6u);
+normal += readAccum(slot * 6u + 3u);
+}
+let joints = vec4u(source[s + 6u], source[s + 7u], source[s + 8u], source[s + 9u]);
+let w01 = unpack2x16unorm(source[s + 10u]);
+let w23 = unpack2x16unorm(source[s + 11u]);
+let m = palette[joints.x] * w01.x + palette[joints.y] * w01.y + palette[joints.z] * w23.x + palette[joints.w] * w23.y;
+let p = m * vec4f(position, 1.0);
+var n = (m * vec4f(normal, 0.0)).xyz;
+let len = length(n);
+n = select(vec3f(0.0, 1.0, 0.0), n / len, len > 1e-12);
+let o = v * 6u;
+skinned[o] = p.x;
+skinned[o + 1u] = p.y;
+skinned[o + 2u] = p.z;
+skinned[o + 3u] = n.x;
+skinned[o + 4u] = n.y;
+skinned[o + 5u] = n.z;
 }
 )wgsl";
 

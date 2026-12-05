@@ -1,6 +1,12 @@
 import {
   AlphaMode,
   ColorBindType,
+  MaterialColor,
+  OutlineMode,
+  Shading,
+  TextureSlot,
+  type MaterialDesc,
+  type TextureBinding,
   ColliderShape,
   SPRING_PARAM_FLOATS,
   SpringParam,
@@ -18,7 +24,9 @@ import {
   type HumanBoneName,
   type MaterialColorType,
   type ModelData,
+  type ModelMaterial,
   type ModelSampler,
+  type TextureRef,
   type VrmMeta,
 } from '@vrmjs/loader';
 import type { Engine } from './engine.ts';
@@ -29,6 +37,14 @@ export interface VRMLoadOptions {
   engine: Engine;
   /** Aborts the fetch and decoding. */
   signal?: AbortSignal;
+  /** Draw every material unlit (base colour x texture), ignoring MToon and lights. */
+  unlit?: boolean;
+}
+
+/** A custom shader created by `Engine.createShader`. */
+export interface Shader {
+  /** @internal Core shader handle. */
+  readonly handle: number;
 }
 
 const FILTER = { nearest: protocol.FilterMode.Nearest, linear: protocol.FilterMode.Linear } as const;
@@ -312,6 +328,43 @@ export class VRMSpringBones {
 }
 
 /** A loaded avatar in an engine's world. */
+/** The avatar's materials, in file order. */
+export class VRMMaterials {
+  readonly names: readonly string[];
+  readonly #world: World;
+  readonly #handles: readonly number[];
+
+  /** @internal */
+  constructor(world: World, names: readonly string[], handles: readonly number[]) {
+    this.#world = world;
+    this.names = names;
+    this.#handles = handles;
+  }
+
+  #select(material?: number | string): number[] {
+    if (material === undefined) return [...this.#handles];
+    const index = typeof material === 'number' ? material : this.names.indexOf(material);
+    const handle = this.#handles[index];
+    if (handle === undefined) throw new Error(`VRM.js: no material ${JSON.stringify(material)}`);
+    return [handle];
+  }
+
+  /** Switches to a custom shader (null for the built-in one); all materials when none is named. */
+  setShader(shader: Shader | null, material?: number | string): void {
+    for (const h of this.#select(material)) this.#world.setMaterialShader(h, shader?.handle ?? 0);
+  }
+
+  /** Sets the 16 floats a custom shader reads as `materials[s.material].user`. */
+  setUser(values: ArrayLike<number>, material?: number | string): void {
+    for (const h of this.#select(material)) this.#world.setMaterialUser(h, values);
+  }
+
+  /** Sets a colour (linear RGB(A)); expressions blend from it. */
+  setColor(type: keyof typeof MaterialColor, rgba: readonly number[], material?: number | string): void {
+    for (const h of this.#select(material)) this.#world.setMaterialColor(h, MaterialColor[type], rgba);
+  }
+}
+
 export class VRM {
   readonly engine: Engine;
   /** VRM metadata, or null when the file is plain glTF. */
@@ -320,6 +373,7 @@ export class VRM {
   readonly humanoid: VRMHumanoid | null;
   readonly expressions: VRMExpressions;
   readonly springs: VRMSpringBones;
+  readonly materials: VRMMaterials;
   readonly nodeNames: readonly string[];
   /** Load-time notes about skipped or approximated content. */
   readonly warnings: readonly string[];
@@ -339,6 +393,7 @@ export class VRM {
     this.warnings = model.warnings;
     const { world } = engine;
     const memory = engine.core.memory;
+    this.materials = new VRMMaterials(world, model.materials.map((m) => m.name), uploaded.materials);
     this.#nodeTrs = new CoreView(memory, () => world.nodeTrs(this.handle));
     this.humanoid = model.vrm
       ? new VRMHumanoid(model.vrm.humanBones, this.nodeNames, new CoreView(memory, () => world.pose(this.handle)))
@@ -368,7 +423,7 @@ export class VRM {
     const { engine, signal } = options;
     const bytes = await readSource(source, signal);
     const model = loadModel(bytes);
-    const uploaded = await upload(engine.world, engine.backend, model, signal);
+    const uploaded = await upload(engine.world, engine.backend, model, options.unlit === true, signal);
     return new VRM(engine, model, uploaded);
   }
 
@@ -426,15 +481,43 @@ interface Uploaded {
   samplers: number[];
 }
 
-/** Creates the model's GPU resources and avatar in the world. */
-async function upload(world: World, backend: GpuBackend, model: ModelData, signal?: AbortSignal): Promise<Uploaded> {
-  // Only images that some material samples are decoded; the rest (thumbnails,
-  // MToon extras until M4) cost nothing.
-  const usedTextures = new Set<number>();
-  for (const material of model.materials) {
-    if (material.baseColorTexture) usedTextures.add(material.baseColorTexture.texture);
+/** The texture slots of a material, in core slot order, with whether each holds colour (sRGB) data. */
+function textureSlots(m: ModelMaterial, unlit: boolean): Array<[TextureSlot, TextureRef | null, boolean]> {
+  const t = m.mtoon;
+  const slots: Array<[TextureSlot, TextureRef | null, boolean]> = [[TextureSlot.Base, m.baseColorTexture, true]];
+  if (unlit || m.shading === 'unlit') return slots;
+  slots.push([TextureSlot.Normal, m.normalTexture, false], [TextureSlot.Emissive, m.emissiveTexture, true]);
+  if (t) {
+    // Colour spaces as three-vrm assigns them (it treats the shading shift
+    // texture as colour data too).
+    slots.push(
+      [TextureSlot.Shade, t.shadeMultiplyTexture, true],
+      [TextureSlot.ShadingShift, t.shadingShiftTexture, true],
+      [TextureSlot.Rim, t.rimMultiplyTexture, true],
+      [TextureSlot.Matcap, t.matcapTexture, true],
+      [TextureSlot.OutlineWidth, t.outlineWidthMultiplyTexture, false],
+      [TextureSlot.UvAnimationMask, t.uvAnimationMaskTexture, false],
+    );
   }
-  const usedImages = new Set([...usedTextures].map((t) => model.textures[t]!.image));
+  return slots;
+}
+
+const OUTLINE_MODE = { none: OutlineMode.None, worldCoordinates: OutlineMode.World, screenCoordinates: OutlineMode.Screen } as const;
+const SHADING = { unlit: Shading.Unlit, mtoon: Shading.MToon, standard: Shading.Standard } as const;
+
+/** Creates the model's GPU resources and avatar in the world. */
+async function upload(world: World, backend: GpuBackend, model: ModelData, unlit: boolean, signal?: AbortSignal): Promise<Uploaded> {
+  // Only images that some material samples are decoded (not thumbnails),
+  // once per colour space they are sampled in.
+  const wanted = new Map<string, { image: number; srgb: boolean }>();
+  for (const material of model.materials) {
+    for (const [, ref, srgb] of textureSlots(material, unlit)) {
+      if (!ref) continue;
+      const image = model.textures[ref.texture]!.image;
+      wanted.set(`${image}/${srgb}`, { image, srgb });
+    }
+  }
+  const usedImages = new Set([...wanted.values()].map((w) => w.image));
   const bitmaps = new Map<number, ImageBitmap>();
   await Promise.all(
     [...usedImages].map(async (index) => {
@@ -448,14 +531,13 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, signa
   });
   signal?.throwIfAborted();
 
-  // Base colour images are sRGB with a full mip chain.
-  const imageTextures = new Map<number, number>();
-  for (const [index, bitmap] of bitmaps) {
+  // Every texture gets a full mip chain; colour data is sRGB-encoded.
+  const imageTextures = new Map<string, number>();
+  for (const [key, { image, srgb }] of wanted) {
+    const bitmap = bitmaps.get(image)!;
     const slot = backend.registerImage(bitmap);
-    imageTextures.set(
-      index,
-      world.addImageTexture(slot, bitmap.width, bitmap.height, protocol.TextureFormat.Rgba8UnormSrgb, protocol.TextureFlags.GenerateMips),
-    );
+    const format = srgb ? protocol.TextureFormat.Rgba8UnormSrgb : protocol.TextureFormat.Rgba8Unorm;
+    imageTextures.set(key, world.addImageTexture(slot, bitmap.width, bitmap.height, format, protocol.TextureFlags.GenerateMips));
   }
 
   const samplers = new Map<string, number>();
@@ -468,20 +550,59 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, signa
     }
     return handle;
   };
+  const bind = (ref: TextureRef, srgb: boolean): TextureBinding => {
+    const texture = model.textures[ref.texture]!;
+    return { texture: imageTextures.get(`${texture.image}/${srgb}`)!, sampler: samplerFor(texture.sampler), uvTransform: ref.uvTransform };
+  };
 
   const materials = model.materials.map((m) => {
-    const texture = m.baseColorTexture ? model.textures[m.baseColorTexture.texture]! : null;
-    return world.addMaterial({
+    const desc: MaterialDesc = {
       baseColor: m.baseColor,
-      uvTransform: m.baseColorTexture?.uvTransform,
       alphaMode: ALPHA[m.alphaMode],
       alphaCutoff: m.alphaCutoff,
       doubleSided: m.doubleSided,
       depthWrite: m.depthWrite,
-      baseColorTexture: texture ? imageTextures.get(texture.image) : 0,
-      sampler: texture ? samplerFor(texture.sampler) : 0,
       renderQueueOffset: m.renderQueueOffset,
-    });
+      shading: unlit ? Shading.Unlit : SHADING[m.shading],
+      emissive: m.emissive,
+      emissiveStrength: m.emissiveStrength,
+      normalScale: m.normalTexture?.scale ?? 1,
+      metallic: m.metallic,
+      roughness: m.roughness,
+      textures: {},
+    };
+    for (const [slot, ref, srgb] of textureSlots(m, unlit)) {
+      if (!ref) continue;
+      const binding = bind(ref, srgb);
+      if (slot === TextureSlot.Base) {
+        desc.baseColorTexture = binding.texture;
+        desc.sampler = binding.sampler;
+        desc.uvTransform = binding.uvTransform;
+      } else {
+        desc.textures![slot] = binding;
+      }
+    }
+    const t = m.mtoon;
+    if (t) {
+      desc.mtoon = {
+        shadeColor: t.shadeColor,
+        shadingShift: t.shadingShift,
+        shadingToony: t.shadingToony,
+        shadingShiftTextureScale: t.shadingShiftTexture?.scale ?? 1,
+        giEqualization: t.giEqualization,
+        rimColor: t.rimColor,
+        rimLightingMix: t.rimLightingMix,
+        rimFresnelPower: t.rimFresnelPower,
+        rimLift: t.rimLift,
+        matcapColor: t.matcapColor,
+        outlineMode: OUTLINE_MODE[t.outlineWidthMode],
+        outlineWidth: t.outlineWidth,
+        outlineColor: t.outlineColor,
+        outlineLightingMix: t.outlineLightingMix,
+        uvAnimation: t.uvAnimation,
+      };
+    }
+    return world.addMaterial(desc);
   });
 
   const parents = new Int32Array(model.nodes.length);

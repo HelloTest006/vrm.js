@@ -17,6 +17,17 @@ const picker = document.querySelector<HTMLSelectElement>('#model')!;
 const animate = document.querySelector<HTMLInputElement>('#animate')!;
 const wind = document.querySelector<HTMLInputElement>('#wind')!;
 const expressionPicker = document.querySelector<HTMLSelectElement>('#expression')!;
+const lightAngle = document.querySelector<HTMLInputElement>('#light')!;
+const ambientLevel = document.querySelector<HTMLInputElement>('#ambient')!;
+
+/** Key light circling the avatar at 40 degrees elevation; ambient up to pi (as three.js AmbientLight intensity). */
+function applyLights(engine: Engine): void {
+  const yaw = (Number(lightAngle.value) * Math.PI) / 180;
+  const elevation = (40 * Math.PI) / 180;
+  const c = Math.cos(elevation);
+  engine.light.direction = [-Math.sin(yaw) * c, -Math.sin(elevation), -Math.cos(yaw) * c];
+  engine.ambient.intensity = (Number(ambientLevel.value) / 100) * Math.PI;
+}
 const params = new URLSearchParams(location.search);
 
 // ---- Orbit camera ----
@@ -123,6 +134,9 @@ async function load(engine: Engine, source: VRMSource): Promise<VRM> {
 try {
   const engine = await Engine.create(canvas);
   window.engine = engine;
+  applyLights(engine);
+  lightAngle.addEventListener('input', () => applyLights(engine));
+  ambientLevel.addEventListener('input', () => applyLights(engine));
   engine.onFrame = idle;
   applyOrbit(engine);
   installOrbitControls(engine);

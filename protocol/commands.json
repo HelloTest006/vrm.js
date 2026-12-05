@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "notes": [
     "The core writes one command stream per frame as 32-bit words in WASM memory.",
     "Word 0 of each command is: opcode (low 16 bits) | total word count including the header (high 16 bits).",
@@ -7,7 +7,8 @@
     "Fields marked f32 hold IEEE-754 bit patterns; read them through a Float32Array on the same bytes.",
     "A command with 'repeat' is followed by a count field (the last fixed field) and that many groups of the repeated fields.",
     "Ids are allocated by the core from one counter shared by every resource kind; 0 is never a valid id.",
-    "Commands run strictly in stream order: a WriteBuffer after a CopyBuffer sees the copy's result."
+    "Commands run strictly in stream order: a WriteBuffer after a CopyBuffer sees the copy's result.",
+    "CreatePipeline's variant is passed to the shader as the pipeline-overridable constant VARIANT when non-zero."
   ],
   "commands": [
     {
@@ -73,6 +74,7 @@
         "topology",
         "cullMode",
         "flags",
+        "variant",
         "stride0",
         "stride1",
         "attrCount"

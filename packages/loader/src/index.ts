@@ -6,14 +6,22 @@ export {
   type ModelNode,
   type ModelSkin,
   type ModelPrimitive,
-  type ModelMaterial,
   type ModelTexture,
   type ModelSampler,
   type ModelImage,
-  type ModelAlphaMode,
   type FilterMode,
   type AddressMode,
 } from './model.ts';
+export {
+  readMaterial,
+  uvTransform,
+  type ModelMaterial,
+  type ModelAlphaMode,
+  type ModelShading,
+  type MToonInfo,
+  type OutlineWidthMode,
+  type TextureRef,
+} from './materials.ts';
 export { decompose } from './matrix.ts';
 export {
   readSpringBone,

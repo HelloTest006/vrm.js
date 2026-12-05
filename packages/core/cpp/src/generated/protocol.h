@@ -4,7 +4,7 @@
 
 namespace vrmjs::protocol {
 
-inline constexpr uint32_t kVersion = 3;
+inline constexpr uint32_t kVersion = 4;
 
 namespace Op {
 enum : uint32_t {

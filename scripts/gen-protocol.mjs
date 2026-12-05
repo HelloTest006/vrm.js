@@ -57,12 +57,27 @@ export function generate() {
   const shaderDir = join(root, 'packages/core/cpp/src/shaders');
   let sh = `${BANNER}#pragma once\n\nnamespace vrmjs::shaders {\n\n`;
   for (const file of readdirSync(shaderDir).filter((f) => f.endsWith('.wgsl')).sort()) {
-    const src = readFileSync(join(shaderDir, file), 'utf8').replace(/\r\n/g, '\n');
+    const src = minifyWgsl(readFileSync(join(shaderDir, file), 'utf8'));
     if (src.includes(')wgsl"')) throw new Error(`${file}: contains the raw-string terminator`);
     sh += `inline constexpr char ${basename(file, '.wgsl')}_wgsl[] = R"wgsl(${src})wgsl";\n\n`;
   }
   sh += `}  // namespace vrmjs::shaders\n`;
   write(join(root, 'packages/core/cpp/src/generated/shaders.h'), sh);
+}
+
+/**
+ * Drops comments, indentation and blank lines: the shaders ship inside the
+ * WASM binary. "//#" lines (hook markers, see material.wgsl) are kept. WGSL
+ * has no string literals, so "//" always starts a comment.
+ */
+function minifyWgsl(source) {
+  const lines = source.replace(/\r\n/g, '\n').split('\n').map((line) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('//#')) return trimmed;
+    const comment = trimmed.indexOf('//');
+    return (comment >= 0 ? trimmed.slice(0, comment) : trimmed).trimEnd();
+  });
+  return `${lines.filter((line) => line.length > 0).join('\n')}\n`;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

@@ -19,6 +19,11 @@
 // frames before rendering, and three-vrm also runs
 // springBoneManager.update(dt). Both settle the springs against the first
 // frame's pose (VRM.js does this on its first frame; three-vrm via reset()).
+//
+// With `lighting`, nothing is swapped: three-vrm renders its own MToon
+// materials (outlines included) and plain glTF materials as
+// MeshStandardMaterial, under the same directional and ambient light that
+// VRM.js gets. Without it, VRM.js loads with `unlit: true`.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, type VRM as ThreeVRM, type VRMHumanBoneName } from '@pixiv/three-vrm';
@@ -45,8 +50,18 @@ export interface SpringRun {
   dt: number;
 }
 
+export interface Lighting {
+  /** Travel direction of the directional light. */
+  direction: [number, number, number];
+  color: [number, number, number];
+  intensity: number;
+  ambient: number;
+}
+
 export interface CompareOptions {
   model: string;
+  /** Lit rendering (MToon and standard materials) instead of unlit. */
+  lighting?: Lighting;
   width: number;
   height: number;
   camera: CompareCamera;
@@ -93,6 +108,7 @@ declare global {
   interface Window {
     __compare?: (options: CompareOptions) => Promise<CompareResult>;
     __springTrace?: (options: CompareOptions) => Promise<Array<{ frame: number; maxDeg: number; node: string }>>;
+    __shaderCheck?: (model: string) => Promise<ShaderCheck>;
   }
 }
 
@@ -132,7 +148,12 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
   const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
   engine.background = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, 1];
   engine.camera = { ...options.camera, near: NEAR, far: FAR };
-  const vrm = await VRM.load(options.model, { engine });
+  const lit = options.lighting;
+  if (lit) {
+    engine.light = { direction: lit.direction, color: lit.color, intensity: lit.intensity };
+    engine.ambient = { color: [1, 1, 1], intensity: lit.ambient };
+  }
+  const vrm = await VRM.load(options.model, { engine, unlit: !lit });
   const device = (engine.backend as unknown as { device: GPUDevice }).device;
   const apply = (pose: PoseSpec): void => {
     for (const [bone, [x, y, z]] of Object.entries(pose.bones ?? {})) vrm.humanoid!.setEuler(bone as HumanBoneName, x, y, z);
@@ -175,10 +196,17 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
   // the same sRGB value.
   scene.background = new THREE.Color().setRGB(BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, THREE.SRGBColorSpace);
   const loader = new GLTFLoader();
-  const useVrm = options.pose !== undefined || options.springs !== undefined;
+  const lit = options.lighting;
+  const useVrm = options.pose !== undefined || options.springs !== undefined || lit !== undefined;
   if (useVrm) loader.register((parser) => new VRMLoaderPlugin(parser));
   const gltf = await loader.loadAsync(options.model);
-  if (useVrm) {
+  if (lit) {
+    const light = new THREE.DirectionalLight(new THREE.Color().setRGB(...lit.color, THREE.LinearSRGBColorSpace), lit.intensity);
+    light.position.set(-lit.direction[0], -lit.direction[1], -lit.direction[2]);
+    scene.add(light, light.target);
+    scene.add(new THREE.AmbientLight(0xffffff, lit.ambient));
+  }
+  if (useVrm && (options.pose || options.springs)) {
     const vrm = gltf.userData.vrm as ThreeVRM;
     const restHips = vrm.humanoid.getNormalizedBoneNode('hips')!.position.clone();
     if (options.springs) {
@@ -195,10 +223,13 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
       applyThreePose(vrm, options.pose!, restHips);
     }
   }
+  // MToon uploads texture transforms (and expression texture binds) to its
+  // uniforms only in update().
+  for (const material of (gltf.userData.vrmMToonMaterials ?? []) as Array<{ update(delta: number): void }>) material.update(0);
   gltf.scene.traverse((object) => {
     object.frustumCulled = false;
     const mesh = object as THREE.Mesh;
-    if (!mesh.isMesh) return;
+    if (!mesh.isMesh || lit) return;
     const toUnlit = (source: THREE.Material): THREE.Material => {
       const m = source as THREE.MeshStandardMaterial;
       // three-vrm's MToon outline pass has no counterpart yet (M4).
@@ -343,5 +374,79 @@ async function springTrace(options: CompareOptions): Promise<Array<{ frame: numb
   return out;
 }
 
+export interface ShaderCheck {
+  /** Covered pixels with the built-in shader. */
+  covered: number;
+  /** Fraction of covered pixels that came out exactly the user colour with a finalHook override. */
+  userColorFraction: number;
+  /** Fraction of covered pixels that changed when the shading ramp was forced to fully lit. */
+  shadingChangedFraction: number;
+  /** Covered pixels after switching back to the built-in shader that match the first render. */
+  restoredFraction: number;
+}
+
+/**
+ * Custom shader hooks end to end: a finalHook that outputs a per-material
+ * user colour, a shadingHook that removes the toon shade, then the built-in
+ * shader again. Also compiles a broken shader, whose error must reach the
+ * console (the caller checks for it).
+ */
+async function shaderCheck(model: string): Promise<ShaderCheck> {
+  const canvas = document.querySelector<HTMLCanvasElement>('#ours')!;
+  sizeCanvas(canvas, 320, 480);
+  const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
+  engine.background = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, 1];
+  engine.camera = { position: [0, 0.85, 3.4], target: [0, 0.8, 0], fov: 30, near: NEAR, far: FAR };
+  engine.light = { direction: [-0.8, -0.3, 0.2], color: [1, 1, 1], intensity: Math.PI };
+  const vrm = await VRM.load(model, { engine });
+  const device = (engine.backend as unknown as { device: GPUDevice }).device;
+  const render = async (): Promise<Uint8ClampedArray> => {
+    engine.renderFrame(0);
+    const pixels = pixelsOf(canvas);
+    await device.queue.onSubmittedWorkDone();
+    return pixels;
+  };
+  await render();
+  const base = await render();
+  const mask = coverage(base);
+  const covered = mask.reduce((n, v) => n + v, 0);
+  const fraction = (pixels: Uint8ClampedArray, test: (i: number) => boolean): number => {
+    let n = 0;
+    for (let i = 0; i < mask.length; i++) if (mask[i] && test(i)) n++;
+    return covered ? n / covered : 0;
+  };
+
+  const flat = engine.createShader(/* wgsl */ `
+    fn finalHook(s: Surface, color: vec4f) -> vec4f {
+      return vec4f(userParam(s, 0u).rgb, 1.0);
+    }`);
+  vrm.materials.setShader(flat);
+  vrm.materials.setUser([1, 0, 0, 0]);
+  await render();
+  const red = await render();
+  const userColorFraction = fraction(red, (i) => red[i * 4] === 255 && red[i * 4 + 1] === 0 && red[i * 4 + 2] === 0);
+
+  const lit = engine.createShader(/* wgsl */ `
+    fn shadingHook(s: Surface, dotNL: f32, shift: f32, toony: f32) -> f32 { return 1.0; }`);
+  vrm.materials.setShader(lit);
+  await render();
+  const bright = await render();
+  const changed = (a: Uint8ClampedArray, b: Uint8ClampedArray, i: number): boolean =>
+    Math.max(Math.abs(a[i * 4]! - b[i * 4]!), Math.abs(a[i * 4 + 1]! - b[i * 4 + 1]!), Math.abs(a[i * 4 + 2]! - b[i * 4 + 2]!)) > 2;
+  const shadingChangedFraction = fraction(bright, (i) => changed(bright, base, i));
+
+  vrm.materials.setShader(null);
+  await render();
+  const restored = await render();
+  const restoredFraction = fraction(restored, (i) => !changed(restored, base, i));
+
+  engine.createShader('fn finalHook(s: Surface, color: vec4f) -> vec4f { return color.rgb; }');
+  await render();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  engine.dispose();
+  return { covered, userColorFraction, shadingChangedFraction, restoredFraction };
+}
+
 window.__compare = compare;
+window.__shaderCheck = shaderCheck;
 window.__springTrace = springTrace;

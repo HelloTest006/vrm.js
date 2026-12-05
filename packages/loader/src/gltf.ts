@@ -68,14 +68,51 @@ export interface GltfMaterial {
   pbrMetallicRoughness?: {
     baseColorFactor?: number[];
     baseColorTexture?: GltfTextureInfo;
+    metallicFactor?: number;
+    roughnessFactor?: number;
   };
+  normalTexture?: GltfTextureInfo & { scale?: number };
+  emissiveTexture?: GltfTextureInfo;
+  emissiveFactor?: number[];
   alphaMode?: 'OPAQUE' | 'MASK' | 'BLEND';
   alphaCutoff?: number;
   doubleSided?: boolean;
   extensions?: {
-    VRMC_materials_mtoon?: { transparentWithZWrite?: boolean; renderQueueOffsetNumber?: number };
+    VRMC_materials_mtoon?: GltfMToon;
+    KHR_materials_unlit?: object;
+    KHR_materials_emissive_strength?: { emissiveStrength?: number };
+    VRMC_materials_hdr_emissiveMultiplier?: { emissiveMultiplier?: number };
     [name: string]: unknown;
   };
+}
+
+/** VRMC_materials_mtoon 1.0. */
+export interface GltfMToon {
+  specVersion?: string;
+  transparentWithZWrite?: boolean;
+  renderQueueOffsetNumber?: number;
+  shadeColorFactor?: number[];
+  shadeMultiplyTexture?: GltfTextureInfo;
+  shadingShiftFactor?: number;
+  shadingShiftTexture?: GltfTextureInfo & { scale?: number };
+  shadingToonyFactor?: number;
+  giEqualizationFactor?: number;
+  matcapFactor?: number[];
+  matcapTexture?: GltfTextureInfo;
+  parametricRimColorFactor?: number[];
+  rimMultiplyTexture?: GltfTextureInfo;
+  rimLightingMixFactor?: number;
+  parametricRimFresnelPowerFactor?: number;
+  parametricRimLiftFactor?: number;
+  outlineWidthMode?: 'none' | 'worldCoordinates' | 'screenCoordinates';
+  outlineWidthFactor?: number;
+  outlineWidthMultiplyTexture?: GltfTextureInfo;
+  outlineColorFactor?: number[];
+  outlineLightingMixFactor?: number;
+  uvAnimationMaskTexture?: GltfTextureInfo;
+  uvAnimationScrollXSpeedFactor?: number;
+  uvAnimationScrollYSpeedFactor?: number;
+  uvAnimationRotationSpeedFactor?: number;
 }
 
 export interface GltfTexture {

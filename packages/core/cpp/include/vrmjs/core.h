@@ -90,9 +90,38 @@ typedef struct vrm_spring_desc {
   int32_t center;               // node whose space the simulation runs in, or -1 for world space
 } vrm_spring_desc;
 
+enum {
+  VRM_SHADING_UNLIT = 0,     // base colour x texture
+  VRM_SHADING_MTOON = 1,     // VRMC_materials_mtoon 1.0
+  VRM_SHADING_STANDARD = 2,  // glTF metallic-roughness (direct light + ambient)
+};
+
+enum {
+  VRM_OUTLINE_NONE = 0,
+  VRM_OUTLINE_WORLD = 1,   // width in world units
+  VRM_OUTLINE_SCREEN = 2,  // width relative to the screen height
+};
+
+// Texture slots of a material.
+enum {
+  VRM_TEXTURE_BASE = 0,
+  VRM_TEXTURE_SHADE = 1,           // MToon shadeMultiplyTexture
+  VRM_TEXTURE_SHADING_SHIFT = 2,   // MToon shadingShiftTexture (red)
+  VRM_TEXTURE_NORMAL = 3,
+  VRM_TEXTURE_RIM = 4,             // MToon rimMultiplyTexture
+  VRM_TEXTURE_MATCAP = 5,
+  VRM_TEXTURE_EMISSIVE = 6,
+  VRM_TEXTURE_OUTLINE_WIDTH = 7,   // MToon outlineWidthMultiplyTexture (green)
+  VRM_TEXTURE_UV_ANIMATION_MASK = 8,  // blue
+  VRM_TEXTURE_SLOTS = 9,
+};
+
+// Floats of free per-material data that custom shaders read as `user`.
+#define VRM_MATERIAL_USER_FLOATS 16
+
 typedef struct vrm_material_desc {
   float baseColor[4];      // linear RGBA multiplier
-  float uvTransform[6];    // 2x3 affine, row-major: u' = r0 . (u, v, 1), v' = r1 . (u, v, 1)
+  float uvTransform[6];    // base texture: 2x3 affine, row-major: u' = r0 . (u, v, 1), v' = r1 . (u, v, 1)
   float alphaCutoff;       // VRM_ALPHA_MASK only
   uint32_t alphaMode;      // VRM_ALPHA_*
   uint32_t doubleSided;    // 0 or 1
@@ -100,6 +129,36 @@ typedef struct vrm_material_desc {
   uint32_t baseColorTexture;  // texture handle, or 0 for white
   uint32_t sampler;           // sampler handle, or 0 for the default
   int32_t renderQueueOffset;  // ordering among blended materials
+  uint32_t shading;           // VRM_SHADING_*
+  uint32_t shader;            // custom shader handle, or 0 for the built-in one
+  // Other texture slots (VRM_TEXTURE_SHADE onwards; index 0 is unused, the
+  // base texture is above): texture handle (0 = none), sampler handle
+  // (0 = default) and UV transform (an all-zero transform means identity).
+  uint32_t textures[VRM_TEXTURE_SLOTS];
+  uint32_t samplers[VRM_TEXTURE_SLOTS];
+  float uvTransforms[VRM_TEXTURE_SLOTS * 6];
+  // MToon (VRMC_materials_mtoon names), and the glTF emissive.
+  float shadeColor[3];
+  float shadingShift;
+  float shadingToony;
+  float shadingShiftTextureScale;
+  float giEqualization;
+  float rimColor[3];       // parametricRimColorFactor
+  float rimLightingMix;
+  float rimFresnelPower;
+  float rimLift;
+  float matcapColor[3];    // matcapFactor
+  float emissive[3];       // emissiveFactor
+  float emissiveStrength;
+  float normalScale;
+  float outlineColor[3];
+  float outlineLightingMix;
+  float outlineWidth;
+  uint32_t outlineMode;    // VRM_OUTLINE_*
+  float uvAnimation[3];    // scroll x, scroll y (UV / s), rotation (rad / s)
+  // VRM_SHADING_STANDARD.
+  float metallic;
+  float roughness;
 } vrm_material_desc;
 
 typedef struct vrm_primitive_desc {
@@ -164,6 +223,25 @@ VRM_API uint32_t vrm_world_add_material(vrm_world* world, const vrm_material_des
 VRM_API void vrm_world_remove_texture(vrm_world* world, uint32_t texture);
 VRM_API void vrm_world_remove_sampler(vrm_world* world, uint32_t sampler);
 VRM_API void vrm_world_remove_material(vrm_world* world, uint32_t material);
+
+// Custom shaders: WGSL that defines one or more hook functions of the
+// built-in material shader (see shaders/material.wgsl); the rest keep their
+// defaults. Returns a shader handle, or 0 on invalid input. Compile errors
+// surface asynchronously on the host.
+VRM_API uint32_t vrm_world_create_shader(vrm_world* world, const char* hooks, uint32_t length);
+// Switches a material to a custom shader (0 = built-in). Returns 0 on failure.
+VRM_API uint32_t vrm_world_set_material_shader(vrm_world* world, uint32_t material, uint32_t shader);
+// Sets the VRM_MATERIAL_USER_FLOATS floats a custom shader reads as `user`.
+VRM_API void vrm_world_set_material_user(vrm_world* world, uint32_t material, const float* values);
+// Sets a material colour (VRM_COLOR_BIND_* selects which; RGBA, alpha used
+// for VRM_COLOR_BIND_COLOR only). Expressions blend from this value.
+VRM_API void vrm_world_set_material_color(vrm_world* world, uint32_t material, uint32_t type, const float* rgba);
+
+// Lighting: one directional light and an ambient term, as three.js
+// DirectionalLight and AmbientLight (colour already multiplied by
+// intensity). `direction` is the way the light travels.
+VRM_API void vrm_world_set_light(vrm_world* world, const float* direction3, const float* color3);
+VRM_API void vrm_world_set_ambient(vrm_world* world, const float* color3);
 
 // An avatar is a node hierarchy plus the skins and primitives attached to it.
 // `parents` holds -1 for roots; `trs` holds 10 floats per node:

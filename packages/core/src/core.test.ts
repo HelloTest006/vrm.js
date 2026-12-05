@@ -7,6 +7,9 @@ import {
   ExpressionGroup,
   ExpressionOverride,
   HUMAN_BONE_COUNT,
+  OutlineMode,
+  Shading,
+  TextureSlot,
   POSE_FLOATS,
   SPRING_PARAM_FLOATS,
   SpringParam,
@@ -81,6 +84,52 @@ describe('core wasm', () => {
     const src = new TextDecoder().decode(bytes);
     expect(src).toContain('fn vs(');
     expect(src).toContain('fn fs(');
+    world.destroy();
+  });
+
+  it('composes custom shaders and draws MToon outlines as a pipeline variant', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    const texture = world.addPixelTexture(new Uint8Array([255, 255, 255, 255]), 1, 1, 1, 0);
+    const material = world.addMaterial({
+      baseColor: [1, 1, 1, 1],
+      alphaMode: AlphaMode.Opaque,
+      doubleSided: false,
+      shading: Shading.MToon,
+      textures: { [TextureSlot.Matcap]: { texture } },
+      mtoon: { outlineMode: OutlineMode.World, outlineWidth: 0.002, shadeColor: [0.5, 0.5, 0.5] },
+    });
+    const hooks = 'fn rimHook(s: Surface, rim: vec3f) -> vec3f { return vec3f(0.0); }';
+    const shader = world.createShader(hooks);
+    world.setMaterialShader(material, shader);
+    world.setMaterialUser(material, [1, 2, 3, 4]);
+    world.setLight([0, -1, 0], [2, 2, 2]);
+    world.setAmbient([0.1, 0.1, 0.1]);
+    const avatar = world.createAvatar(new Int32Array([-1]), new Float32Array(IDENTITY_TRS));
+    world.addPrimitive(avatar, { node: 0, skin: 0, material, positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]) });
+    world.frame(0, 400, 400);
+
+    const words = world.commands();
+    const cmds = decode(words);
+    const sources = cmds
+      .filter((c) => c.op === Op.CreateShader)
+      .map((c) => new TextDecoder().decode(new Uint8Array(core.memory.buffer, words[c.at + 2]!, words[c.at + 3]!)));
+    expect(sources).toHaveLength(3); // material, skinning, custom
+    const custom = sources[2]!;
+    expect(custom.endsWith(hooks)).toBe(true);
+    expect(custom.match(/fn rimHook\(/g)).toHaveLength(1);
+    expect(custom).toContain('fn shadingHook(');
+    // Surface and outline pipelines, first for the built-in shader (made by
+    // addMaterial), then for the custom one; outlines are variant 1 with
+    // front faces culled.
+    const pipelines = cmds.filter((c) => c.op === Op.CreatePipeline);
+    expect(pipelines.map((c) => words[c.at + 7])).toEqual([0, 1, 0, 1]);
+    const outline = pipelines[3]!;
+    expect(words[outline.at + 5]).toBe(2); // CullMode.Front
+    const shaderIds = cmds.filter((c) => c.op === Op.CreateShader).map((c) => words[c.at + 1]);
+    expect(words[outline.at + 2]).toBe(shaderIds[2]);
+    expect(count(cmds, Op.DrawIndexed)).toBe(2);
+    expect(() => world.createShader('x'.repeat(2 << 20))).toThrow();
     world.destroy();
   });
 

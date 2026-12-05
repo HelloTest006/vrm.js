@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "arena.h"
@@ -31,16 +32,22 @@ struct MorphEntry {
 };
 static_assert(sizeof(MorphEntry) == 28);
 
-// Material record as the render shader reads it (64 bytes).
+// Material record as the material shader reads it (see material.wgsl).
 struct GpuMaterial {
   float baseColor[4];
-  float uvRow0[4];
-  float uvRow1[4];
-  float alphaCutoff;
-  uint32_t alphaMode;
-  uint32_t pad[2];
+  float shadeColor[4];    // rgb, shading shift
+  float rimColor[4];      // rgb, rim lighting mix
+  float matcapColor[4];   // rgb, rim fresnel power
+  float emissive[4];      // rgb, emissive strength
+  float outlineColor[4];  // rgb, outline lighting mix
+  float shading[4];       // toony, rim lift, normal scale, shading shift texture scale
+  float misc[4];          // outline width, alpha cutoff, metallic, roughness
+  float uvAnimation[4];   // scroll x, scroll y, rotation, GI equalization
+  uint32_t flags[4];      // alpha mode, shading model, outline mode, texture bits | kFlagDoubleSided
+  float uv[VRM_TEXTURE_SLOTS * 2][4];
+  float user[VRM_MATERIAL_USER_FLOATS];
 };
-static_assert(sizeof(GpuMaterial) == 64);
+static_assert(sizeof(GpuMaterial) == 512);
 
 struct GpuDraw {
   uint32_t material;
@@ -55,6 +62,9 @@ struct GpuActiveTarget {
   float weight;
 };
 static_assert(sizeof(GpuActiveTarget) == 16);
+
+// The material shader with user hook functions spliced in (see material.wgsl).
+std::string composeShader(const char* hooks, uint32_t length);
 
 // A GPU buffer whose contents are addressed by an arena's element indices.
 struct ArenaBuffer {
@@ -83,6 +93,12 @@ class World {
   void removeTexture(uint32_t handle);
   void removeSampler(uint32_t handle);
   void removeMaterial(uint32_t handle);
+  uint32_t createShader(const char* hooks, uint32_t length);
+  bool setMaterialShader(uint32_t material, uint32_t shader);
+  void setMaterialUser(uint32_t material, const float* values);
+  void setMaterialColor(uint32_t material, uint32_t type, const float* rgba);
+  void setLight(const float* direction, const float* color);
+  void setAmbient(const float* color);
 
   uint32_t createAvatar(uint32_t nodeCount, const int32_t* parents, const float* trs);
   void destroyAvatar(uint32_t avatar);
@@ -114,6 +130,7 @@ class World {
 
   // Introspection for tests.
   uint32_t lastDrawCount() const { return static_cast<uint32_t>(drawList_.size()); }
+  uint32_t lastOutlineCount() const;
   uint32_t lastActiveTargetCount() const { return static_cast<uint32_t>(activeTargets_.size()); }
   const std::vector<float>& palette() const { return palette_; }
   const math::Mat4& nodeWorld(uint32_t avatar, uint32_t node) const { return avatars_[avatar - 1]->worldMatrices[node]; }
@@ -130,12 +147,19 @@ class World {
   };
   struct Material {
     bool alive = false;
-    uint32_t pipeline = 0;   // GPU id
-    uint32_t bindGroup = 0;  // GPU id of the group-1 bind group
+    uint32_t shader = 0;            // custom shader handle, 0 = built-in
+    uint32_t pipeline = 0;          // GPU id
+    uint32_t outlinePipeline = 0;   // GPU id, 0 when the material has no outline
+    uint32_t bindGroup = 0;         // GPU id of the group-1 bind group
     bool blend = false;
+    bool doubleSided = false;
+    bool depthWrite = true;
     int32_t renderQueueOffset = 0;
-    float initialBaseColor[4] = {};
-    float initialUv[6] = {};
+    float initialColors[6][4] = {};             // per VRM_COLOR_BIND_*
+    float initialUv[VRM_TEXTURE_SLOTS][6] = {};
+  };
+  struct Shader {
+    uint32_t gpuId = 0;
   };
   struct Skin {
     std::vector<uint32_t> jointNodes;
@@ -215,6 +239,7 @@ class World {
   struct DrawItem {
     const Avatar* avatar;
     const Primitive* primitive;
+    bool outline;
   };
 
   Avatar* avatar(uint32_t handle);
@@ -223,7 +248,9 @@ class World {
   void* stage(uint32_t bytes);
   void releaseStaging();
   void createSharedResources();
-  uint32_t pipelineFor(bool doubleSided, bool blend, bool depthWrite);
+  uint32_t pipelineFor(uint32_t shader, bool doubleSided, bool blend, bool depthWrite, bool outline);
+  void assignPipelines(Material& material, const GpuMaterial& gpu);
+  static float* colorField(GpuMaterial& gpu, uint32_t type);
   bool allocate(RangeAllocator& arena, std::vector<ArenaBuffer*> buffers, uint32_t count, Range& out);
   void growArena(RangeAllocator& arena, std::vector<ArenaBuffer*> buffers, uint32_t capacity);
   bool ensureCapacity(ArenaBuffer& buffer, uint32_t& capacityBytes, uint32_t bytes);
@@ -245,7 +272,7 @@ class World {
   uint32_t nextId_ = 1;
 
   // Shared GPU resources.
-  uint32_t renderShader_ = 0;
+  std::vector<Shader> shaders_;  // [0] is the built-in material shader
   uint32_t skinShader_ = 0;
   uint32_t frameLayout_ = 0;
   uint32_t materialLayout_ = 0;
@@ -259,7 +286,7 @@ class World {
   uint32_t frameBindGroup_ = 0;
   uint32_t computeBindGroup_ = 0;
   bool bindGroupsDirty_ = true;
-  uint32_t pipelines_[8] = {};
+  std::vector<std::pair<uint64_t, uint32_t>> pipelines_;  // (key, GPU id); a handful per world
   uint32_t whiteTexture_ = 0;
   uint32_t defaultSampler_ = 0;
 
@@ -303,13 +330,24 @@ class World {
   std::vector<GpuActiveTarget> activeTargets_;
   std::vector<Range> accumToClear_;
   uint32_t entryTotal_ = 0;
-  alignas(16) float viewProj_[16] = {};
+  struct FrameUniform {
+    float viewProj[16];
+    float view[16];
+    float cameraPosition[4];  // xyz, time
+    float lightDirection[4];  // towards the light, projection[1][1]
+    float lightColor[4];
+    float ambient[4];
+  };
+  alignas(16) FrameUniform frameUniformData_ = {};
   alignas(16) uint32_t params_[4] = {};
 
   float camera_[9] = {0.0f, 1.0f, 3.0f, 0.0f, 1.0f, 0.0f, 0.5236f, 0.1f, 100.0f};
   float clear_[4] = {0.07f, 0.08f, 0.11f, 1.0f};
   float springForce_[3] = {0, 0, 0};
   float springMaxStep_ = 0;
+  float lightDirection_[3] = {-0.57735027f, -0.57735027f, -0.57735027f};  // travel direction
+  float lightColor_[3] = {3.14159265f, 3.14159265f, 3.14159265f};
+  float ambient_[3] = {0, 0, 0};
   float time_ = 0.0f;
 };
 

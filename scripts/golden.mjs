@@ -10,6 +10,8 @@ import { launchBrowser, watchErrors } from './lib/browser.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const headed = process.argv.includes('--headed');
+// --only <substring>: run just the views whose name contains it.
+const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
 const outDir = join(root, 'build/golden');
 
 const MODELS = ['VRM1_Constraint_Twist_Sample.vrm', 'Seed-san.vrm'];
@@ -57,6 +59,16 @@ const SPRING_VIEWS = {
   'springs-posed': { ...VIEWS.full, pose: POSE, springs: { frames: 90, dt: 1 / 60 } },
 };
 
+// MToon against three-vrm's own materials and outlines, under one
+// directional light from the front right and a dim ambient light.
+const LIGHTING = { direction: [-0.6, -0.5, -0.62], color: [1, 1, 1], intensity: Math.PI, ambient: 0.6 };
+const LIT_VIEWS = {
+  lit: { ...VIEWS.full, lighting: LIGHTING },
+  'lit-face': { ...VIEWS.face, lighting: LIGHTING },
+  'lit-back': { ...VIEWS.back, lighting: LIGHTING },
+  'lit-emote-posed': { ...VIEWS.face, pose: { ...POSE, expressions: EXPRESSIONS }, lighting: LIGHTING },
+};
+
 // On the reference machine both renderers agree to the pixel (IoU >= 0.9999,
 // mean colour diff < 0.01). The margins allow for rasterization and
 // filtering differences between GPU vendors, not for real regressions.
@@ -81,7 +93,8 @@ console.log(`browser: ${channel} ${browser.version()}${headed ? '' : ' (headless
 let failed = false;
 try {
   for (const model of MODELS) {
-    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS })) {
+    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS, ...LIT_VIEWS })) {
+      if (only && !view.includes(only)) continue;
       // A fresh page per comparison, so each starts from a clean GPU device.
       const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
       const errors = watchErrors(page);
@@ -112,6 +125,33 @@ try {
       for (const error of errors) console.log(`  console: ${error}`);
       for (const warning of result.warnings) console.log(`  warning: ${warning}`);
     }
+  }
+  if (!only || 'shader'.includes(only)) {
+    // Custom shader hooks (see shaderCheck in bench/src/compare.ts).
+    const model = MODELS[0];
+    const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
+    const errors = watchErrors(page);
+    await page.goto(`http://localhost:${port}/compare.html`);
+    await page.waitForFunction(() => typeof window.__shaderCheck === 'function');
+    const r = await page.evaluate((m) => window.__shaderCheck(m), `/models/${model}`);
+    await page.close();
+    // The broken hook shows up twice: our compile report, and the device's
+    // uncaptured validation error.
+    const shaderErrors = errors.filter((e) => e.includes('VRM.js: shader error') || e.includes('parsing WGSL'));
+    const reported = errors.find((e) => e.includes('VRM.js: shader error at hook line 1:'));
+    const checks = [
+      [`finalHook + user params: ${(r.userColorFraction * 100).toFixed(2)}% of pixels are the user colour (>= 99%)`, r.userColorFraction >= 0.99],
+      [`shadingHook changes ${(r.shadingChangedFraction * 100).toFixed(1)}% of pixels (>= 10%)`, r.shadingChangedFraction >= 0.1],
+      [`built-in shader restored: ${(r.restoredFraction * 100).toFixed(2)}% identical (>= 99.9%)`, r.restoredFraction >= 0.999],
+      ['a broken hook reports a compile error at its own line', reported !== undefined],
+      ['no other console errors', errors.length === shaderErrors.length],
+    ];
+    console.log(`${model} / custom shaders   (${r.covered} px)`);
+    for (const [name, ok] of checks) {
+      console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}`);
+      if (!ok) failed = true;
+    }
+    for (const error of errors) if (!shaderErrors.includes(error)) console.log(`  console: ${error}`);
   }
 } finally {
   await browser.close();

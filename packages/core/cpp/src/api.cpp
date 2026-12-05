@@ -59,6 +59,31 @@ void vrm_world_remove_sampler(vrm_world* world, uint32_t sampler) { world->impl.
 
 void vrm_world_remove_material(vrm_world* world, uint32_t material) { world->impl.removeMaterial(material); }
 
+uint32_t vrm_world_create_shader(vrm_world* world, const char* hooks, uint32_t length) {
+  if (!hooks && length) return 0;
+  return world->impl.createShader(hooks, length);
+}
+
+uint32_t vrm_world_set_material_shader(vrm_world* world, uint32_t material, uint32_t shader) {
+  return world->impl.setMaterialShader(material, shader) ? 1 : 0;
+}
+
+void vrm_world_set_material_user(vrm_world* world, uint32_t material, const float* values) {
+  if (values) world->impl.setMaterialUser(material, values);
+}
+
+void vrm_world_set_material_color(vrm_world* world, uint32_t material, uint32_t type, const float* rgba) {
+  if (rgba) world->impl.setMaterialColor(material, type, rgba);
+}
+
+void vrm_world_set_light(vrm_world* world, const float* direction3, const float* color3) {
+  if (direction3 && color3) world->impl.setLight(direction3, color3);
+}
+
+void vrm_world_set_ambient(vrm_world* world, const float* color3) {
+  if (color3) world->impl.setAmbient(color3);
+}
+
 uint32_t vrm_avatar_create(vrm_world* world, uint32_t nodeCount, const int32_t* parents, const float* trs) {
   return world->impl.createAvatar(nodeCount, parents, trs);
 }

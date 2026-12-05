@@ -1,6 +1,16 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { decompose, isGlb, loadModel, parseGlb, readAccessor, readAccessorFloat, readSpringBone, type Gltf } from './index.ts';
+import {
+  decompose,
+  isGlb,
+  loadModel,
+  parseGlb,
+  readAccessor,
+  readAccessorFloat,
+  readMaterial,
+  readSpringBone,
+  type Gltf,
+} from './index.ts';
 
 /** Packs a glTF document and binary chunk into a GLB. */
 function makeGlb(json: object, bin: Uint8Array): Uint8Array {
@@ -153,6 +163,69 @@ describe('spring bones', () => {
     expect(hair.colliderGroups).toEqual([0]);
     expect(hair.joints[0]).toEqual({ node: 1, hitRadius: 0, stiffness: 2, gravityPower: 0, gravityDir: [0, -1, 0], dragForce: 0.5 });
     expect(warnings).toHaveLength(4); // missing node, group ref, missing group, short spring
+  });
+});
+
+describe('materials', () => {
+  it('reads MToon with schema defaults, three-vrm render order and texture transforms', () => {
+    const warnings: string[] = [];
+    const m = readMaterial(
+      {
+        name: 'skin',
+        pbrMetallicRoughness: { baseColorFactor: [1, 0.5, 0.5, 1], baseColorTexture: { index: 0 } },
+        normalTexture: { index: 1, scale: 0.5 },
+        emissiveFactor: [1, 0, 0],
+        alphaMode: 'BLEND',
+        extensions: {
+          KHR_materials_emissive_strength: { emissiveStrength: 2 },
+          VRMC_materials_mtoon: {
+            specVersion: '1.0',
+            shadeColorFactor: [0.5, 0.4, 0.3],
+            shadingShiftTexture: { index: 1, scale: 0.25 },
+            matcapTexture: { index: 0, extensions: { KHR_texture_transform: { offset: [0.5, 0], scale: [2, 2] } } },
+            outlineWidthMode: 'screenCoordinates',
+            outlineWidthFactor: 0.01,
+            renderQueueOffsetNumber: 3,
+            uvAnimationRotationSpeedFactor: 1.5,
+          },
+        },
+      },
+      2,
+      warnings,
+    );
+    expect(warnings).toEqual([]);
+    expect(m.shading).toBe('mtoon');
+    expect(m.emissive).toEqual([1, 0, 0]);
+    expect(m.emissiveStrength).toBe(2);
+    expect(m.normalTexture).toMatchObject({ texture: 1, scale: 0.5 });
+    // Blended without transparentWithZWrite: three-vrm's render order 19 + offset.
+    expect(m.renderQueueOffset).toBe(22);
+    expect(m.depthWrite).toBe(false);
+    const t = m.mtoon!;
+    expect(t.shadeColor).toEqual([0.5, 0.4, 0.3]);
+    expect(t.shadingToony).toBe(0.9);
+    expect(t.giEqualization).toBe(0.9);
+    expect(t.rimFresnelPower).toBe(5);
+    expect(t.rimLightingMix).toBe(1);
+    expect(t.matcapColor).toEqual([1, 1, 1]);
+    expect(t.shadingShiftTexture).toMatchObject({ texture: 1, scale: 0.25 });
+    expect(t.matcapTexture!.uvTransform).toEqual([2, 0, 0.5, -0, 2, 0]);
+    expect(t.outlineWidthMode).toBe('screenCoordinates');
+    expect(t.uvAnimation).toEqual([0, 0, 1.5]);
+  });
+
+  it('classifies unlit and standard materials and reports bad references', () => {
+    const warnings: string[] = [];
+    const unlit = readMaterial({ extensions: { KHR_materials_unlit: {} }, normalTexture: { index: 0 } }, 1, warnings);
+    expect(unlit.shading).toBe('unlit');
+    expect(unlit.normalTexture).toBeNull();
+    const standard = readMaterial({ pbrMetallicRoughness: { metallicFactor: 0.2, baseColorTexture: { index: 4 } } }, 1, warnings);
+    expect(standard).toMatchObject({ shading: 'standard', metallic: 0.2, roughness: 1, renderQueueOffset: 0, baseColorTexture: null });
+    const future = readMaterial({ name: 'f', extensions: { VRMC_materials_mtoon: { specVersion: '2.0' } } }, 1, warnings);
+    expect(future.shading).toBe('standard');
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain('missing texture 4');
+    expect(warnings[1]).toContain('specVersion "2.0"');
   });
 });
 
