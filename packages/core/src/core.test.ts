@@ -72,8 +72,8 @@ describe('core wasm', () => {
 
     world.frame(1 / 60, 800, 600);
     const first = decode(world.commands());
-    expect(count(first, Op.CreateShader)).toBe(3); // material, skinning, palette
-    expect(count(first, Op.CreatePipelineLayout)).toBe(4); // main, shadow caster, compute, palette
+    expect(count(first, Op.CreateShader)).toBe(4); // material, sky, skinning, palette
+    expect(count(first, Op.CreatePipelineLayout)).toBe(5); // main, shadow caster, sky, compute, palette
     expect(count(first, Op.CreateComputePipeline)).toBe(3); // morph, skin, palette
     expect(count(first, Op.BeginPass)).toBe(1);
 
@@ -124,8 +124,8 @@ describe('core wasm', () => {
     const sources = cmds
       .filter((c) => c.op === Op.CreateShader)
       .map((c) => new TextDecoder().decode(new Uint8Array(core.memory.buffer, words[c.at + 2]!, words[c.at + 3]!)));
-    expect(sources).toHaveLength(4); // material, skinning, palette, custom
-    const custom = sources[3]!;
+    expect(sources).toHaveLength(5); // material, sky, skinning, palette, custom
+    const custom = sources[4]!;
     expect(custom.endsWith(hooks)).toBe(true);
     expect(custom.match(/fn rimHook\(/g)).toHaveLength(1);
     expect(custom).toContain('fn shadingHook(');
@@ -134,17 +134,18 @@ describe('core wasm', () => {
     // front faces culled.
     const created = cmds.filter((c) => c.op === Op.CreatePipeline);
     const isCaster = (c: { at: number }) => (words[c.at + 6]! & PipelineFlags.ShadowCaster) !== 0;
-    const pipelines = created.filter((c) => !isCaster(c));
+    // (The sky pipeline is the one without a depth test.)
+    const pipelines = created.filter((c) => !isCaster(c) && (words[c.at + 6]! & PipelineFlags.DepthTest) !== 0);
     expect(pipelines.map((c) => words[c.at + 7])).toEqual([0, 1, 0, 1]);
     const outline = pipelines[3]!;
     expect(words[outline.at + 5]).toBe(CullMode.Front);
     const shaderIds = cmds.filter((c) => c.op === Op.CreateShader).map((c) => words[c.at + 1]);
-    expect(words[outline.at + 2]).toBe(shaderIds[3]);
+    expect(words[outline.at + 2]).toBe(shaderIds[4]);
     // Shadow casters: the default material writes back faces; an outlined
     // MToon material writes both sides (as three.js with its outline group).
     const casters = created.filter(isCaster);
     expect(casters.map((c) => words[c.at + 5])).toEqual([CullMode.Front, CullMode.None, CullMode.None]);
-    expect(words[casters[2]!.at + 2]).toBe(shaderIds[3]);
+    expect(words[casters[2]!.at + 2]).toBe(shaderIds[4]);
     expect(count(cmds, Op.DrawIndexed)).toBe(2);
     expect(() => world.createShader('x'.repeat(2 << 20))).toThrow();
     world.destroy();
@@ -321,7 +322,30 @@ describe('core wasm', () => {
       { type: 'directional', direction: [0, -1, 0], color: [1, 1, 1] },
       { type: 'point', direction: [0, 0, 0], position: [1, 2, 3], color: [5, 4, 3], distance: 8 },
     ]);
-    expect(() => world.setLights([])).toThrow(/1 to 4 lights/);
+    expect(() => world.setLights([])).toThrow(/1 to 16 lights/);
+    world.setLights([
+      { type: 'directional', direction: [0, -1, 0], color: [1, 1, 1] },
+      { type: 'spot', direction: [0, -1, 0], position: [0, 3, 0], color: [9, 9, 9], innerCone: 0.3, outerCone: 0.6 },
+    ]);
+    world.setFog({ color: [0.5, 0.6, 0.7], near: 2, far: 30 });
+    world.setFog({ color: [0.5, 0.6, 0.7], density: 0.05 });
+    world.setFog(null);
+    world.setToneMapping(3);
+    // A primitive with a second UV set and vertex colours, and a material that samples with it.
+    const painted = world.createAvatar(new Int32Array([-1]), new Float32Array([0, 0, 0, 0, 0, 0, 1, 1, 1, 1]));
+    const material = world.addMaterial({ baseColor: [1, 1, 1, 1], alphaMode: 0, doubleSided: false, shading: 2, texCoord: 1, lightmapIntensity: 2 });
+    expect(
+      world.addPrimitive(painted, {
+        node: 0,
+        skin: 0,
+        material,
+        positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+        uvs1: new Float32Array([0, 0, 1, 0, 0, 1]),
+        colors: new Float32Array([1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]),
+      }),
+    ).toBeGreaterThan(0);
+    world.frame(0, 64, 64);
+    expect(world.frameStats.drawCalls).toBe(1);
     expect(() => world.setLights([{ type: 'directional', direction: [0, 0, 0], color: [1, 1, 1] }])).toThrow(/lights/);
     world.setHemisphere([0.5, 0.6, 1], [0.3, 0.2, 0.1]);
     world.setExposure(1.5);

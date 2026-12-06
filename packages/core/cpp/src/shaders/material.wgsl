@@ -31,25 +31,29 @@ struct Frame {
   ambient: vec4f,         // rgb: colour x intensity
   lightViewProj: mat4x4f, // the shadow map's view-projection
   shadow: vec4f,          // bias, normal bias, radius (texels), intensity
-  shadowInfo: vec4f,      // map size, enabled (0/1), framebuffer height, unused
+  shadowInfo: vec4f,      // map size, enabled (0/1), framebuffer height, tone mapping (TONE_*)
   sky: vec4f,             // hemisphere light, facing up. rgb: colour x intensity, w: exposure
   ground: vec4f,          // hemisphere light, facing down. rgb: colour x intensity, w: light count
-  // Every light, the key light first (see lightAt).
-  lightPositions: array<vec4f, 4>,  // directional (w = 0): unit vector towards the light; point (w = 1): position
-  lightColors: array<vec4f, 4>,     // rgb: colour x intensity, w: point light cutoff distance (0: none)
-  lightParams: array<vec4f, 4>,     // x: point light decay exponent
   // Environment lighting (image based lighting for standard materials).
   envSky: vec4f,          // gradient: colour x intensity facing up
   envHorizon: vec4f,      // ... at the horizon
   envGround: vec4f,       // ... facing down
   envParams: vec4f,       // intensity, the map's last mip level, rotation (turns), mode: 0 off, 1 gradient, 2 map
+  background: vec4f,      // the environment as backdrop (sky.wgsl): brightness, blur, has map, aspect ratio
+  fog: vec4f,             // rgb: sRGB colour, w: density (exponential fog)
+  fogParams: vec4f,       // near, far (linear fog), mode: 0 none, 1 linear, 2 exponential squared
+  // Every light, the key light first (see lightAt).
+  lightPositions: array<vec4f, 16>,   // w = 0, directional: unit vector towards the light; w = 1 point, 2 spot: position
+  lightColors: array<vec4f, 16>,      // rgb: colour x intensity, w: cutoff distance (0: none)
+  lightParams: array<vec4f, 16>,      // decay exponent, cos(outer cone), cos(inner cone)
+  lightDirections: array<vec4f, 16>,  // spot lights: unit vector from what they shine at towards them
 };
 
 struct Draw {
   material: u32,          // of the first primitive (each vertex names its own)
   receiveShadow: u32,
   vertexBase: u32,  // first vertex of the instance in `vertices`
-  _pad: u32,
+  extras: u32,      // 1 when `extras` holds its second UV set and colours
 };
 
 struct Material {
@@ -63,7 +67,7 @@ struct Material {
   misc: vec4f,            // outline width, alpha cutoff, metallic, roughness
   uvAnimation: vec4f,     // scroll x, scroll y, rotation (per second), w: GI equalization
   specular: vec4f,        // KHR_materials_specular: colour rgb, w: factor
-  coat: vec4f,            // index of refraction, clearcoat, clearcoat roughness, unused
+  coat: vec4f,            // index of refraction, clearcoat, clearcoat roughness, lightmap intensity
   flags: vec4u,           // alpha mode, shading model, outline mode, FLAG_* bits
   uv: array<vec4f, 18>,   // two rows of a 2x3 UV transform per texture slot
   user: array<vec4f, 4>,  // free for custom shaders
@@ -81,6 +85,8 @@ const OUTLINE_SCREEN: u32 = 2u;
 
 // flags.w: bit n set when texture slot n is bound; then these.
 const FLAG_DOUBLE_SIDED: u32 = 0x10000u;
+// ... and from bit 20, bit n set when slot n is sampled with the second UV set.
+const FLAG_UV1_SHIFT: u32 = 20u;
 
 const SLOT_BASE: u32 = 0u;
 const SLOT_SHADE: u32 = 1u;
@@ -94,6 +100,7 @@ const SLOT_UV_MASK: u32 = 8u;
 // SHADING_STANDARD reuses two MToon-only slots.
 const SLOT_METALLIC_ROUGHNESS: u32 = 1u;
 const SLOT_OCCLUSION: u32 = 2u;
+const SLOT_LIGHTMAP: u32 = 4u;
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> draws: array<Draw>;
@@ -101,6 +108,9 @@ const SLOT_OCCLUSION: u32 = 2u;
 // Skinned vertices (see skinning.wgsl), 2 rows each: (position, normal
 // octahedral x), (normal octahedral y, uv, material).
 @group(0) @binding(3) var<storage, read> vertices: array<vec4f>;
+// What skinning leaves alone, per vertex and indexed like `vertices`: the
+// second UV set (xy; x >= 1e29: none) and the colour (zw: RGBA as 4 x unorm16).
+@group(0) @binding(4) var<storage, read> extras: array<vec4f>;
 
 @group(1) @binding(0) var baseTexture: texture_2d_array<f32>;
 @group(1) @binding(1) var shadeTexture: texture_2d_array<f32>;
@@ -136,6 +146,8 @@ struct VertexData {
   normal: vec3f,
   uv: vec2f,
   material: u32,
+  uv1: vec2f,    // the second UV set (the first when the mesh has none)
+  color: vec4f,  // vertex colour, linear (white when the mesh has none)
 };
 
 // What the fragment stage knows about the surface point.
@@ -147,6 +159,8 @@ struct Surface {
   material: u32,
   outline: bool,
   shadow: f32,       // 1 = lit, 0 = fully in the light's shadow
+  uv1: vec2f,        // the second UV set
+  color: vec4f,      // vertex colour, linear
 };
 
 // ---------------------------------------------------------------------------
@@ -164,6 +178,11 @@ fn slotLayer(m: Material, slot: u32) -> u32 {
 fn slotUv(m: Material, slot: u32, uv: vec2f) -> vec2f {
   let h = vec3f(uv, 1.0);
   return vec2f(dot(m.uv[slot * 2u].xyz, h), dot(m.uv[slot * 2u + 1u].xyz, h));
+}
+
+// The same, from whichever UV set the slot is sampled with.
+fn slotUvOf(m: Material, slot: u32, uv: vec2f, uv1: vec2f) -> vec2f {
+  return slotUv(m, slot, select(uv, uv1, (m.flags.w & (1u << (FLAG_UV1_SHIFT + slot))) != 0u));
 }
 
 fn time() -> f32 {
@@ -252,10 +271,21 @@ fn octDecode(e: vec2f) -> vec3f {
 // primitives), and the draw record says where the instance's range starts.
 // Each vertex names its material.
 fn fetchVertex(drawIndex: u32, vertexIndex: u32) -> VertexData {
-  let o = (draws[drawIndex].vertexBase + vertexIndex) * 2u;
-  let a = vertices[o];
-  let b = vertices[o + 1u];
-  return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, bitcast<u32>(b.w));
+  let index = draws[drawIndex].vertexBase + vertexIndex;
+  let a = vertices[index * 2u];
+  let b = vertices[index * 2u + 1u];
+  var uv1 = b.yz;
+  var color = vec4f(1.0);
+  if (draws[drawIndex].extras != 0u) {
+    let e = extras[index];
+    let rg = bitcast<u32>(e.z);
+    let ba = bitcast<u32>(e.w);
+    color = vec4f(f32(rg & 0xffffu), f32(rg >> 16u), f32(ba & 0xffffu), f32(ba >> 16u)) / 65535.0;
+    if (e.x < 1e29) {
+      uv1 = e.xy;
+    }
+  }
+  return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, bitcast<u32>(b.w), uv1, color);
 }
 
 struct VertexOut {
@@ -266,6 +296,8 @@ struct VertexOut {
   @location(3) @interpolate(flat) material: u32,
   @location(4) shadowCoord: vec4f,
   @location(5) @interpolate(flat) receiveShadow: u32,
+  @location(6) uv1: vec2f,
+  @location(7) color: vec4f,
 };
 
 fn vertexStage(fetched: VertexData, drawIndex: u32) -> VertexOut {
@@ -276,6 +308,8 @@ fn vertexStage(fetched: VertexData, drawIndex: u32) -> VertexOut {
   out.worldPosition = v.position;
   out.normal = v.normal;
   out.uv = v.uv;
+  out.uv1 = v.uv1;
+  out.color = v.color;
   out.material = materialIndex;
   out.receiveShadow = draws[drawIndex].receiveShadow;
   // three.js shadowmap_vertex: the unoffset world position, pushed along
@@ -287,7 +321,7 @@ fn vertexStage(fetched: VertexData, drawIndex: u32) -> VertexOut {
     // three-vrm: width x unit normal x width texture (green), in world units,
     // or scaled by view depth over the projection's y scale in screen mode.
     var offset = m.misc.x * normalize(v.normal);
-    let widthUv = slotUv(m, SLOT_OUTLINE_WIDTH, v.uv);
+    let widthUv = slotUvOf(m, SLOT_OUTLINE_WIDTH, v.uv, v.uv1);
     offset *= textureSampleLevel(outlineWidthTexture, outlineWidthSampler, widthUv, slotLayer(m, SLOT_OUTLINE_WIDTH), 0.0).g;
     if (m.flags.z == OUTLINE_SCREEN) {
       let viewZ = -(frame.view * vec4f(v.position, 1.0)).z;
@@ -311,13 +345,22 @@ fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawInde
 // Pipelines with VertexInput (backends without storage-buffer vertex
 // pulling): the skinned vertex arrives as attributes, in the same layout.
 fn inputVertex(a: vec4f, b: vec3f, material: u32) -> VertexData {
-  return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, material);
+  return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, material, b.yz, vec4f(1.0));
 }
 
+// The extras arrive as two more attributes (meaningful only when the draw says so).
 @vertex
 fn vsInput(@location(0) a: vec4f, @location(1) b: vec3f, @location(2) material: u32,
+           @location(3) uv1: vec2f, @location(4) color: vec4f,
            @builtin(instance_index) drawIndex: u32) -> VertexOut {
-  return vertexStage(inputVertex(a, b, material), drawIndex);
+  var v = inputVertex(a, b, material);
+  if (draws[drawIndex].extras != 0u) {
+    v.color = color;
+    if (uv1.x < 1e29) {
+      v.uv1 = uv1;
+    }
+  }
+  return vertexStage(v, drawIndex);
 }
 
 // ---------------------------------------------------------------------------
@@ -369,8 +412,8 @@ fn lightCount() -> u32 {
   return u32(frame.ground.w);
 }
 
-// Light `index` (0 is the key light) at a world position. Point lights fall
-// off as three.js PointLight does (getDistanceAttenuation).
+// Light `index` (0 is the key light) at a world position. Point and spot
+// lights fall off as three.js's do (getDistanceAttenuation, getSpotAttenuation).
 fn lightAt(index: u32, position: vec3f) -> LightSample {
   let p = frame.lightPositions[index];
   let color = frame.lightColors[index];
@@ -385,7 +428,12 @@ fn lightAt(index: u32, position: vec3f) -> LightSample {
     let window = clamp(1.0 - q * q * q * q, 0.0, 1.0);
     falloff *= window * window;
   }
-  return LightSample(toLight / max(distance, 1e-6), color.rgb * falloff);
+  let direction = toLight / max(distance, 1e-6);
+  if (p.w > 1.5) {
+    let cone = frame.lightParams[index];
+    falloff *= smoothstep(cone.y, cone.z, dot(direction, frame.lightDirections[index].xyz));
+  }
+  return LightSample(direction, color.rgb * falloff);
 }
 
 // Light arriving from all around: the ambient light plus the hemisphere
@@ -421,6 +469,79 @@ fn shadowAt(coord: vec4f, fragCoord: vec2f) -> f32 {
   }
   let shadow = select(1.0, sum * 0.2, inFrustum);
   return mix(1.0, shadow, frame.shadow.w);
+}
+
+// ---------------------------------------------------------------------------
+// Tone mapping (three.js's operators, after the exposure)
+
+const TONE_NONE: u32 = 0u;
+const TONE_REINHARD: u32 = 1u;
+const TONE_CINEON: u32 = 2u;
+const TONE_ACES: u32 = 3u;
+const TONE_AGX: u32 = 4u;
+const TONE_NEUTRAL: u32 = 5u;
+
+fn acesFit(v: vec3f) -> vec3f {
+  let a = v * (v + 0.0245786) - 0.000090537;
+  let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+  return a / b;
+}
+
+fn agxContrast(x: vec3f) -> vec3f {
+  let x2 = x * x;
+  let x4 = x2 * x2;
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+// Linear colour (already multiplied by the exposure) to displayable linear colour in 0-1.
+fn toneMap(color: vec3f) -> vec3f {
+  let mode = u32(frame.shadowInfo.w);
+  if (mode == TONE_REINHARD) {
+    return clamp(color / (vec3f(1.0) + color), vec3f(0.0), vec3f(1.0));
+  }
+  if (mode == TONE_CINEON) {
+    let c = max(vec3f(0.0), color - 0.004);
+    return pow((c * (6.2 * c + 0.5)) / (c * (6.2 * c + 1.7) + 0.06), vec3f(2.2));
+  }
+  if (mode == TONE_ACES) {
+    let toAces = mat3x3f(vec3f(0.59719, 0.07600, 0.02840), vec3f(0.35458, 0.90834, 0.13383), vec3f(0.04823, 0.01566, 0.83777));
+    let fromAces = mat3x3f(vec3f(1.60475, -0.10208, -0.00327), vec3f(-0.53108, 1.10813, -0.07276), vec3f(-0.07367, -0.00605, 1.07602));
+    return clamp(fromAces * acesFit(toAces * (color / 0.6)), vec3f(0.0), vec3f(1.0));
+  }
+  if (mode == TONE_AGX) {
+    let toRec2020 = mat3x3f(vec3f(0.6274, 0.0691, 0.0164), vec3f(0.3293, 0.9195, 0.0880), vec3f(0.0433, 0.0113, 0.8956));
+    let fromRec2020 = mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006), vec3f(-0.0728, -0.0083, 1.1187));
+    let inset = mat3x3f(vec3f(0.856627153315983, 0.137318972929847, 0.11189821299995),
+                        vec3f(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
+                        vec3f(0.0482516061458583, 0.101439036467562, 0.811302368396859));
+    let outset = mat3x3f(vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
+                         vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
+                         vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));
+    let minEv = -12.47393;
+    let maxEv = 4.026069;
+    var c = inset * (toRec2020 * color);
+    c = clamp((log2(max(c, vec3f(1e-10))) - minEv) / (maxEv - minEv), vec3f(0.0), vec3f(1.0));
+    c = outset * agxContrast(c);
+    c = fromRec2020 * pow(max(vec3f(0.0), c), vec3f(2.2));
+    return clamp(c, vec3f(0.0), vec3f(1.0));
+  }
+  if (mode == TONE_NEUTRAL) {
+    let startCompression = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let x = min(color.r, min(color.g, color.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    var c = color - offset;
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < startCompression) {
+      return clamp(c, vec3f(0.0), vec3f(1.0));
+    }
+    let d = 1.0 - startCompression;
+    let newPeak = 1.0 - d * d / (peak + d - startCompression);
+    c *= newPeak / peak;
+    let g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+    return clamp(mix(c, vec3f(newPeak), g), vec3f(0.0), vec3f(1.0));
+  }
+  return clamp(color, vec3f(0.0), vec3f(1.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -468,7 +589,7 @@ fn environmentRadiance(d: vec3f, roughness: f32) -> vec3f {
   let up = smoothstep(-soft, soft, d.y);
   let body = mix(frame.envGround.rgb, frame.envSky.rgb, up);
   let band = 1.0 - smoothstep(0.0, mix(0.2, 1.0, roughness), abs(d.y));
-  return mix(body, frame.envHorizon.rgb, band * (1.0 - 0.5 * roughness));
+  return mix(body, frame.envHorizon.rgb, band * (1.0 - 0.5 * roughness)) * frame.envParams.x;
 }
 
 // Cosine-weighted average radiance around `n`: what a Lambert surface of
@@ -523,8 +644,10 @@ fn ggx(alpha: f32, dotNL: f32, dotNV: f32, dotNH: f32) -> f32 {
 // `occlusion` the occlusion texel's red, `coatNormal` the surface normal
 // without the normal map (which the clearcoat layer does not follow),
 // `emissive` is added under the clearcoat.
+// `lightmap` is baked light (zero without one): it lights the diffuse layer
+// like light from all around, on top of the lights.
 fn shadeStandard(m: Material, base: vec3f, position: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32, shadow: f32,
-                 mr: vec3f, occlusion: f32, coatNormal: vec3f, emissive: vec3f) -> vec3f {
+                 mr: vec3f, occlusion: f32, coatNormal: vec3f, emissive: vec3f, lightmap: vec3f) -> vec3f {
   let hasMr = hasTexture(m, SLOT_METALLIC_ROUGHNESS);
   let metallic = m.misc.z * select(1.0, mr.b, hasMr);
   let roughness = clamp(max(m.misc.w * select(1.0, mr.g, hasMr), 0.045) + geometryRoughness, 0.045, 1.0);
@@ -570,7 +693,7 @@ fn shadeStandard(m: Material, base: vec3f, position: vec3f, n: vec3f, v: vec3f, 
   let ao = select(1.0, (occlusion - 1.0) * m.shading.w + 1.0, hasTexture(m, SLOT_OCCLUSION));
   let dielectric = multiscattering(fab, dielectricF0, f90);
   let dielectricTotal = dielectric.single + dielectric.multi;
-  var indirect = ambientAt(n) * diffuse / PI * (1.0 - dielectricTotal);
+  var indirect = (ambientAt(n) / PI + lightmap) * diffuse * (1.0 - dielectricTotal);
   var indirectSpecular = vec3f(0.0);
   if (hasEnvironment()) {
     let metal = multiscattering(fab, base, f90);
@@ -620,14 +743,16 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
 
   // Every texture is sampled up front, in uniform control flow (WGSL
   // requires that for implicit-derivative sampling); flags pick what is used.
-  let baseSample = textureSample(baseTexture, baseSampler, slotUv(m, SLOT_BASE, uv), slotLayer(m, SLOT_BASE));
+  let uv1 = in.uv1;
+  let baseSample = textureSample(baseTexture, baseSampler, slotUvOf(m, SLOT_BASE, uv, uv1), slotLayer(m, SLOT_BASE));
   // Standard materials read metallicRoughness and occlusion from these two.
-  let shadeSample = textureSample(shadeTexture, shadeSampler, slotUv(m, SLOT_SHADE, uv), slotLayer(m, SLOT_SHADE)).rgb;
-  let shiftSample = textureSample(shadingShiftTexture, shadingShiftSampler, slotUv(m, SLOT_SHADING_SHIFT, uv), slotLayer(m, SLOT_SHADING_SHIFT)).r;
-  let normalUv = slotUv(m, SLOT_NORMAL, uv);
+  let shadeSample = textureSample(shadeTexture, shadeSampler, slotUvOf(m, SLOT_SHADE, uv, uv1), slotLayer(m, SLOT_SHADE)).rgb;
+  let shiftSample = textureSample(shadingShiftTexture, shadingShiftSampler, slotUvOf(m, SLOT_SHADING_SHIFT, uv, uv1), slotLayer(m, SLOT_SHADING_SHIFT)).r;
+  let normalUv = slotUvOf(m, SLOT_NORMAL, uv, uv1);
   let normalSample = textureSample(normalTexture, normalSampler, normalUv, slotLayer(m, SLOT_NORMAL)).xyz;
-  let rimSample = textureSample(rimTexture, rimSampler, slotUv(m, SLOT_RIM, uv), slotLayer(m, SLOT_RIM)).rgb;
-  let emissiveSample = textureSample(emissiveTexture, emissiveSampler, slotUv(m, SLOT_EMISSIVE, uv), slotLayer(m, SLOT_EMISSIVE)).rgb;
+  // ... and the lightmap from this one.
+  let rimSample = textureSample(rimTexture, rimSampler, slotUvOf(m, SLOT_RIM, uv, uv1), slotLayer(m, SLOT_RIM)).rgb;
+  let emissiveSample = textureSample(emissiveTexture, emissiveSampler, slotUvOf(m, SLOT_EMISSIVE, uv, uv1), slotLayer(m, SLOT_EMISSIVE)).rgb;
 
   // Normal. Double-sided surfaces face the viewer; the outline keeps the
   // outward normal (three-vrm flips it twice).
@@ -664,9 +789,15 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
   if (frame.shadowInfo.y != 0.0 && in.receiveShadow != 0u) {
     shadow = shadowAt(in.shadowCoord, in.position.xy);
   }
-  let surface = Surface(uv, in.worldPosition, n, viewDir, in.material, outline, shadow);
+  let surface = Surface(uv, in.worldPosition, n, viewDir, in.material, outline, shadow, uv1, in.color);
 
-  var base = baseColorHook(surface, m.baseColor * baseSample);
+  // Vertex colours tint standard and unlit materials (glTF COLOR_0); MToon does not read them.
+  let model = m.flags.y;
+  var tint = vec4f(1.0);
+  if (model != SHADING_MTOON) {
+    tint = in.color;
+  }
+  var base = baseColorHook(surface, m.baseColor * baseSample * tint);
   if (m.flags.x == ALPHA_MASK && base.a < m.misc.y) {
     discard;
   }
@@ -675,7 +806,6 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
   }
 
   var color: vec3f;
-  let model = m.flags.y;
   if (model == SHADING_MTOON) {
     let shadeColor = m.shadeColor.rgb * shadeSample;
     let shiftScale = select(0.0, m.shading.w, hasTexture(m, SLOT_SHADING_SHIFT));
@@ -713,12 +843,23 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
       color = outlineHook(surface, color);
     }
   } else if (model == SHADING_STANDARD) {
+    let lightmap = select(vec3f(0.0), rimSample * m.coat.w, hasTexture(m, SLOT_LIGHTMAP));
     color = shadeStandard(m, base.rgb, in.worldPosition, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample,
-                          surfaceNormal, emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample));
+                          surfaceNormal, emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample), lightmap);
   } else {
     color = base.rgb;
   }
 
   let result = finalHook(surface, vec4f(color, base.a));
-  return vec4f(linearToSrgb(clamp(result.rgb * frame.sky.w, vec3f(0.0), vec3f(1.0))), result.a);
+  var encoded = linearToSrgb(toneMap(result.rgb * frame.sky.w));
+  // Fog, as three.js applies it: on the encoded colour, towards a colour given like the clear colour.
+  if (frame.fogParams.z != 0.0) {
+    let depth = -(frame.view * vec4f(in.worldPosition, 1.0)).z;
+    var amount = smoothstep(frame.fogParams.x, frame.fogParams.y, depth);
+    if (frame.fogParams.z > 1.5) {
+      amount = 1.0 - exp(-frame.fog.w * frame.fog.w * depth * depth);
+    }
+    encoded = mix(encoded, frame.fog.rgb, amount);
+  }
+  return vec4f(encoded, result.a);
 }

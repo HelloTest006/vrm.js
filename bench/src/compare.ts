@@ -217,7 +217,7 @@ function coverage(pixels: Uint8ClampedArray): Uint8Array {
 
 async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): Promise<{ pixels: Uint8ClampedArray; warnings: readonly string[] }> {
   sizeCanvas(canvas, options.width, options.height);
-  const engine = await Engine.create(canvas, { maxPixelRatio: 1, backend: options.backend ?? 'webgpu' });
+  const engine = await Engine.create(canvas, { antialias: false, maxPixelRatio: 1, backend: options.backend ?? 'webgpu' });
   engine.background = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, 1];
   engine.camera = { ...options.camera, near: NEAR, far: FAR };
   const lit = options.lighting;
@@ -571,7 +571,7 @@ async function compare(options: CompareOptions): Promise<CompareResult> {
 async function springTrace(options: CompareOptions): Promise<Array<{ frame: number; maxDeg: number; node: string }>> {
   const canvas = document.querySelector<HTMLCanvasElement>('#ours')!;
   sizeCanvas(canvas, 64, 64);
-  const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
+  const engine = await Engine.create(canvas, { antialias: false, maxPixelRatio: 1 });
   const ours = await VRM.load(options.model, { engine });
   const loader = new GLTFLoader();
   loader.register((parser) => new VRMLoaderPlugin(parser));
@@ -638,7 +638,7 @@ export interface ShaderCheck {
 async function shaderCheck(model: string, backend: 'webgpu' | 'webgl2' = 'webgpu'): Promise<ShaderCheck> {
   const canvas = document.querySelector<HTMLCanvasElement>('#ours')!;
   sizeCanvas(canvas, 320, 480);
-  const engine = await Engine.create(canvas, { maxPixelRatio: 1, backend });
+  const engine = await Engine.create(canvas, { antialias: false, maxPixelRatio: 1, backend });
   engine.background = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, 1];
   engine.camera = { position: [0, 0.85, 3.4], target: [0, 0.8, 0], fov: 30, near: NEAR, far: FAR };
   engine.light = { direction: [-0.8, -0.3, 0.2], color: [1, 1, 1], intensity: Math.PI };

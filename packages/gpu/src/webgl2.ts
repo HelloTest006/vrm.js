@@ -64,6 +64,9 @@ interface Buffer {
 interface VertexArray {
   gl: WebGLVertexArrayObject;
   index: Buffer | null;
+  /** The buffer and offset of slot 1 it was set up with, when the layout has one. */
+  second?: Buffer;
+  secondOffset?: number;
 }
 
 interface Texture {
@@ -99,8 +102,10 @@ interface Pipeline {
   cull: number;
   flags: number;
   strides: [number, number];
-  /** Identifies the strides and attributes; -1 when they span two vertex buffers. */
+  /** Identifies the strides and attributes; -1 when there are none. */
   layout: number;
+  /** Some attribute reads vertex buffer slot 1. */
+  twoSlots: boolean;
   attributes: Array<{ slot: number; location: number; format: number; offset: number }>;
 }
 
@@ -110,6 +115,8 @@ interface FrameTarget {
   depth: WebGLRenderbuffer;
   width: number;
   height: number;
+  /** With antialiasing: where the multisampled frame is resolved before it is copied to the canvas. */
+  resolve: { framebuffer: WebGLFramebuffer; color: WebGLRenderbuffer } | null;
 }
 
 type BindGroup = Map<number, { kind: number; id: number; offset: number; size: number }>;
@@ -118,6 +125,8 @@ export interface WebGL2BackendOptions {
   powerPreference?: WebGLPowerPreference;
   /** Keep the canvas contents after presenting (for reading it back later). Off by default. */
   preserveDrawingBuffer?: boolean;
+  /** Smooths edges with 4x multisampling. Off by default here; `Engine` turns it on. */
+  antialias?: boolean;
 }
 
 export class WebGL2Backend implements GpuBackend {
@@ -155,9 +164,13 @@ export class WebGL2Backend implements GpuBackend {
   // The offscreen frame.
   #frame: FrameTarget | null = null;
 
-  private constructor(canvas: HTMLCanvasElement | OffscreenCanvas, gl: WebGL2RenderingContext) {
+  /** Samples per pixel of the frame: 0 without antialiasing. */
+  readonly #samples: number;
+
+  private constructor(canvas: HTMLCanvasElement | OffscreenCanvas, gl: WebGL2RenderingContext, antialias = false) {
     this.#canvas = canvas;
     this.gl = gl;
+    this.#samples = antialias ? Math.min(4, gl.getParameter(gl.MAX_SAMPLES) as number) : 0;
     this.#vertexArray = this.#defaultVertexArray = { gl: gl.createVertexArray()!, index: null };
     gl.bindVertexArray(this.#vertexArray.gl);
     this.#copyFramebuffer = gl.createFramebuffer()!;
@@ -185,7 +198,7 @@ export class WebGL2Backend implements GpuBackend {
       preserveDrawingBuffer: options.preserveDrawingBuffer === true,
     }) as WebGL2RenderingContext | null;
     if (!gl) throw new Error('VRM.js: WebGL2 is not available in this browser');
-    return new WebGL2Backend(canvas, gl);
+    return new WebGL2Backend(canvas, gl, options.antialias === true);
   }
 
   resize(width: number, height: number): void {
@@ -264,20 +277,26 @@ export class WebGL2Backend implements GpuBackend {
       if (!vertexDirty) {
         // Nothing to do.
       } else if (pipeline.layout >= 0 && first) {
-        // One vertex buffer: a vertex array per (layout, offset) is set up
-        // once and then costs a single bind per draw. WebGL2 has no base
-        // vertex, so draws differ in offset rather than sharing one array.
+        // A vertex array per (layout, offset) is set up once and then costs
+        // a single bind per draw. WebGL2 has no base vertex, so draws differ
+        // in offset rather than sharing one array. A second buffer (slot 1)
+        // is part of the array: it is set up again if that one changed.
+        const second = pipeline.twoSlots ? vertexBuffers[1] : undefined;
+        if (pipeline.twoSlots && !second) throw new Error('VRM.js: no vertex buffer in slot 1');
         const arrays = (first.buffer.vertexArrays ??= new Map());
         const key = pipeline.layout * 2 ** 32 + first.offset;
         let array = arrays.get(key);
-        if (array) this.#useVertexArray(array);
+        if (array && array.second === second?.buffer && array.secondOffset === second?.offset) this.#useVertexArray(array);
         else {
-          arrays.set(key, (array = { gl: gl.createVertexArray()!, index: null }));
+          if (!array) arrays.set(key, (array = { gl: gl.createVertexArray()!, index: null }));
+          array.second = second?.buffer;
+          array.secondOffset = second?.offset;
           this.#useVertexArray(array);
-          gl.bindBuffer(gl.ARRAY_BUFFER, glBuffer(first.buffer));
           for (const a of pipeline.attributes) {
+            const vb = a.slot === 1 ? second! : first;
+            gl.bindBuffer(gl.ARRAY_BUFFER, glBuffer(vb.buffer));
             gl.enableVertexAttribArray(a.location);
-            attributePointer(gl, a.location, a.format, pipeline.strides[0], first.offset + a.offset);
+            attributePointer(gl, a.location, a.format, pipeline.strides[a.slot as 0 | 1], vb.offset + a.offset);
           }
           gl.bindBuffer(gl.ARRAY_BUFFER, null);
         }
@@ -426,8 +445,8 @@ export class WebGL2Backend implements GpuBackend {
           }
           const shader = u32[p + 1]!;
           let layout = -1;
-          if (attributes.length > 0 && attributes.every((a) => a.slot === 0)) {
-            const key = `${u32[p + 7]}/${attributes.map((a) => `${a.location},${a.format},${a.offset}`).join('/')}`;
+          if (attributes.length > 0 && attributes.every((a) => a.slot <= 1)) {
+            const key = `${u32[p + 7]}/${u32[p + 8]}/${attributes.map((a) => `${a.slot},${a.location},${a.format},${a.offset}`).join('/')}`;
             layout = this.#layouts.get(key) ?? this.#layouts.size;
             this.#layouts.set(key, layout);
           }
@@ -439,6 +458,7 @@ export class WebGL2Backend implements GpuBackend {
             flags,
             strides: [u32[p + 7]!, u32[p + 8]!],
             layout,
+            twoSlots: attributes.some((a) => a.slot === 1),
             attributes,
           });
           break;
@@ -962,15 +982,29 @@ export class WebGL2Backend implements GpuBackend {
     const { width, height } = this.#canvas;
     let frame = this.#frame;
     if (!frame) {
-      frame = this.#frame = { framebuffer: gl.createFramebuffer()!, color: gl.createRenderbuffer()!, depth: gl.createRenderbuffer()!, width: 0, height: 0 };
+      frame = this.#frame = {
+        framebuffer: gl.createFramebuffer()!,
+        color: gl.createRenderbuffer()!,
+        depth: gl.createRenderbuffer()!,
+        width: 0,
+        height: 0,
+        resolve: this.#samples > 1 ? { framebuffer: gl.createFramebuffer()!, color: gl.createRenderbuffer()! } : null,
+      };
     }
     if (frame.width !== width || frame.height !== height) {
       frame.width = width;
       frame.height = height;
+      const samples = frame.resolve ? this.#samples : 0;
       gl.bindRenderbuffer(gl.RENDERBUFFER, frame.color);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, width, height);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA8, width, height);
       gl.bindRenderbuffer(gl.RENDERBUFFER, frame.depth);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, width, height);
+      if (frame.resolve) {
+        gl.bindRenderbuffer(gl.RENDERBUFFER, frame.resolve.color);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, width, height);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, frame.resolve.framebuffer);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, frame.resolve.color);
+      }
       gl.bindRenderbuffer(gl.RENDERBUFFER, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, frame.framebuffer);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, frame.color);
@@ -983,9 +1017,17 @@ export class WebGL2Backend implements GpuBackend {
   #present(): void {
     const gl = this.gl;
     const frame = this.#frame!;
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, frame.framebuffer);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
     gl.colorMask(true, true, true, true);
+    let source = frame.framebuffer;
+    if (frame.resolve) {
+      // A multisampled frame resolves one to one first (it cannot be flipped in the same copy).
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, frame.framebuffer);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, frame.resolve.framebuffer);
+      gl.blitFramebuffer(0, 0, frame.width, frame.height, 0, 0, frame.width, frame.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      source = frame.resolve.framebuffer;
+    }
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, source);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
     gl.blitFramebuffer(0, 0, frame.width, frame.height, 0, frame.height, frame.width, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
   }

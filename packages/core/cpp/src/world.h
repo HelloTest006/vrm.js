@@ -59,7 +59,23 @@ struct GpuDraw {
   uint32_t material;
   uint32_t receiveShadow;
   uint32_t vertexBase;  // the instance's first output vertex
-  uint32_t pad;
+  uint32_t extras;      // 1 when its vertices have a second UV set or colours (see ExtraVertex)
+};
+
+// What the skinning kernel does not touch: the second UV set and the vertex
+// colour, in a buffer indexed like the skinned vertices and written when an
+// avatar is laid out. Only avatars that have either read it.
+struct ExtraVertex {
+  float uv1[2];       // uv1[0] >= kNoUv1: none, use the first set
+  uint32_t color[2];  // RGBA, 4 x unorm16
+};
+static_assert(sizeof(ExtraVertex) == 16);
+
+// A spatially compact run of a static mesh's triangles, culled on its own.
+struct MeshCell {
+  uint32_t first, count;  // indices, within the mesh's index list
+  float center[3];        // bounding sphere in mesh space
+  float radius;
 };
 static_assert(sizeof(GpuDraw) == 16);
 
@@ -123,6 +139,9 @@ class World {
   bool setLights(uint32_t count, const vrm_light_desc* lights);
   void setHemisphere(const float* sky, const float* ground);
   void setExposure(float exposure) { exposure_ = exposure; }
+  void setFog(uint32_t mode, const float* color, float near, float far, float density);
+  void setToneMapping(uint32_t mode) { toneMapping_ = mode <= VRM_TONE_MAPPING_NEUTRAL ? mode : 0; }
+  uint32_t lastCulledCells() const { return culledCells_; }
   bool setEnvironment(const vrm_environment_desc& desc);
   bool attachAvatar(uint32_t handle, uint32_t parent, uint32_t node, const float* matrix16);
   void detachAvatar(uint32_t handle);
@@ -133,6 +152,12 @@ class World {
   bool setShadow(const vrm_shadow_desc& desc);
   const float* shadowMatrix() const { return shadowActive_ ? frameUniformData_.lightViewProj : nullptr; }
   void setAvatarShadow(uint32_t avatar, bool cast, bool receive);
+  void setAvatarStatic(uint32_t avatar, bool isStatic);
+  void invalidateAvatar(uint32_t avatar);
+  void setAvatarVisible(uint32_t avatar, bool visible);
+  // Chunks skinned and whole avatars culled in the last frame.
+  uint32_t lastSkinnedChunks() const { return lastSkinnedChunks_; }
+  uint32_t lastCulledAvatars() const { return culledAvatars_; }
 
   uint32_t createAvatar(uint32_t nodeCount, const int32_t* parents, const float* trs);
   void destroyAvatar(uint32_t avatar);
@@ -303,6 +328,9 @@ class World {
     // (-1: moves none), or for unskinned meshes the reach from the origin.
     std::vector<float> jointRadius;
     float radius = 0;
+    std::vector<ExtraVertex> extras;  // per vertex, or empty
+    // Static, unskinned meshes: the index list is ordered into cells.
+    std::vector<MeshCell> cells;
   };
   // One instance of a mesh in one avatar.
   struct Primitive {
@@ -317,6 +345,7 @@ class World {
     uint32_t morphSlot = 0xffffffffu;  // into morphFlags_, when the primitive has targets
     bool morphedLastFrame = false;
     uint8_t layers = kLayerFirst | kLayerThird;
+    uint32_t cellStart = 0;  // its mesh's cells in Avatar::cellSpheres
   };
   static constexpr uint8_t kLayerFirst = 1, kLayerThird = 2;
   struct MorphGroup {
@@ -400,6 +429,18 @@ class World {
     uint32_t view = VRM_VIEW_ALL;
     bool castShadow = true;
     bool receiveShadow = true;
+    bool visible = true;
+    // Scenery: posed and skinned once, then left alone until it changes
+    // (`staticDirty`); skipped while its bounding sphere is out of view.
+    bool isStatic = false;
+    bool staticDirty = true;
+    bool culled = false;
+    float staticBounds[4] = {0, 0, 0, -1};  // world-space centre and radius; radius < 0: none
+    // Scenery: world-space bounding spheres (4 floats) of its meshes' cells.
+    uint32_t cellCount = 0;
+    std::vector<float> cellSpheres;
+    bool hasExtras = false;    // some primitive has a second UV set or colours
+    bool extrasDirty = false;  // they are not in the extras buffer yet
     int32_t springLodOverride = VRM_SPRING_LOD_AUTO;
     uint32_t springLod = VRM_SPRING_LOD_FULL;  // level of the last frame
     float springBanked = 0;                    // seconds not yet simulated
@@ -427,7 +468,14 @@ class World {
     bool outline;
     const Range* indices;
     uint32_t vertexBase;
+    uint32_t segStart = 0, segCount = 0;  // scenery: its cells, in drawSegments_
   };
+  // Part of a static draw's index list, drawn when its sphere is in view.
+  struct DrawSegment {
+    uint32_t first, count;  // within the draw's index list
+    uint32_t sphere;        // into Avatar::cellSpheres, or kNoSphere: always drawn
+  };
+  static constexpr uint32_t kNoSphere = 0xffffffffu;
   // Index list of a merged group: each part's indices offset by where its
   // vertices sit in the group. Shared by avatars with the same groups.
   struct MergedIndices {
@@ -455,7 +503,7 @@ class World {
   void releasePrimitive(Primitive& prim);
   void releaseMesh(uint32_t mesh);
   void emitVertexInputPipeline(uint32_t id, uint32_t shader, uint32_t layout, uint32_t cull, uint32_t flags,
-                               uint32_t variant);
+                               uint32_t variant, bool extras);
   void createComputePipelines();
   void createFeedbackPipeline();
   void writeInverseBinds(uint32_t slot, const math::Mat4* matrices, uint32_t count);
@@ -484,6 +532,8 @@ class World {
   void collectMorphs(Avatar& avatar);
   void buildDrawList();
   void layoutAvatar(Avatar& avatar);
+  void writeExtras(Avatar& avatar);
+  std::vector<ArenaBuffer*> outputBuffers();
   const Range* mergedIndices(const std::vector<uint32_t>& signature);
 
   CommandStream cmds_;   // the stream handed to the host
@@ -524,6 +574,8 @@ class World {
   // come from the CPU, and a feedback pass per avatar skins its vertex block.
   bool compute_ = true;
   uint32_t feedbackShader_ = 0;
+  // The environment as backdrop: groups 0 (frame) and 1 (shadow / environment).
+  uint32_t skyShader_ = 0, skyPipelineLayout_ = 0, skyPipeline_ = 0;
   uint32_t feedbackLayout_ = 0;
   uint32_t feedbackPipeline_ = 0;
   uint32_t feedbackBindGroup_ = 0;
@@ -531,7 +583,14 @@ class World {
   struct FeedbackRun {
     uint32_t output, count;       // the avatar's vertex block
     uint32_t firstChunk, chunks;  // one chunk per primitive, in output order
+    bool scenery;                 // static avatars: skinned only when they change
   };
+  // Chunks of animated avatars come first: frames in which no scenery
+  // changed skin only those.
+  uint32_t dynamicChunks_ = 0;
+  uint32_t skinnedCapacity_ = 0;   // of the output arena when scenery was last skinned
+  uint32_t lastSkinnedChunks_ = 0;
+  uint32_t culledAvatars_ = 0;
   std::vector<FeedbackRun> feedbackRuns_;
   bool bindGroupsDirty_ = true;
   std::vector<std::pair<uint64_t, uint32_t>> pipelines_;  // (key, GPU id); a handful per world
@@ -543,6 +602,9 @@ class World {
   ArenaBuffer sourceBuffer_{0, sizeof(SourceVertex), 0, true};
   RangeAllocator outputVertices_;
   ArenaBuffer skinnedBuffer_{0, 32, 0, false};
+  // Parallel to the skinned vertices; a stub until some avatar needs it.
+  ArenaBuffer extraBuffer_{0, sizeof(ExtraVertex), 0, true};
+  bool extrasUsed_ = false;
   RangeAllocator indices_;
   ArenaBuffer indexBuffer_{0, 4, 0, true};
   RangeAllocator accum_;
@@ -599,6 +661,8 @@ class World {
   // Per-frame data, kept across frames to avoid reallocation.
   std::vector<float> jointWorlds_;  // 12 floats per palette slot, mirrors jointWorldBuffer_
   std::vector<DrawItem> drawList_;
+  std::vector<DrawSegment> drawSegments_;
+  uint32_t culledCells_ = 0;
   std::vector<GpuDraw> gpuDraws_;
   std::vector<GpuActiveTarget> activeTargets_;
   std::vector<Range> accumToClear_;
@@ -613,16 +677,20 @@ class World {
     float ambient[4];
     float lightViewProj[16];
     float shadow[4];      // bias, normal bias, radius (texels), intensity
-    float shadowInfo[4];  // map size, enabled, framebuffer height, 0
+    float shadowInfo[4];  // map size, enabled, framebuffer height, tone mapping (VRM_TONE_MAPPING_*)
     float sky[4];         // hemisphere sky colour; w: exposure
     float ground[4];      // hemisphere ground colour; w: light count
-    float lightPositions[VRM_MAX_LIGHTS][4];  // towards the light, 0 | position, 1
-    float lightColors[VRM_MAX_LIGHTS][4];     // rgb; w: cutoff distance
-    float lightParams[VRM_MAX_LIGHTS][4];     // decay
     float envSky[4];      // environment gradient, colour x intensity
     float envHorizon[4];
     float envGround[4];
     float envParams[4];   // intensity, the map's last mip level, rotation (turns), mode: 0 off, 1 gradient, 2 map
+    float background[4];  // brightness, blur, has map, aspect ratio
+    float fog[4];         // sRGB colour, density
+    float fogParams[4];   // near, far, mode (VRM_FOG_*), 0
+    float lightPositions[VRM_MAX_LIGHTS][4];   // towards the light, 0 | position, 1 (point) or 2 (spot)
+    float lightColors[VRM_MAX_LIGHTS][4];      // rgb; w: cutoff distance
+    float lightParams[VRM_MAX_LIGHTS][4];      // decay, cos(outer cone), cos(inner cone)
+    float lightDirections[VRM_MAX_LIGHTS][4];  // spot lights: unit vector from where they shine towards them
   };
   alignas(16) FrameUniform frameUniformData_ = {};
   alignas(16) uint32_t params_[4] = {};
@@ -644,6 +712,9 @@ class World {
   float sky_[3] = {0, 0, 0};
   float ground_[3] = {0, 0, 0};
   float exposure_ = 1;
+  uint32_t toneMapping_ = VRM_TONE_MAPPING_NONE;
+  float fog_[4] = {0, 0, 0, 0};        // sRGB colour, density
+  float fogParams_[4] = {0, 0, 0, 0};  // near, far, mode
   vrm_environment_desc environment_ = {};
   uint32_t whiteTexture2D_ = 0;  // stands in for the environment map
   uint32_t envSampler_ = 0;

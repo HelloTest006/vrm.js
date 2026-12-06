@@ -17,19 +17,23 @@ shadow: vec4f,
 shadowInfo: vec4f,
 sky: vec4f,
 ground: vec4f,
-lightPositions: array<vec4f, 4>,
-lightColors: array<vec4f, 4>,
-lightParams: array<vec4f, 4>,
 envSky: vec4f,
 envHorizon: vec4f,
 envGround: vec4f,
 envParams: vec4f,
+background: vec4f,
+fog: vec4f,
+fogParams: vec4f,
+lightPositions: array<vec4f, 16>,
+lightColors: array<vec4f, 16>,
+lightParams: array<vec4f, 16>,
+lightDirections: array<vec4f, 16>,
 };
 struct Draw {
 material: u32,
 receiveShadow: u32,
 vertexBase: u32,
-_pad: u32,
+extras: u32,
 };
 struct Material {
 baseColor: vec4f,
@@ -55,6 +59,7 @@ const SHADING_MTOON: u32 = 1u;
 const SHADING_STANDARD: u32 = 2u;
 const OUTLINE_SCREEN: u32 = 2u;
 const FLAG_DOUBLE_SIDED: u32 = 0x10000u;
+const FLAG_UV1_SHIFT: u32 = 20u;
 const SLOT_BASE: u32 = 0u;
 const SLOT_SHADE: u32 = 1u;
 const SLOT_SHADING_SHIFT: u32 = 2u;
@@ -66,10 +71,12 @@ const SLOT_OUTLINE_WIDTH: u32 = 7u;
 const SLOT_UV_MASK: u32 = 8u;
 const SLOT_METALLIC_ROUGHNESS: u32 = 1u;
 const SLOT_OCCLUSION: u32 = 2u;
+const SLOT_LIGHTMAP: u32 = 4u;
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> draws: array<Draw>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
 @group(0) @binding(3) var<storage, read> vertices: array<vec4f>;
+@group(0) @binding(4) var<storage, read> extras: array<vec4f>;
 @group(1) @binding(0) var baseTexture: texture_2d_array<f32>;
 @group(1) @binding(1) var shadeTexture: texture_2d_array<f32>;
 @group(1) @binding(2) var shadingShiftTexture: texture_2d_array<f32>;
@@ -97,6 +104,8 @@ position: vec3f,
 normal: vec3f,
 uv: vec2f,
 material: u32,
+uv1: vec2f,
+color: vec4f,
 };
 struct Surface {
 uv: vec2f,
@@ -106,6 +115,8 @@ viewDir: vec3f,
 material: u32,
 outline: bool,
 shadow: f32,
+uv1: vec2f,
+color: vec4f,
 };
 fn hasTexture(m: Material, slot: u32) -> bool {
 return (m.flags.w & (1u << slot)) != 0u;
@@ -116,6 +127,9 @@ return m.layers[slot / 4u][slot % 4u];
 fn slotUv(m: Material, slot: u32, uv: vec2f) -> vec2f {
 let h = vec3f(uv, 1.0);
 return vec2f(dot(m.uv[slot * 2u].xyz, h), dot(m.uv[slot * 2u + 1u].xyz, h));
+}
+fn slotUvOf(m: Material, slot: u32, uv: vec2f, uv1: vec2f) -> vec2f {
+return slotUv(m, slot, select(uv, uv1, (m.flags.w & (1u << (FLAG_UV1_SHIFT + slot))) != 0u));
 }
 fn time() -> f32 {
 return frame.cameraPosition.w;
@@ -175,10 +189,21 @@ n.y += select(t, -t, n.y >= 0.0);
 return normalize(n);
 }
 fn fetchVertex(drawIndex: u32, vertexIndex: u32) -> VertexData {
-let o = (draws[drawIndex].vertexBase + vertexIndex) * 2u;
-let a = vertices[o];
-let b = vertices[o + 1u];
-return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, bitcast<u32>(b.w));
+let index = draws[drawIndex].vertexBase + vertexIndex;
+let a = vertices[index * 2u];
+let b = vertices[index * 2u + 1u];
+var uv1 = b.yz;
+var color = vec4f(1.0);
+if (draws[drawIndex].extras != 0u) {
+let e = extras[index];
+let rg = bitcast<u32>(e.z);
+let ba = bitcast<u32>(e.w);
+color = vec4f(f32(rg & 0xffffu), f32(rg >> 16u), f32(ba & 0xffffu), f32(ba >> 16u)) / 65535.0;
+if (e.x < 1e29) {
+uv1 = e.xy;
+}
+}
+return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, bitcast<u32>(b.w), uv1, color);
 }
 struct VertexOut {
 @builtin(position) position: vec4f,
@@ -188,6 +213,8 @@ struct VertexOut {
 @location(3) @interpolate(flat) material: u32,
 @location(4) shadowCoord: vec4f,
 @location(5) @interpolate(flat) receiveShadow: u32,
+@location(6) uv1: vec2f,
+@location(7) color: vec4f,
 };
 fn vertexStage(fetched: VertexData, drawIndex: u32) -> VertexOut {
 let v = vertexHook(fetched);
@@ -196,6 +223,8 @@ var out: VertexOut;
 out.worldPosition = v.position;
 out.normal = v.normal;
 out.uv = v.uv;
+out.uv1 = v.uv1;
+out.color = v.color;
 out.material = materialIndex;
 out.receiveShadow = draws[drawIndex].receiveShadow;
 let shadowNormal = select(1.0, -1.0, VARIANT == 1u) * normalize(v.normal);
@@ -203,7 +232,7 @@ out.shadowCoord = frame.lightViewProj * vec4f(v.position + shadowNormal * frame.
 if (VARIANT == 1u) {
 let m = materials[materialIndex];
 var offset = m.misc.x * normalize(v.normal);
-let widthUv = slotUv(m, SLOT_OUTLINE_WIDTH, v.uv);
+let widthUv = slotUvOf(m, SLOT_OUTLINE_WIDTH, v.uv, v.uv1);
 offset *= textureSampleLevel(outlineWidthTexture, outlineWidthSampler, widthUv, slotLayer(m, SLOT_OUTLINE_WIDTH), 0.0).g;
 if (m.flags.z == OUTLINE_SCREEN) {
 let viewZ = -(frame.view * vec4f(v.position, 1.0)).z;
@@ -221,12 +250,20 @@ fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawInde
 return vertexStage(fetchVertex(drawIndex, vertexIndex), drawIndex);
 }
 fn inputVertex(a: vec4f, b: vec3f, material: u32) -> VertexData {
-return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, material);
+return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, material, b.yz, vec4f(1.0));
 }
 @vertex
 fn vsInput(@location(0) a: vec4f, @location(1) b: vec3f, @location(2) material: u32,
+@location(3) uv1: vec2f, @location(4) color: vec4f,
 @builtin(instance_index) drawIndex: u32) -> VertexOut {
-return vertexStage(inputVertex(a, b, material), drawIndex);
+var v = inputVertex(a, b, material);
+if (draws[drawIndex].extras != 0u) {
+v.color = color;
+if (uv1.x < 1e29) {
+v.uv1 = uv1;
+}
+}
+return vertexStage(v, drawIndex);
 }
 struct ShadowOut {
 @builtin(position) position: vec4f,
@@ -278,7 +315,12 @@ let q = distance / color.w;
 let window = clamp(1.0 - q * q * q * q, 0.0, 1.0);
 falloff *= window * window;
 }
-return LightSample(toLight / max(distance, 1e-6), color.rgb * falloff);
+let direction = toLight / max(distance, 1e-6);
+if (p.w > 1.5) {
+let cone = frame.lightParams[index];
+falloff *= smoothstep(cone.y, cone.z, dot(direction, frame.lightDirections[index].xyz));
+}
+return LightSample(direction, color.rgb * falloff);
 }
 fn ambientAt(n: vec3f) -> vec3f {
 return frame.ambient.rgb + mix(frame.ground.rgb, frame.sky.rgb, 0.5 * n.y + 0.5);
@@ -304,6 +346,71 @@ sum += textureSampleCompareLevel(shadowMap, shadowSampler, c.xy + vogelDiskSampl
 }
 let shadow = select(1.0, sum * 0.2, inFrustum);
 return mix(1.0, shadow, frame.shadow.w);
+}
+const TONE_NONE: u32 = 0u;
+const TONE_REINHARD: u32 = 1u;
+const TONE_CINEON: u32 = 2u;
+const TONE_ACES: u32 = 3u;
+const TONE_AGX: u32 = 4u;
+const TONE_NEUTRAL: u32 = 5u;
+fn acesFit(v: vec3f) -> vec3f {
+let a = v * (v + 0.0245786) - 0.000090537;
+let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+return a / b;
+}
+fn agxContrast(x: vec3f) -> vec3f {
+let x2 = x * x;
+let x4 = x2 * x2;
+return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+fn toneMap(color: vec3f) -> vec3f {
+let mode = u32(frame.shadowInfo.w);
+if (mode == TONE_REINHARD) {
+return clamp(color / (vec3f(1.0) + color), vec3f(0.0), vec3f(1.0));
+}
+if (mode == TONE_CINEON) {
+let c = max(vec3f(0.0), color - 0.004);
+return pow((c * (6.2 * c + 0.5)) / (c * (6.2 * c + 1.7) + 0.06), vec3f(2.2));
+}
+if (mode == TONE_ACES) {
+let toAces = mat3x3f(vec3f(0.59719, 0.07600, 0.02840), vec3f(0.35458, 0.90834, 0.13383), vec3f(0.04823, 0.01566, 0.83777));
+let fromAces = mat3x3f(vec3f(1.60475, -0.10208, -0.00327), vec3f(-0.53108, 1.10813, -0.07276), vec3f(-0.07367, -0.00605, 1.07602));
+return clamp(fromAces * acesFit(toAces * (color / 0.6)), vec3f(0.0), vec3f(1.0));
+}
+if (mode == TONE_AGX) {
+let toRec2020 = mat3x3f(vec3f(0.6274, 0.0691, 0.0164), vec3f(0.3293, 0.9195, 0.0880), vec3f(0.0433, 0.0113, 0.8956));
+let fromRec2020 = mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006), vec3f(-0.0728, -0.0083, 1.1187));
+let inset = mat3x3f(vec3f(0.856627153315983, 0.137318972929847, 0.11189821299995),
+vec3f(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
+vec3f(0.0482516061458583, 0.101439036467562, 0.811302368396859));
+let outset = mat3x3f(vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
+vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
+vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));
+let minEv = -12.47393;
+let maxEv = 4.026069;
+var c = inset * (toRec2020 * color);
+c = clamp((log2(max(c, vec3f(1e-10))) - minEv) / (maxEv - minEv), vec3f(0.0), vec3f(1.0));
+c = outset * agxContrast(c);
+c = fromRec2020 * pow(max(vec3f(0.0), c), vec3f(2.2));
+return clamp(c, vec3f(0.0), vec3f(1.0));
+}
+if (mode == TONE_NEUTRAL) {
+let startCompression = 0.8 - 0.04;
+let desaturation = 0.15;
+let x = min(color.r, min(color.g, color.b));
+let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+var c = color - offset;
+let peak = max(c.r, max(c.g, c.b));
+if (peak < startCompression) {
+return clamp(c, vec3f(0.0), vec3f(1.0));
+}
+let d = 1.0 - startCompression;
+let newPeak = 1.0 - d * d / (peak + d - startCompression);
+c *= newPeak / peak;
+let g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+return clamp(mix(c, vec3f(newPeak), g), vec3f(0.0), vec3f(1.0));
+}
+return clamp(color, vec3f(0.0), vec3f(1.0));
 }
 fn tangentFrame(position: vec3f, n: vec3f, uv: vec2f) -> mat3x3f {
 let q0 = dpdx(position);
@@ -338,7 +445,7 @@ let soft = mix(0.04, 1.0, roughness);
 let up = smoothstep(-soft, soft, d.y);
 let body = mix(frame.envGround.rgb, frame.envSky.rgb, up);
 let band = 1.0 - smoothstep(0.0, mix(0.2, 1.0, roughness), abs(d.y));
-return mix(body, frame.envHorizon.rgb, band * (1.0 - 0.5 * roughness));
+return mix(body, frame.envHorizon.rgb, band * (1.0 - 0.5 * roughness)) * frame.envParams.x;
 }
 fn environmentDiffuse(n: vec3f) -> vec3f {
 return environmentRadiance(n, 1.0);
@@ -371,7 +478,7 @@ let denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
 return visibility * a2 / (PI * denom * denom);
 }
 fn shadeStandard(m: Material, base: vec3f, position: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32, shadow: f32,
-mr: vec3f, occlusion: f32, coatNormal: vec3f, emissive: vec3f) -> vec3f {
+mr: vec3f, occlusion: f32, coatNormal: vec3f, emissive: vec3f, lightmap: vec3f) -> vec3f {
 let hasMr = hasTexture(m, SLOT_METALLIC_ROUGHNESS);
 let metallic = m.misc.z * select(1.0, mr.b, hasMr);
 let roughness = clamp(max(m.misc.w * select(1.0, mr.g, hasMr), 0.045) + geometryRoughness, 0.045, 1.0);
@@ -412,7 +519,7 @@ coatSpecular += dotNLcoat * lightColor * fresnelSchlick(vec3f(0.04), 1.0, dotVH)
 let ao = select(1.0, (occlusion - 1.0) * m.shading.w + 1.0, hasTexture(m, SLOT_OCCLUSION));
 let dielectric = multiscattering(fab, dielectricF0, f90);
 let dielectricTotal = dielectric.single + dielectric.multi;
-var indirect = ambientAt(n) * diffuse / PI * (1.0 - dielectricTotal);
+var indirect = (ambientAt(n) / PI + lightmap) * diffuse * (1.0 - dielectricTotal);
 var indirectSpecular = vec3f(0.0);
 if (hasEnvironment()) {
 let metal = multiscattering(fab, base, f90);
@@ -455,13 +562,14 @@ let c = cos(phase);
 let s = sin(phase);
 uv = mat2x2f(c, -s, s, c) * (uv - 0.5) + 0.5;
 uv += m.uvAnimation.xy * t * mask;
-let baseSample = textureSample(baseTexture, baseSampler, slotUv(m, SLOT_BASE, uv), slotLayer(m, SLOT_BASE));
-let shadeSample = textureSample(shadeTexture, shadeSampler, slotUv(m, SLOT_SHADE, uv), slotLayer(m, SLOT_SHADE)).rgb;
-let shiftSample = textureSample(shadingShiftTexture, shadingShiftSampler, slotUv(m, SLOT_SHADING_SHIFT, uv), slotLayer(m, SLOT_SHADING_SHIFT)).r;
-let normalUv = slotUv(m, SLOT_NORMAL, uv);
+let uv1 = in.uv1;
+let baseSample = textureSample(baseTexture, baseSampler, slotUvOf(m, SLOT_BASE, uv, uv1), slotLayer(m, SLOT_BASE));
+let shadeSample = textureSample(shadeTexture, shadeSampler, slotUvOf(m, SLOT_SHADE, uv, uv1), slotLayer(m, SLOT_SHADE)).rgb;
+let shiftSample = textureSample(shadingShiftTexture, shadingShiftSampler, slotUvOf(m, SLOT_SHADING_SHIFT, uv, uv1), slotLayer(m, SLOT_SHADING_SHIFT)).r;
+let normalUv = slotUvOf(m, SLOT_NORMAL, uv, uv1);
 let normalSample = textureSample(normalTexture, normalSampler, normalUv, slotLayer(m, SLOT_NORMAL)).xyz;
-let rimSample = textureSample(rimTexture, rimSampler, slotUv(m, SLOT_RIM, uv), slotLayer(m, SLOT_RIM)).rgb;
-let emissiveSample = textureSample(emissiveTexture, emissiveSampler, slotUv(m, SLOT_EMISSIVE, uv), slotLayer(m, SLOT_EMISSIVE)).rgb;
+let rimSample = textureSample(rimTexture, rimSampler, slotUvOf(m, SLOT_RIM, uv, uv1), slotLayer(m, SLOT_RIM)).rgb;
+let emissiveSample = textureSample(emissiveTexture, emissiveSampler, slotUvOf(m, SLOT_EMISSIVE, uv, uv1), slotLayer(m, SLOT_EMISSIVE)).rgb;
 let geometric = normalize(in.normal);
 var n = geometric;
 let doubleSided = (m.flags.w & FLAG_DOUBLE_SIDED) != 0u && !outline;
@@ -489,8 +597,13 @@ var shadow = 1.0;
 if (frame.shadowInfo.y != 0.0 && in.receiveShadow != 0u) {
 shadow = shadowAt(in.shadowCoord, in.position.xy);
 }
-let surface = Surface(uv, in.worldPosition, n, viewDir, in.material, outline, shadow);
-var base = baseColorHook(surface, m.baseColor * baseSample);
+let surface = Surface(uv, in.worldPosition, n, viewDir, in.material, outline, shadow, uv1, in.color);
+let model = m.flags.y;
+var tint = vec4f(1.0);
+if (model != SHADING_MTOON) {
+tint = in.color;
+}
+var base = baseColorHook(surface, m.baseColor * baseSample * tint);
 if (m.flags.x == ALPHA_MASK && base.a < m.misc.y) {
 discard;
 }
@@ -498,7 +611,6 @@ if (m.flags.x != 2u) {
 base.a = 1.0;
 }
 var color: vec3f;
-let model = m.flags.y;
 if (model == SHADING_MTOON) {
 let shadeColor = m.shadeColor.rgb * shadeSample;
 let shiftScale = select(0.0, m.shading.w, hasTexture(m, SLOT_SHADING_SHIFT));
@@ -530,13 +642,23 @@ if (outline) {
 color = outlineHook(surface, color);
 }
 } else if (model == SHADING_STANDARD) {
+let lightmap = select(vec3f(0.0), rimSample * m.coat.w, hasTexture(m, SLOT_LIGHTMAP));
 color = shadeStandard(m, base.rgb, in.worldPosition, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample,
-surfaceNormal, emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample));
+surfaceNormal, emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample), lightmap);
 } else {
 color = base.rgb;
 }
 let result = finalHook(surface, vec4f(color, base.a));
-return vec4f(linearToSrgb(clamp(result.rgb * frame.sky.w, vec3f(0.0), vec3f(1.0))), result.a);
+var encoded = linearToSrgb(toneMap(result.rgb * frame.sky.w));
+if (frame.fogParams.z != 0.0) {
+let depth = -(frame.view * vec4f(in.worldPosition, 1.0)).z;
+var amount = smoothstep(frame.fogParams.x, frame.fogParams.y, depth);
+if (frame.fogParams.z > 1.5) {
+amount = 1.0 - exp(-frame.fog.w * frame.fog.w * depth * depth);
+}
+encoded = mix(encoded, frame.fog.rgb, amount);
+}
+return vec4f(encoded, result.a);
 }
 )wgsl";
 
@@ -749,6 +871,69 @@ let o = (chunk.output + lane) * 2u;
 let e = octEncode(n);
 skinned[o] = vec4f(p, e.x);
 skinned[o + 1u] = vec4f(e.y, row0.w, row1.w, bitcast<f32>(chunk.material));
+}
+)wgsl";
+
+inline constexpr char sky_wgsl[] = R"wgsl(const PI: f32 = 3.141592653589793;
+struct Frame {
+viewProj: mat4x4f,
+view: mat4x4f,
+cameraPosition: vec4f,
+lightDirection: vec4f,
+lightColor: vec4f,
+ambient: vec4f,
+lightViewProj: mat4x4f,
+shadow: vec4f,
+shadowInfo: vec4f,
+sky: vec4f,
+ground: vec4f,
+envSky: vec4f,
+envHorizon: vec4f,
+envGround: vec4f,
+envParams: vec4f,
+background: vec4f,
+};
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(2) var envTexture: texture_2d<f32>;
+@group(1) @binding(3) var envSampler: sampler;
+struct SkyOut {
+@builtin(position) position: vec4f,
+@location(0) ndc: vec2f,
+};
+@vertex
+fn vs(@builtin(vertex_index) index: u32) -> SkyOut {
+let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u)) * 2.0 - 1.0;
+var out: SkyOut;
+out.position = vec4f(corner, 1.0, 1.0);
+out.ndc = corner;
+return out;
+}
+fn linearToSrgb(c: vec3f) -> vec3f {
+let lo = c * 12.92;
+let hi = 1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055;
+return select(hi, lo, c <= vec3f(0.0031308));
+}
+@fragment
+fn fs(in: SkyOut) -> @location(0) vec4f {
+let p11 = frame.lightDirection.w;
+let ray = normalize(vec3f(in.ndc.x * frame.background.w / p11, in.ndc.y / p11, -1.0));
+let d = vec3f(dot(frame.view[0].xyz, ray), dot(frame.view[1].xyz, ray), dot(frame.view[2].xyz, ray));
+let blur = frame.background.y;
+var color: vec3f;
+if (frame.background.z > 0.5) {
+let u = atan2(d.z, d.x) / (2.0 * PI) + 0.5 + frame.envParams.z;
+let v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI;
+let last = frame.envParams.y;
+color = textureSampleLevel(envTexture, envSampler, vec2f(u, v), blur * max(last - 2.0, 0.0)).rgb;
+} else {
+let soft = mix(0.04, 1.0, blur);
+let up = smoothstep(-soft, soft, d.y);
+let body = mix(frame.envGround.rgb, frame.envSky.rgb, up);
+let band = 1.0 - smoothstep(0.0, mix(0.2, 1.0, blur), abs(d.y));
+color = mix(body, frame.envHorizon.rgb, band * (1.0 - 0.5 * blur));
+}
+color *= frame.background.x * frame.sky.w;
+return vec4f(linearToSrgb(clamp(color, vec3f(0.0), vec3f(1.0))), 1.0);
 }
 )wgsl";
 

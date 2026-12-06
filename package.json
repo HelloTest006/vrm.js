@@ -13,6 +13,8 @@
     "dev": "vite examples",
     "viewer": "vite examples --open /app/",
     "smoke": "node scripts/smoke-viewer.mjs",
+    "smoke:scene": "node scripts/smoke-scene.mjs",
+    "smoke:rooms": "node scripts/smoke-rooms.mjs",
     "golden": "node scripts/golden.mjs",
     "bench:fetch": "node scripts/fetch-models.mjs",
     "bench:baseline": "node scripts/bench.mjs",

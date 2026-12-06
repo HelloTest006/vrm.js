@@ -48,9 +48,9 @@
           <button id="openAnimation">Open animation…</button>
           <button id="resetView">Reset view</button>
         </div>
-        <input type="file" id="file" accept=".vrm,.glb" hidden />
+        <input type="file" id="file" accept=".vrm" hidden />
         <input type="file" id="animationFile" accept=".vrma" hidden />
-        <p class="hint">Drag to turn, right-drag or shift-drag to move, wheel to zoom. Drop .vrm / .glb models and .vrma animations anywhere.</p>
+        <p class="hint">Drag to turn, right-drag or shift-drag to move, wheel to zoom. Drop .vrm models, .glb or .gltf scenery (with its other files), .vrma animations and saved scenes anywhere.</p>
         <div id="message"></div>
 
         <h2>Model</h2>
@@ -64,6 +64,41 @@
         <label class="check"><input type="checkbox" id="physics" /> Enhanced hair and cloth physics</label>
         <label class="slider"><span>Light angle</span><input type="range" id="lightAngle" min="-180" max="180" value="35" /></label>
         <label class="slider"><span>Brightness</span><input type="range" id="brightness" min="20" max="200" value="100" /></label>
+
+        <h2>Scenery</h2>
+        <label class="check"><input type="checkbox" id="room" /> Demo room</label>
+        <label class="check"><input type="checkbox" id="sky" /> Sky backdrop</label>
+        <label class="check"><input type="checkbox" id="fog" /> Fog</label>
+        <label class="check"><input type="checkbox" id="sceneryLights" checked /> Lights in scenery files</label>
+        <label class="slider"><span>Tone mapping</span>
+          <select id="toneMapping">
+            <option value="none">none</option>
+            <option value="neutral">neutral</option>
+            <option value="aces">ACES</option>
+            <option value="agx">AgX</option>
+            <option value="reinhard">Reinhard</option>
+          </select>
+        </label>
+        <div class="buttons">
+          <button id="openScenery">Add scenery…</button>
+          <button id="clearScenery" hidden>Remove added</button>
+        </div>
+        <div class="buttons">
+          <button id="saveScene">Save scene</button>
+          <button id="openScene">Open scene…</button>
+        </div>
+        <input type="file" id="sceneryFile" accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2" multiple hidden />
+        <input type="file" id="sceneFile" accept=".vrmscene,.zip,.json" hidden />
+        <label class="slider"><span>Camera</span>
+          <select id="cameraPreset">
+            <option value="">free</option>
+            <option value="front">front</option>
+            <option value="closeup">close-up</option>
+            <option value="side">side</option>
+            <option value="wide">wide</option>
+          </select>
+        </label>
+        <div id="sceneryInfo" class="hint">none</div>
 
         <h2>Animation</h2>
         <div id="animationInfo" class="hint">none loaded</div>

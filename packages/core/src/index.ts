@@ -36,6 +36,10 @@ interface CoreExports {
   vrm_world_set_lights(world: number, count: number, lights: number): number;
   vrm_world_set_hemisphere(world: number, sky: number, ground: number): void;
   vrm_world_set_exposure(world: number, exposure: number): void;
+  vrm_world_set_fog(world: number, mode: number, color: number, near: number, far: number, density: number): void;
+  vrm_world_set_tone_mapping(world: number, mode: number): void;
+  vrm_world_culled_cells(world: number): number;
+  vrm_world_draw_calls(world: number): number;
   vrm_world_set_environment(world: number, desc: number): number;
   vrm_avatar_attach(world: number, avatar: number, parent: number, node: number, matrix: number): number;
   vrm_avatar_detach(world: number, avatar: number): void;
@@ -44,6 +48,11 @@ interface CoreExports {
   vrm_world_set_shadow(world: number, desc: number): number;
   vrm_world_shadow_matrix(world: number): number;
   vrm_avatar_set_shadow(world: number, avatar: number, cast: number, receive: number): void;
+  vrm_avatar_set_static(world: number, avatar: number, isStatic: number): void;
+  vrm_avatar_invalidate(world: number, avatar: number): void;
+  vrm_avatar_set_visible(world: number, avatar: number, visible: number): void;
+  vrm_world_skinned_chunks(world: number): number;
+  vrm_world_culled_avatars(world: number): number;
   vrm_avatar_create(world: number, nodeCount: number, parents: number, trs: number): number;
   vrm_avatar_destroy(world: number, avatar: number): void;
   vrm_avatar_node_trs(world: number, avatar: number): number;
@@ -220,6 +229,8 @@ export const TextureSlot = {
   MetallicRoughness: 1,
   /** Standard shading: glTF occlusionTexture (shares the ShadingShift slot). */
   Occlusion: 2,
+  /** Standard shading: baked light (shares the Rim slot). */
+  Lightmap: 4,
 } as const;
 export type TextureSlot = (typeof TextureSlot)[keyof typeof TextureSlot];
 export const TEXTURE_SLOT_COUNT = 9;
@@ -236,6 +247,8 @@ export interface TextureBinding {
   sampler?: number;
   /** 2x3 row-major affine UV transform; defaults to identity. */
   uvTransform?: UvTransform;
+  /** The UV set it is sampled with: 0 (the default) or 1. */
+  texCoord?: number;
 }
 
 /** MToon parameters, named as in VRMC_materials_mtoon (defaults are the schema's). */
@@ -272,6 +285,8 @@ export interface MaterialDesc {
   baseColorTexture?: number;
   /** Sampler handle from `addSampler`, or 0 for the default. */
   sampler?: number;
+  /** The UV set the base texture is sampled with: 0 (the default) or 1. */
+  texCoord?: number;
   renderQueueOffset?: number;
   /** Defaults to unlit. */
   shading?: Shading;
@@ -294,6 +309,8 @@ export interface MaterialDesc {
   specular?: { factor?: number; color?: Rgb };
   /** Standard shading: a clear lacquer layer on top (KHR_materials_clearcoat). */
   clearcoat?: { factor: number; roughness?: number };
+  /** Standard shading: scales the Lightmap texture. Default 1. */
+  lightmapIntensity?: number;
 }
 
 /** Light from all around; see `World.setEnvironment`. Colours are linear. */
@@ -307,6 +324,10 @@ export interface EnvironmentDesc {
   texture?: number;
   /** Radians about +Y. */
   rotation?: number;
+  /** Draws the environment behind everything: its brightness as a backdrop. 0 (the default): not drawn. */
+  background?: number;
+  /** How blurred the backdrop is, 0 (sharp) to 1. */
+  backgroundBlur?: number;
 }
 
 /** Material colours that can be set and that expressions can bind (VRM_COLOR_BIND_*). */
@@ -323,6 +344,10 @@ export interface PrimitiveDesc {
   positions: Float32Array;
   normals?: Float32Array | null;
   uvs?: Float32Array | null;
+  /** The second UV set, x2 per vertex. */
+  uvs1?: Float32Array | null;
+  /** Vertex colours: linear RGBA, x4 per vertex. */
+  colors?: Float32Array | null;
   joints?: Uint16Array | null;
   weights?: Float32Array | null;
   indices?: Uint16Array | Uint32Array | null;
@@ -486,11 +511,20 @@ export const SpringParam = { HitRadius: 0, Stiffness: 1, GravityPower: 2, DragFo
 /** Spring physics beyond three-vrm's (`World.setSpringFlags`); all off by default. */
 export const SpringFlags = { TimeCorrected: 1, BoneCollision: 2 } as const;
 /** Most lights a world takes (`World.setLights`). */
-export const MAX_LIGHTS = 4;
+export const MAX_LIGHTS = 16;
+
+/** How bright colours are brought into the displayable range (`World.setToneMapping`). */
+export const ToneMapping = { None: 0, Reinhard: 1, Cineon: 2, Aces: 3, Agx: 4, Neutral: 5 } as const;
+export type ToneMapping = (typeof ToneMapping)[keyof typeof ToneMapping];
+
+/** Fog for `World.setFog`; `color` is sRGB, like the clear colour. */
+export type FogDesc =
+  | { color: Rgb; near: number; far: number }
+  | { color: Rgb; density: number };
 
 /** A light for `World.setLights`: colours are linear and already multiplied by intensity. */
 export interface LightDesc {
-  type: 'directional' | 'point';
+  type: 'directional' | 'point' | 'spot';
   /** The way the light travels. For a point key light: the direction its shadow is rendered along. */
   direction: Rgb;
   /** Point lights: where it is. */
@@ -500,6 +534,9 @@ export interface LightDesc {
   distance?: number;
   /** Point lights: falloff exponent. Default 2 (physical). */
   decay?: number;
+  /** Spot lights: the half angles (radians) where the cone starts to fade and where it ends. */
+  innerCone?: number;
+  outerCone?: number;
 }
 
 export interface SpringColliderDesc {
@@ -651,6 +688,8 @@ export class World {
     const slots = Array.from({ length: TEXTURE_SLOT_COUNT }, (_, i) =>
       i === 0 ? undefined : desc.textures?.[i as Exclude<TextureSlot, 0>],
     );
+    // Bit per slot sampled with the second UV set.
+    const texCoords = slots.reduce((bits, slot, i) => bits | (slot?.texCoord === 1 ? 1 << i : 0), desc.texCoord === 1 ? 1 : 0);
     try {
       const ptr = this.#scratch.words([
         ...desc.baseColor.map(f),
@@ -694,6 +733,8 @@ export class World {
         ...rgb(desc.specular?.color, [1, 1, 1]),
         f(desc.clearcoat?.factor ?? 0),
         f(desc.clearcoat?.roughness ?? 0),
+        u(texCoords),
+        f(desc.lightmapIntensity ?? 1),
       ]);
       return this.#check(this.#exports.vrm_world_add_material(this.#live(), ptr), 'material');
     } finally {
@@ -794,6 +835,55 @@ export class World {
     this.#exports.vrm_avatar_set_shadow(this.#live(), avatar, cast ? 1 : 0, receive ? 1 : 0);
   }
 
+  /**
+   * Scenery: a static avatar is posed and skinned once, then costs nothing
+   * per frame beyond its draws, which are skipped while it is out of view.
+   * Moving it updates it; after writing its node transforms or morph
+   * weights call `invalidateAvatar`. Animations and springs do not run on it.
+   */
+  setAvatarStatic(avatar: number, isStatic: boolean): void {
+    this.#info(avatar);
+    this.#exports.vrm_avatar_set_static(this.#live(), avatar, isStatic ? 1 : 0);
+  }
+
+  /** Poses and skins a static avatar again on the next frame. */
+  invalidateAvatar(avatar: number): void {
+    this.#exports.vrm_avatar_invalidate(this.#live(), avatar);
+  }
+
+  /** Hidden avatars are neither skinned nor drawn. */
+  setAvatarVisible(avatar: number, visible: boolean): void {
+    this.#info(avatar);
+    this.#exports.vrm_avatar_set_visible(this.#live(), avatar, visible ? 1 : 0);
+  }
+
+  /** Last frame: vertex chunks skinned (primitives on WebGL2), and static avatars skipped as out of view. */
+  get frameStats(): { skinnedChunks: number; culledAvatars: number; culledCells: number; drawCalls: number } {
+    const w = this.#live();
+    return {
+      skinnedChunks: this.#exports.vrm_world_skinned_chunks(w),
+      culledAvatars: this.#exports.vrm_world_culled_avatars(w),
+      culledCells: this.#exports.vrm_world_culled_cells(w),
+      drawCalls: this.#exports.vrm_world_draw_calls(w),
+    };
+  }
+
+  /** Fog: surfaces fade to a colour with distance from the camera. `null` turns it off. */
+  setFog(fog: FogDesc | null): void {
+    try {
+      const color = this.#scratch.copy(new Float32Array(fog?.color ?? [0, 0, 0]));
+      if (!fog) this.#exports.vrm_world_set_fog(this.#live(), 0, color, 0, 1, 0);
+      else if ('density' in fog) this.#exports.vrm_world_set_fog(this.#live(), 2, color, 0, 1, fog.density);
+      else this.#exports.vrm_world_set_fog(this.#live(), 1, color, fog.near, fog.far, 0);
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  setToneMapping(mode: ToneMapping): void {
+    this.#exports.vrm_world_set_tone_mapping(this.#live(), mode);
+  }
+
   /** Every light at once (1 to MAX_LIGHTS); the first is the key light, which casts the shadow. */
   setLights(lights: readonly LightDesc[]): void {
     if (lights.length < 1 || lights.length > MAX_LIGHTS) throw new Error(`VRM.js: a world takes 1 to ${MAX_LIGHTS} lights`);
@@ -801,12 +891,14 @@ export class World {
     try {
       const ptr = this.#scratch.words(
         lights.flatMap((l) => [
-          ['u', l.type === 'point' ? 1 : 0] as const,
+          ['u', l.type === 'point' ? 1 : l.type === 'spot' ? 2 : 0] as const,
           ...l.direction.map(f),
           ...(l.position ?? [0, 0, 0]).map(f),
           ...l.color.map(f),
           f(l.distance ?? 0),
           f(l.decay ?? 2),
+          f(l.innerCone ?? 0),
+          f(l.outerCone ?? Math.PI / 4),
         ]),
       );
       this.#check(this.#exports.vrm_world_set_lights(this.#live(), lights.length, ptr), 'lights');
@@ -845,6 +937,8 @@ export class World {
         f(desc.intensity ?? 0),
         ['u', desc.texture ?? 0],
         f(desc.rotation ?? 0),
+        f(desc.background ?? 0),
+        f(desc.backgroundBlur ?? 0),
       ]);
       this.#check(this.#exports.vrm_world_set_environment(this.#live(), ptr), 'environment');
     } finally {
@@ -934,6 +1028,8 @@ export class World {
     };
     need('normals', desc.normals, 3);
     need('uvs', desc.uvs, 2);
+    need('uvs1', desc.uvs1, 2);
+    need('colors', desc.colors, 4);
     need('joints', desc.joints, 4);
     need('weights', desc.weights, 4);
     const targets = desc.morphTargetCount ?? 0;
@@ -958,6 +1054,8 @@ export class World {
         ['u', targets ? s.copy(desc.morphPositions) : 0],
         ['u', targets ? s.copy(desc.morphNormals) : 0],
         ['u', desc.firstPerson ?? FirstPerson.Both],
+        ['u', s.copy(desc.uvs1)],
+        ['u', s.copy(desc.colors)],
       ]);
       return this.#check(this.#exports.vrm_avatar_add_primitive(this.#live(), avatar, ptr), 'primitive');
     } finally {

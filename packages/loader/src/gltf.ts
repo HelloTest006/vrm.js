@@ -21,6 +21,11 @@ export interface GltfBufferView {
   byteOffset?: number;
   byteLength: number;
   byteStride?: number;
+  extensions?: {
+    EXT_meshopt_compression?: GltfMeshoptView;
+    KHR_meshopt_compression?: GltfMeshoptView;
+    [name: string]: unknown;
+  };
 }
 
 export interface GltfNode {
@@ -42,6 +47,10 @@ export interface GltfPrimitive {
   material?: number;
   mode?: number;
   targets?: Record<string, number>[];
+  extensions?: {
+    KHR_draco_mesh_compression?: { bufferView: number; attributes: Record<string, number> };
+    [name: string]: unknown;
+  };
 }
 
 export interface GltfMesh {
@@ -83,6 +92,7 @@ export interface GltfMaterial {
   extensions?: {
     VRMC_materials_mtoon?: GltfMToon;
     KHR_materials_unlit?: object;
+    MOZ_lightmap?: GltfTextureInfo & { intensity?: number };
     KHR_materials_emissive_strength?: { emissiveStrength?: number };
     VRMC_materials_hdr_emissiveMultiplier?: { emissiveMultiplier?: number };
     KHR_materials_ior?: { ior?: number };
@@ -130,6 +140,22 @@ export interface GltfMToon {
 export interface GltfTexture {
   source?: number;
   sampler?: number;
+  extensions?: {
+    KHR_texture_basisu?: { source?: number };
+    EXT_texture_webp?: { source?: number };
+    EXT_texture_avif?: { source?: number };
+    [name: string]: unknown;
+  };
+}
+
+/** KHR_lights_punctual. */
+export interface GltfLight {
+  name?: string;
+  type: 'directional' | 'point' | 'spot';
+  color?: number[];
+  intensity?: number;
+  range?: number;
+  spot?: { innerConeAngle?: number; outerConeAngle?: number };
 }
 
 export interface GltfImage {
@@ -169,4 +195,15 @@ export interface Gltf {
   samplers?: GltfSampler[];
   animations?: GltfAnimation[];
   extensions?: Record<string, unknown>;
+}
+
+/** A meshopt-compressed buffer view (`EXT_meshopt_compression` and `KHR_meshopt_compression`). */
+export interface GltfMeshoptView {
+  buffer: number;
+  byteOffset?: number;
+  byteLength: number;
+  byteStride: number;
+  count: number;
+  mode: string;
+  filter?: string;
 }

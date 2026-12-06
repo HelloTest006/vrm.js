@@ -24,7 +24,12 @@ using namespace protocol;
 
 namespace {
 
-constexpr uint32_t kFrameUniformBytes = 576;
+constexpr uint32_t kFrameUniformBytes = 1456;
+constexpr float kNoUv1 = 1e30f;            // ExtraVertex: no second UV set
+constexpr uint32_t kExtraStubBytes = 64;   // the extras buffer while nothing uses it
+constexpr uint32_t kCellTriangles = 2048;  // most triangles in a mesh cell
+constexpr uint32_t kCellBridge = 768;      // culled indices drawn anyway to join two visible runs
+constexpr uint32_t kTexCoordShift = 20;    // GpuMaterial flags: bit per slot sampled with the second UV set
 constexpr uint32_t kParamsBytes = 16;
 constexpr uint32_t kNone = 0xffffffffu;
 constexpr uint32_t kNoMorph = 0xffffffffu;
@@ -50,6 +55,78 @@ void dispatchFor(CommandStream& out, uint32_t invocations) {
   const uint32_t x = std::min(groups, kMaxWorkgroupsPerDimension);
   const uint32_t y = (groups + kMaxWorkgroupsPerDimension - 1) / kMaxWorkgroupsPerDimension;
   out.emit(Op::Dispatch, x, y, 1);
+}
+
+// Orders a triangle list into spatially compact cells of at most
+// kCellTriangles (median splits along the longest axis of the centroids),
+// so the parts of a large static mesh can be culled separately.
+void buildCells(const float* positions, uint32_t* indices, uint32_t indexCount, std::vector<MeshCell>& cells) {
+  const uint32_t triangles = indexCount / 3;
+  if (triangles == 0) return;
+  std::vector<float> centroids(size_t(triangles) * 3);
+  std::vector<uint32_t> order(triangles);
+  for (uint32_t t = 0; t < triangles; ++t) {
+    order[t] = t;
+    for (int k = 0; k < 3; ++k) {
+      centroids[size_t(t) * 3 + k] = (positions[size_t(indices[t * 3]) * 3 + k] + positions[size_t(indices[t * 3 + 1]) * 3 + k] +
+                                      positions[size_t(indices[t * 3 + 2]) * 3 + k]) / 3.0f;
+    }
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> stack{{0u, triangles}}, leaves;
+  while (!stack.empty()) {
+    const auto [begin, end] = stack.back();
+    stack.pop_back();
+    if (end - begin <= kCellTriangles) {
+      leaves.emplace_back(begin, end);
+      continue;
+    }
+    float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+    for (uint32_t i = begin; i < end; ++i) {
+      for (int k = 0; k < 3; ++k) {
+        const float c = centroids[size_t(order[i]) * 3 + k];
+        lo[k] = std::min(lo[k], c), hi[k] = std::max(hi[k], c);
+      }
+    }
+    int axis = 0;
+    for (int k = 1; k < 3; ++k) {
+      if (hi[k] - lo[k] > hi[axis] - lo[axis]) axis = k;
+    }
+    const uint32_t mid = begin + (end - begin) / 2;
+    std::nth_element(order.begin() + begin, order.begin() + mid, order.begin() + end, [&](uint32_t x, uint32_t y) {
+      return centroids[size_t(x) * 3 + axis] < centroids[size_t(y) * 3 + axis];
+    });
+    stack.emplace_back(mid, end);
+    stack.emplace_back(begin, mid);
+  }
+  std::vector<uint32_t> sorted(size_t(triangles) * 3);
+  cells.reserve(leaves.size());
+  for (const auto& [begin, end] : leaves) {
+    // Within a cell the triangles keep the order the file had them in: the
+    // split leaves them shuffled, and neighbours drawn together reuse the
+    // vertices the GPU has just shaded.
+    std::sort(order.begin() + begin, order.begin() + end);
+    float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+    for (uint32_t i = begin; i < end; ++i) {
+      for (int c = 0; c < 3; ++c) {
+        const uint32_t index = indices[order[i] * 3 + c];
+        sorted[size_t(i) * 3 + c] = index;
+        for (int k = 0; k < 3; ++k) {
+          const float p = positions[size_t(index) * 3 + k];
+          lo[k] = std::min(lo[k], p), hi[k] = std::max(hi[k], p);
+        }
+      }
+    }
+    MeshCell cell{begin * 3, (end - begin) * 3, {}, 0};
+    float diagonal = 0;
+    for (int k = 0; k < 3; ++k) {
+      cell.center[k] = (lo[k] + hi[k]) * 0.5f;
+      diagonal += (hi[k] - lo[k]) * (hi[k] - lo[k]);
+    }
+    cell.radius = 0.5f * std::sqrt(diagonal);
+    if (!std::isfinite(cell.radius)) cell.radius = INFINITY;  // never culled
+    cells.push_back(cell);
+  }
+  std::memcpy(indices, sorted.data(), sorted.size() * 4);
 }
 
 // A 128-bit content hash (two independent 64-bit lanes) for sharing meshes.
@@ -150,6 +227,10 @@ World::World(uint32_t flags) : compute_((flags & VRM_WORLD_NO_COMPUTE) == 0) {
   activeBuffer_.usage = BufferUsage::Storage;
   chunkBuffer_.usage = BufferUsage::Storage;
   morphFlagBuffer_.usage = BufferUsage::Storage;
+  // Without compute the extras are vertex attributes of every draw, so the buffer is always full size.
+  extraBuffer_.usage = compute_ ? BufferUsage::Storage | BufferUsage::CopySrc
+                                : BufferUsage::Storage | BufferUsage::Vertex | BufferUsage::CopySrc;
+  extrasUsed_ = !compute_;
   setLight(lightDirection_, lightColor_);
 
   createSharedResources();
@@ -187,11 +268,12 @@ void World::createSharedResources() {
               sizeof shaders::material_wgsl - 1);
 
   frameLayout_ = newId();
-  setup_.emit(Op::CreateBindGroupLayout, frameLayout_, 4,
+  setup_.emit(Op::CreateBindGroupLayout, frameLayout_, 5,
               0, ShaderStage::Vertex | ShaderStage::Fragment, BindingType::UniformBuffer,
               1, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer,
               2, ShaderStage::Vertex | ShaderStage::Fragment, BindingType::ReadOnlyStorageBuffer,
-              3, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer);
+              3, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer,
+              4, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer);
   // Group 1: one texture per slot (bindings 0-8), then their samplers (9-17).
   materialLayout_ = newId();
   {
@@ -218,6 +300,13 @@ void World::createSharedResources() {
   setup_.emit(Op::CreatePipelineLayout, renderPipelineLayout_, 3, frameLayout_, materialLayout_, shadowLayout_);
   shadowPipelineLayout_ = newId();
   setup_.emit(Op::CreatePipelineLayout, shadowPipelineLayout_, 2, frameLayout_, materialLayout_);
+  skyShader_ = newId();
+  setup_.emit(Op::CreateShader, skyShader_, CommandStream::ptr(shaders::sky_wgsl), sizeof shaders::sky_wgsl - 1);
+  skyPipelineLayout_ = newId();
+  setup_.emit(Op::CreatePipelineLayout, skyPipelineLayout_, 2, frameLayout_, shadowLayout_);
+  skyPipeline_ = newId();
+  setup_.emit(Op::CreatePipeline, skyPipeline_, skyShader_, skyPipelineLayout_, Topology::TriangleList, CullMode::None,
+              0u, 0u, 0u, 0u, 0u);
   // three.js PCFShadowMap: linear filtering of less-equal comparisons.
   shadowSampler_ = newId();
   setup_.emit(Op::CreateSampler, shadowSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Nearest,
@@ -245,7 +334,11 @@ void World::createSharedResources() {
 
   // Arenas and per-frame buffers start small and grow on demand.
   growArena(sourceVertices_, {&sourceBuffer_}, 4096);
-  growArena(outputVertices_, {&skinnedBuffer_}, 4096);
+  if (!extrasUsed_) {
+    extraBuffer_.id = newId();
+    setup_.emit(Op::CreateBuffer, extraBuffer_.id, extraBuffer_.usage, kExtraStubBytes, 0);
+  }
+  growArena(outputVertices_, outputBuffers(), 4096);
   growArena(indices_, {&indexBuffer_}, 16384);
   growArena(accum_, {&accumBuffer_}, 1024);
   growArena(entries_, {&entryBuffer_}, 1024);
@@ -380,11 +473,13 @@ void World::recreateBindGroups() {
   if (paletteBindGroup_) cmds_.emit(Op::Destroy, ResourceKind::BindGroup, paletteBindGroup_);
   if (feedbackBindGroup_) cmds_.emit(Op::Destroy, ResourceKind::BindGroup, feedbackBindGroup_);
   frameBindGroup_ = newId();
-  cmds_.emit(Op::CreateBindGroup, frameBindGroup_, frameLayout_, 4,
+  cmds_.emit(Op::CreateBindGroup, frameBindGroup_, frameLayout_, 5,
              0, BindingKind::Buffer, frameUniform_, 0, kFrameUniformBytes,
              1, BindingKind::Buffer, drawBuffer_.id, 0, drawCapacity_,
              2, BindingKind::Buffer, materialBuffer_.id, 0, materialCapacity_,
-             3, BindingKind::Buffer, skinnedBuffer_.id, 0, outputVertices_.capacity() * skinnedBuffer_.elementBytes);
+             3, BindingKind::Buffer, skinnedBuffer_.id, 0, outputVertices_.capacity() * skinnedBuffer_.elementBytes,
+             4, BindingKind::Buffer, extraBuffer_.id, 0,
+             extrasUsed_ ? outputVertices_.capacity() * extraBuffer_.elementBytes : kExtraStubBytes);
   if (!compute_) {
     feedbackBindGroup_ = newId();
     cmds_.emit(Op::CreateBindGroup, feedbackBindGroup_, feedbackLayout_, 4,
@@ -436,7 +531,7 @@ uint32_t World::pipelineFor(uint32_t shader, bool doubleSided, bool blend, bool 
     out().emit(Op::CreatePipeline, id, shaders_[shader].gpuId, renderPipelineLayout_, Topology::TriangleList, cull,
                flags, outline ? kOutlineVariant : 0u, 0u, 0u, 0u);
   } else {
-    emitVertexInputPipeline(id, shaders_[shader].gpuId, renderPipelineLayout_, cull, flags, outline ? kOutlineVariant : 0u);
+    emitVertexInputPipeline(id, shaders_[shader].gpuId, renderPipelineLayout_, cull, flags, outline ? kOutlineVariant : 0u, true);
   }
   pipelines_.emplace_back(key, id);
   return id;
@@ -444,8 +539,19 @@ uint32_t World::pipelineFor(uint32_t shader, bool doubleSided, bool blend, bool 
 
 // Without compute, draws read the skinned vertex (see skinning.wgsl for the
 // layout) as attributes of vertex buffer 0, the feedback passes' output.
+// The main pass also reads the extras (second UV set, colour) from buffer 1.
 void World::emitVertexInputPipeline(uint32_t id, uint32_t shader, uint32_t layout, uint32_t cull, uint32_t flags,
-                                    uint32_t variant) {
+                                    uint32_t variant, bool extras) {
+  if (extras) {
+    out().emit(Op::CreatePipeline, id, shader, layout, Topology::TriangleList, cull,
+               flags | PipelineFlags::VertexInput, variant, skinnedBuffer_.elementBytes, extraBuffer_.elementBytes, 5u,
+               0u, 0u, VertexFormat::Float32x4, 0u,
+               0u, 1u, VertexFormat::Float32x3, 16u,
+               0u, 2u, VertexFormat::Uint32, 28u,
+               1u, 3u, VertexFormat::Float32x2, 0u,
+               1u, 4u, VertexFormat::Unorm16x4, 8u);
+    return;
+  }
   out().emit(Op::CreatePipeline, id, shader, layout, Topology::TriangleList, cull,
              flags | PipelineFlags::VertexInput, variant, skinnedBuffer_.elementBytes, 0u, 3u,
              0u, 0u, VertexFormat::Float32x4, 0u,
@@ -465,7 +571,7 @@ uint32_t World::shadowPipelineFor(uint32_t shader, uint32_t cull, bool alphaTest
     out().emit(Op::CreatePipeline, id, shaders_[shader].gpuId, shadowPipelineLayout_, Topology::TriangleList, cull,
                flags, 0u, 0u, 0u, 0u);
   } else {
-    emitVertexInputPipeline(id, shaders_[shader].gpuId, shadowPipelineLayout_, cull, flags, 0u);
+    emitVertexInputPipeline(id, shaders_[shader].gpuId, shadowPipelineLayout_, cull, flags, 0u, false);
   }
   pipelines_.emplace_back(key, id);
   return id;
@@ -712,7 +818,7 @@ uint32_t World::addMaterial(const vrm_material_desc& desc) {
   if (desc.alphaMode > VRM_ALPHA_BLEND || desc.shading > VRM_SHADING_STANDARD) return 0;
   if (desc.outlineMode > VRM_OUTLINE_SCREEN || desc.shader >= shaders_.size()) return 0;
   for (float v : {desc.ior, desc.specular, desc.specularColor[0], desc.specularColor[1], desc.specularColor[2],
-                  desc.clearcoat, desc.clearcoatRoughness}) {
+                  desc.clearcoat, desc.clearcoatRoughness, desc.lightmapIntensity}) {
     if (!std::isfinite(v) || v < 0) return 0;
   }
   if (desc.shader && shaders_[desc.shader].gpuId == 0) return 0;
@@ -757,6 +863,7 @@ uint32_t World::addMaterial(const vrm_material_desc& desc) {
   gpu.coat[0] = desc.ior > 0 ? desc.ior : 1.5f;
   gpu.coat[1] = std::clamp(desc.clearcoat, 0.0f, 1.0f);
   gpu.coat[2] = desc.clearcoatRoughness;
+  gpu.coat[3] = desc.lightmapIntensity;
   gpu.flags[0] = desc.alphaMode;
   gpu.flags[1] = desc.shading;
   gpu.flags[2] = desc.outlineMode;
@@ -766,6 +873,7 @@ uint32_t World::addMaterial(const vrm_material_desc& desc) {
     gpu.uv[i * 2 + 1][0] = uv[i][3], gpu.uv[i * 2 + 1][1] = uv[i][4], gpu.uv[i * 2 + 1][2] = uv[i][5];
   }
   if (desc.doubleSided) gpu.flags[3] |= kFlagDoubleSided;
+  gpu.flags[3] |= (desc.texCoords & ((1u << VRM_TEXTURE_SLOTS) - 1)) << kTexCoordShift;
 
   const bool blend = desc.alphaMode == VRM_ALPHA_BLEND;
   Material material;
@@ -883,16 +991,20 @@ bool World::setLights(uint32_t count, const vrm_light_desc* lights) {
   vrm_light_desc checked[VRM_MAX_LIGHTS];
   for (uint32_t i = 0; i < count; ++i) {
     vrm_light_desc& l = checked[i] = lights[i];
-    if (l.type > VRM_LIGHT_POINT) return false;
+    if (l.type > VRM_LIGHT_SPOT) return false;
     for (float v : {l.direction[0], l.direction[1], l.direction[2], l.position[0], l.position[1], l.position[2],
-                    l.color[0], l.color[1], l.color[2], l.distance, l.decay}) {
+                    l.color[0], l.color[1], l.color[2], l.distance, l.decay, l.innerCone, l.outerCone}) {
       if (!std::isfinite(v)) return false;
     }
-    if (l.distance < 0 || l.decay < 0) return false;
+    if (l.distance < 0 || l.decay < 0 || l.innerCone < 0 || l.outerCone < 0) return false;
+    if (l.type == VRM_LIGHT_SPOT) {
+      l.outerCone = std::clamp(l.outerCone, 0.001f, 1.5707963f);
+      l.innerCone = std::min(l.innerCone, l.outerCone);
+    }
     const float len = std::sqrt(l.direction[0] * l.direction[0] + l.direction[1] * l.direction[1] + l.direction[2] * l.direction[2]);
     // Only directional lights and the key light (for its shadow) need one.
     if (!(len > 0)) {
-      if (l.type == VRM_LIGHT_DIRECTIONAL) return false;
+      if (l.type != VRM_LIGHT_POINT) return false;
       l.direction[0] = 0, l.direction[1] = -1, l.direction[2] = 0;
     } else {
       for (float& v : l.direction) v /= len;
@@ -906,10 +1018,11 @@ bool World::setLights(uint32_t count, const vrm_light_desc* lights) {
 
 bool World::setEnvironment(const vrm_environment_desc& desc) {
   for (float v : {desc.sky[0], desc.sky[1], desc.sky[2], desc.horizon[0], desc.horizon[1], desc.horizon[2],
-                  desc.ground[0], desc.ground[1], desc.ground[2], desc.intensity, desc.rotation}) {
+                  desc.ground[0], desc.ground[1], desc.ground[2], desc.intensity, desc.rotation, desc.background,
+                  desc.backgroundBlur}) {
     if (!std::isfinite(v)) return false;
   }
-  if (desc.intensity < 0) return false;
+  if (desc.intensity < 0 || desc.background < 0) return false;
   if (desc.texture != environment_.texture) {
     if (desc.texture) {
       if (desc.texture > textures_.size()) return false;
@@ -925,6 +1038,16 @@ bool World::setEnvironment(const vrm_environment_desc& desc) {
   }
   environment_ = desc;
   return true;
+}
+
+void World::setFog(uint32_t mode, const float* color, float near, float far, float density) {
+  for (float v : {color[0], color[1], color[2], near, far, density}) {
+    if (!std::isfinite(v)) return;
+  }
+  if (mode > VRM_FOG_EXP2 || (mode == VRM_FOG_LINEAR && !(far > near)) || density < 0) return;
+  for (int i = 0; i < 3; ++i) fog_[i] = color[i];
+  fog_[3] = density;
+  fogParams_[0] = near, fogParams_[1] = far, fogParams_[2] = static_cast<float>(mode);
 }
 
 void World::setHemisphere(const float* sky, const float* ground) {
@@ -958,6 +1081,27 @@ void World::setAvatarShadow(uint32_t handle, bool cast, bool receive) {
   a->castShadow = cast;
   a->receiveShadow = receive;
   drawListDirty_ = true;
+}
+
+void World::setAvatarStatic(uint32_t handle, bool isStatic) {
+  Avatar* a = avatar(handle);
+  if (!a || a->isStatic == isStatic) return;
+  a->isStatic = isStatic;
+  a->staticDirty = true;
+  a->culled = false;
+  chunksDirty_ = true;
+}
+
+void World::invalidateAvatar(uint32_t handle) {
+  if (Avatar* a = avatar(handle)) a->staticDirty = true;
+}
+
+void World::setAvatarVisible(uint32_t handle, bool visible) {
+  Avatar* a = avatar(handle);
+  if (!a || a->visible == visible) return;
+  a->visible = visible;
+  a->staticDirty = true;
+  chunksDirty_ = drawListDirty_ = true;
 }
 
 void World::ensureShadowMap() {
@@ -1218,6 +1362,7 @@ bool World::setAvatarTransform(uint32_t handle, const float* matrix16) {
   Avatar* a = avatar(handle);
   if (!a || !matrix16) return false;
   std::memcpy(a->transform.m, matrix16, sizeof(math::Mat4));
+  a->staticDirty = true;
   return true;
 }
 
@@ -1342,6 +1487,11 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
   if (desc.normals) h.bytes(desc.normals, size_t(n) * 12);
   h.u32(desc.uvs ? 1 : 0);
   if (desc.uvs) h.bytes(desc.uvs, size_t(n) * 8);
+  // Scenery meshes that stand still are ordered into cells (their index order differs).
+  const bool cluster = a->isStatic && !skin && targetCount == 0;
+  h.u32((desc.uvs1 ? 1u : 0u) | (desc.colors ? 2u : 0u) | (cluster ? 4u : 0u));
+  if (desc.uvs1) h.bytes(desc.uvs1, size_t(n) * 8);
+  if (desc.colors) h.bytes(desc.colors, size_t(n) * 16);
   if (skin) {
     h.bytes(desc.joints, size_t(n) * 8);
     h.bytes(desc.weights, size_t(n) * 16);
@@ -1479,6 +1629,20 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
       }
     }
 
+    if (cluster) buildCells(desc.positions, indices, indexCount, mesh.cells);
+    if (desc.uvs1 || desc.colors) {
+      mesh.extras.resize(n);
+      auto unorm = [](float c) { return static_cast<uint32_t>(std::lround((c > 0 ? (c < 1 ? c : 1.0f) : 0.0f) * 65535.0f)); };
+      for (uint32_t v = 0; v < n; ++v) {
+        ExtraVertex& e = mesh.extras[v];
+        const float* uv = desc.uvs1 ? desc.uvs1 + v * 2 : nullptr;
+        e.uv1[0] = uv && std::isfinite(uv[0]) && std::fabs(uv[0]) < kNoUv1 ? uv[0] : kNoUv1;
+        e.uv1[1] = uv && std::isfinite(uv[1]) ? uv[1] : 0.0f;
+        const float* c = desc.colors ? desc.colors + v * 4 : nullptr;
+        e.color[0] = c ? unorm(c[0]) | (unorm(c[1]) << 16) : 0xffffffffu;
+        e.color[1] = c ? unorm(c[2]) | (unorm(c[3]) << 16) : 0xffffffffu;
+      }
+    }
     mesh.indexData.assign(indices, indices + indexCount);
     CommandStream& o = out();
     o.emit(Op::WriteBuffer, sourceBuffer_.id, mesh.source.start * sourceBuffer_.elementBytes,
@@ -1513,6 +1677,21 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
   prim.skin = desc.skin;
   prim.material = desc.material;
   prim.mesh = meshId;
+  if (!mesh.cells.empty()) {
+    prim.cellStart = a->cellCount;
+    a->cellCount += static_cast<uint32_t>(mesh.cells.size());
+  }
+  if (!mesh.extras.empty()) {
+    a->hasExtras = a->extrasDirty = true;
+    if (!extrasUsed_) {
+      // The first avatar to need it: the stub becomes a full buffer.
+      extrasUsed_ = true;
+      out().emit(Op::Destroy, ResourceKind::Buffer, extraBuffer_.id);
+      extraBuffer_.id = newId();
+      out().emit(Op::CreateBuffer, extraBuffer_.id, extraBuffer_.usage, outputVertices_.capacity() * extraBuffer_.elementBytes, 0);
+      bindGroupsDirty_ = true;
+    }
+  }
   bool ok = true;
   if (!skin) {
     ok = allocate(paletteSlots_, {&paletteBuffer_, &jointWorldBuffer_, &inverseBindBuffer_}, 1, prim.palette);
@@ -2453,14 +2632,39 @@ void World::layoutAvatar(Avatar& a) {
   // Same size: keep the block, only the order inside changes.
   if (a.vertexBlock.count != total) {
     outputVertices_.release(a.vertexBlock);
-    if (total && !allocate(outputVertices_, {&skinnedBuffer_}, total, a.vertexBlock)) a.vertexBlock = Range{};
+    if (total && !allocate(outputVertices_, outputBuffers(), total, a.vertexBlock)) a.vertexBlock = Range{};
   }
+  a.extrasDirty = a.hasExtras;
   uint32_t next = a.vertexBlock.start;
   for (uint32_t i : a.layoutOrder) {
     Primitive& prim = a.primitives[i];
     const uint32_t n = meshOf(prim).vertexCount;
     prim.vertices = a.vertexBlock.count ? Range{next, n} : Range{};
     next += n;
+  }
+}
+
+std::vector<ArenaBuffer*> World::outputBuffers() {
+  if (extrasUsed_) return {&skinnedBuffer_, &extraBuffer_};
+  return {&skinnedBuffer_};
+}
+
+// Writes an avatar's second UV sets and colours where its vertices now are.
+void World::writeExtras(Avatar& a) {
+  a.extrasDirty = false;
+  if (!extrasUsed_) return;
+  for (const Primitive& prim : a.primitives) {
+    if (!prim.vertices.count) continue;
+    const Mesh& mesh = meshOf(prim);
+    auto* staged = static_cast<ExtraVertex*>(stage(mesh.vertexCount * sizeof(ExtraVertex)));
+    if (!staged) return;
+    if (!mesh.extras.empty()) {
+      std::memcpy(staged, mesh.extras.data(), mesh.vertexCount * sizeof(ExtraVertex));
+    } else {
+      for (uint32_t v = 0; v < mesh.vertexCount; ++v) staged[v] = {{kNoUv1, 0}, {0xffffffffu, 0xffffffffu}};
+    }
+    out().emit(Op::WriteBuffer, extraBuffer_.id, prim.vertices.start * extraBuffer_.elementBytes, CommandStream::ptr(staged),
+               mesh.vertexCount * extraBuffer_.elementBytes);
   }
 }
 
@@ -2497,6 +2701,7 @@ const Range* World::mergedIndices(const std::vector<uint32_t>& signature) {
 
 VRMJS_STAGE void World::buildDrawList() {
   drawList_.clear();
+  drawSegments_.clear();
   for (auto& m : merged_) m->used = false;
   std::vector<uint32_t> signature;
   std::vector<std::pair<const Primitive*, const Range*>> visible;
@@ -2505,6 +2710,8 @@ VRMJS_STAGE void World::buildDrawList() {
     Avatar& a = *owned;
     layoutAvatar(a);
     if (!a.vertexBlock.count) continue;  // out of vertex memory
+    if (a.hasExtras && a.extrasDirty) writeExtras(a);
+    if (!a.visible) continue;
     for (size_t g = 0; g + 1 < a.groupStarts.size(); ++g) {
       visible.clear();
       for (uint32_t k = a.groupStarts[g]; k < a.groupStarts[g + 1]; ++k) {
@@ -2545,6 +2752,23 @@ VRMJS_STAGE void World::buildDrawList() {
           continue;
         }
       }
+      // Scenery: the cells of its meshes, as ranges of this draw's index list.
+      if (a.isStatic && a.parent == 0 && a.cellCount) {
+        item.segStart = static_cast<uint32_t>(drawSegments_.size());
+        uint32_t offset = 0;
+        for (const auto& [prim, indices] : visible) {
+          const Mesh& mesh = meshOf(*prim);
+          if (indices == &mesh.indices && !mesh.cells.empty()) {
+            for (uint32_t c = 0; c < mesh.cells.size(); ++c) {
+              drawSegments_.push_back({offset + mesh.cells[c].first, mesh.cells[c].count, prim->cellStart + c});
+            }
+          } else {
+            drawSegments_.push_back({offset, indices->count, kNoSphere});
+          }
+          offset += indices->count;
+        }
+        item.segCount = static_cast<uint32_t>(drawSegments_.size()) - item.segStart;
+      }
       drawList_.push_back(item);
       // MToon outlines draw right after their surface (three-vrm adds them
       // as a second material group of the same mesh).
@@ -2584,7 +2808,7 @@ VRMJS_STAGE void World::buildDrawList() {
   gpuDraws_.resize(drawList_.size());
   for (size_t i = 0; i < drawList_.size(); ++i) {
     gpuDraws_[i] = {drawList_[i].primitive->material, drawList_[i].avatar->receiveShadow ? 1u : 0u,
-                    drawList_[i].vertexBase, 0};
+                    drawList_[i].vertexBase, drawList_[i].avatar->hasExtras && extrasUsed_ ? 1u : 0u};
   }
 }
 
@@ -2595,10 +2819,12 @@ VRMJS_STAGE void World::buildChunks() {
   // Without compute: one chunk per primitive instance, in each avatar's
   // output order, so a feedback pass over the avatar's block writes them
   // back to back.
+  dynamicChunks_ = 0;
   for (const auto& a : avatars_) {
     if (compute_) break;
-    if (!a || !a->vertexBlock.count) continue;
-    FeedbackRun run{a->vertexBlock.start, a->vertexBlock.count, static_cast<uint32_t>(chunks_.size()), 0};
+    if (!a || !a->vertexBlock.count || !a->visible) continue;
+    const bool scenery = a->isStatic && a->parent == 0;
+    FeedbackRun run{a->vertexBlock.start, a->vertexBlock.count, static_cast<uint32_t>(chunks_.size()), 0, scenery};
     for (uint32_t i : a->layoutOrder) {
       const Primitive& prim = a->primitives[i];
       const Mesh& mesh = meshOf(prim);
@@ -2609,16 +2835,19 @@ VRMJS_STAGE void World::buildChunks() {
     }
     run.chunks = static_cast<uint32_t>(chunks_.size()) - run.firstChunk;
     // Avatars whose blocks are neighbours share a pass.
-    if (!feedbackRuns_.empty() && feedbackRuns_.back().output + feedbackRuns_.back().count == run.output) {
+    if (!feedbackRuns_.empty() && feedbackRuns_.back().scenery == run.scenery &&
+        feedbackRuns_.back().output + feedbackRuns_.back().count == run.output) {
       feedbackRuns_.back().count += run.count;
       feedbackRuns_.back().chunks += run.chunks;
     } else {
       feedbackRuns_.push_back(run);
     }
   }
-  for (const auto& a : avatars_) {
-    if (!compute_) break;
-    if (!a) continue;
+  // With compute: animated avatars first, then scenery.
+  for (int pass = 0; pass < 2 && compute_; ++pass) {
+   if (pass == 1) dynamicChunks_ = static_cast<uint32_t>(chunks_.size());
+   for (const auto& a : avatars_) {
+    if (!a || !a->visible || (a->isStatic && a->parent == 0) != (pass == 1)) continue;
     for (const Primitive& prim : a->primitives) {
       if (!prim.vertices.count) continue;  // not laid out (out of vertex memory)
       const Mesh& mesh = meshOf(prim);
@@ -2631,6 +2860,7 @@ VRMJS_STAGE void World::buildChunks() {
                            accumBase == kNoMorph ? 0u : prim.morphSlot});
       }
     }
+   }
   }
   ensureCapacity(chunkBuffer_, chunkCapacity_, static_cast<uint32_t>(chunks_.size() * sizeof(GpuChunk)));
   if (!chunks_.empty()) {
@@ -2676,24 +2906,35 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   for (uint32_t i = 0; i < VRM_MAX_LIGHTS; ++i) {
     const vrm_light_desc& l = lights_[i];
     const bool on = i < lightCount_;
-    const bool point = l.type == VRM_LIGHT_POINT;
+    const bool point = l.type != VRM_LIGHT_DIRECTIONAL;
     for (int k = 0; k < 3; ++k) {
       f.lightPositions[i][k] = point ? l.position[k] : -l.direction[k];
       f.lightColors[i][k] = on ? l.color[k] : 0.0f;
+      f.lightDirections[i][k] = -l.direction[k];
     }
-    f.lightPositions[i][3] = point ? 1.0f : 0.0f;
+    f.lightPositions[i][3] = static_cast<float>(l.type);
     f.lightColors[i][3] = l.distance;
     f.lightParams[i][0] = l.decay;
+    // The inner edge stays strictly inside the outer one (a smoothstep between them).
+    f.lightParams[i][1] = std::cos(l.outerCone);
+    f.lightParams[i][2] = std::max(std::cos(l.innerCone), f.lightParams[i][1] + 1e-4f);
   }
   for (int i = 0; i < 3; ++i) f.sky[i] = sky_[i], f.ground[i] = ground_[i];
   f.sky[3] = exposure_;
+  std::memcpy(f.fog, fog_, sizeof f.fog);
+  std::memcpy(f.fogParams, fogParams_, sizeof f.fogParams);
+  f.shadowInfo[3] = static_cast<float>(toneMapping_);
   {
     const vrm_environment_desc& e = environment_;
     for (int i = 0; i < 3; ++i) {
-      f.envSky[i] = e.sky[i] * e.intensity;
-      f.envHorizon[i] = e.horizon[i] * e.intensity;
-      f.envGround[i] = e.ground[i] * e.intensity;
+      f.envSky[i] = e.sky[i];
+      f.envHorizon[i] = e.horizon[i];
+      f.envGround[i] = e.ground[i];
     }
+    f.background[0] = e.background;
+    f.background[1] = std::clamp(e.backgroundBlur, 0.0f, 1.0f);
+    f.background[2] = e.texture ? 1.0f : 0.0f;
+    f.background[3] = height ? static_cast<float>(width) / static_cast<float>(height) : 1.0f;
     f.envParams[0] = e.intensity;
     f.envParams[1] = e.texture ? static_cast<float>(textures_[e.texture - 1].mips - 1) : 0.0f;
     f.envParams[2] = e.rotation / 6.2831853f;
@@ -2746,11 +2987,34 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     }
     frameOrderDirty_ = false;
   }
+  // Scenery is skinned again when it changes, and all of it when the work
+  // list or the output buffer was rebuilt (a new buffer starts out empty).
+  if (drawListDirty_) buildDrawList();
+  const bool reskinScenery = chunksDirty_ || outputVertices_.capacity() != skinnedCapacity_;
+  bool sceneryChanged = reskinScenery;
+  culledAvatars_ = 0;
+  culledCells_ = 0;
   for (const uint32_t slot : frameOrder_) {
     Avatar* a = avatars_[slot].get();
     if (a->parent != 0) {
       const Avatar& parent = *avatars_[a->parent - 1];
       math::mulAffine(parent.worldMatrices[a->parentNode].m, a->attachLocal.m, a->transform.m);
+    }
+    // Scenery that has not changed keeps last frame's palette and vertices.
+    const bool scenery = a->isStatic && a->parent == 0;
+    if (scenery && !a->staticDirty && !reskinScenery) {
+      a->culled = false;
+      if (a->staticBounds[3] >= 0) {
+        for (const auto& plane : frustum_) {
+          const float* b = a->staticBounds;
+          if (plane[0] * b[0] + plane[1] * b[1] + plane[2] * b[2] + plane[3] < -b[3]) {
+            a->culled = true;
+            ++culledAvatars_;
+            break;
+          }
+        }
+      }
+      continue;
     }
     const float* pose = animate(*a, dt);
     if (a->humanoid && a->humanoid->enabled) applyHumanoid(*a, pose);
@@ -2761,6 +3025,40 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     evaluateExpressions(*a);
     updatePalette(*a);
     collectMorphs(*a);
+    if (scenery) {
+      // A sphere around everything it draws, for culling it as a whole.
+      a->staticDirty = false;
+      a->culled = false;
+      sceneryChanged = true;
+      float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+      forEachBoundSphere(*a, [&](const math::Mat4& world, float r) {
+        const float reach = r * maxScale(world);
+        for (int k = 0; k < 3; ++k) {
+          lo[k] = std::min(lo[k], world.m[12 + k] - reach);
+          hi[k] = std::max(hi[k], world.m[12 + k] + reach);
+        }
+      });
+      if (lo[0] <= hi[0]) {
+        const float dx = hi[0] - lo[0], dy = hi[1] - lo[1], dz = hi[2] - lo[2];
+        a->staticBounds[0] = (lo[0] + hi[0]) * 0.5f, a->staticBounds[1] = (lo[1] + hi[1]) * 0.5f;
+        a->staticBounds[2] = (lo[2] + hi[2]) * 0.5f;
+        a->staticBounds[3] = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
+      } else {
+        a->staticBounds[3] = -1;
+      }
+      // And one around each cell of its meshes, for culling its parts.
+      a->cellSpheres.resize(size_t(a->cellCount) * 4);
+      for (const Primitive& prim : a->primitives) {
+        const Mesh& mesh = meshOf(prim);
+        const math::Mat4& world = a->worldMatrices[prim.node];
+        const float scale = maxScale(world);
+        for (size_t c = 0; c < mesh.cells.size() && prim.cellStart + c < a->cellCount; ++c) {
+          float* sphere = &a->cellSpheres[(prim.cellStart + c) * 4];
+          math::store3(math::transformPoint(world, math::load3(mesh.cells[c].center)), sphere);
+          sphere[3] = mesh.cells[c].radius * scale;
+        }
+      }
+    }
   }
   // The draw list only changes with primitives, views, shaders and shadow
   // flags; it is rebuilt (and re-uploaded) only then.
@@ -2778,10 +3076,18 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   if (ensureCapacity(morphFlagBuffer_, morphFlagCapacity_, static_cast<uint32_t>(morphFlags_.size() * 4))) {
     morphFlagsDirty_ = true;
   }
-  if (chunksDirty_) buildChunks();
+  if (chunksDirty_) {
+    sceneryChanged = true;
+    buildChunks();
+  }
   if (bindGroupsDirty_) recreateBindGroups();
 
-  const uint32_t chunkCount = static_cast<uint32_t>(chunks_.size());
+  // (The draw list may have been rebuilt, and the buffer regrown, since the check above.)
+  if (outputVertices_.capacity() != skinnedCapacity_) sceneryChanged = true;
+  skinnedCapacity_ = outputVertices_.capacity();
+  // Frames in which no scenery changed skin the animated avatars only.
+  const uint32_t chunkCount = compute_ && !sceneryChanged ? dynamicChunks_ : static_cast<uint32_t>(chunks_.size());
+  lastSkinnedChunks_ = compute_ ? chunkCount : 0;
   params_[0] = chunkCount;
   params_[1] = entryTotal_;
   params_[2] = static_cast<uint32_t>(activeTargets_.size());
@@ -2828,6 +3134,8 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   // draw per primitive instance (the instance index picks its chunk record).
   if (!compute_) {
     for (const FeedbackRun& run : feedbackRuns_) {
+      if (run.scenery && !sceneryChanged) continue;
+      lastSkinnedChunks_ += run.chunks;
       cmds_.emit(Op::BeginFeedbackPass, skinnedBuffer_.id, run.output * skinnedBuffer_.elementBytes,
                  run.count * skinnedBuffer_.elementBytes);
       cmds_.emit(Op::SetPipeline, feedbackPipeline_);
@@ -2875,6 +3183,13 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   cmds_.emit(Op::BeginPass, Target::Surface, PassFlags::ClearColor | PassFlags::ClearDepth,
              CommandStream::f32(clear_[0]), CommandStream::f32(clear_[1]), CommandStream::f32(clear_[2]),
              CommandStream::f32(clear_[3]), CommandStream::f32(1.0f));
+  if (environment_.background > 0) {
+    cmds_.emit(Op::SetPipeline, skyPipeline_);
+    cmds_.emit(Op::SetBindGroup, 0, frameBindGroup_);
+    cmds_.emit(Op::SetBindGroup, 1, shadowBindGroup_);
+    cmds_.emit(Op::Draw, 3u, 1u, 0u, 0u);
+    ++drawCalls_;
+  }
   if (!drawList_.empty()) {
     cmds_.emit(Op::SetBindGroup, 0, frameBindGroup_);
     cmds_.emit(Op::SetBindGroup, 2, shadowBindGroup_);
@@ -2896,8 +3211,51 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
       const Range& indices = *drawList_[i].indices;
       // Without compute each draw binds its own vertices, so none instance together.
       const uint32_t run = compute_ ? instanceRun(i, false) : 1;
+      // Scenery out of view (drawn alone: instanced copies stay together).
+      if (run == 1 && drawList_[i].avatar->culled) {
+        ++i;
+        continue;
+      }
       if (!compute_) {
         cmds_.emit(Op::SetVertexBuffer, 0u, skinnedBuffer_.id, drawList_[i].vertexBase * skinnedBuffer_.elementBytes);
+        cmds_.emit(Op::SetVertexBuffer, 1u, extraBuffer_.id, drawList_[i].vertexBase * extraBuffer_.elementBytes);
+      }
+      // Scenery drawn alone: only the cells in view, neighbouring ones in one draw.
+      const DrawItem& d = drawList_[i];
+      if (run == 1 && d.segCount && d.avatar->isStatic && d.avatar->cellSpheres.size() >= size_t(d.avatar->cellCount) * 4) {
+        uint32_t first = 0, count = 0;
+        auto emitRange = [&] {
+          if (!count) return;
+          cmds_.emit(Op::DrawIndexed, count, 1u, indices.start + first, 0u, i);
+          ++drawCalls_;
+          count = 0;
+        };
+        for (uint32_t s = d.segStart; s < d.segStart + d.segCount; ++s) {
+          const DrawSegment& seg = drawSegments_[s];
+          bool inView = true;
+          if (seg.sphere != kNoSphere) {
+            const float* b = &d.avatar->cellSpheres[size_t(seg.sphere) * 4];
+            for (const auto& plane : frustum_) {
+              if (plane[0] * b[0] + plane[1] * b[1] + plane[2] * b[2] + plane[3] < -b[3]) {
+                inView = false;
+                break;
+              }
+            }
+          }
+          if (!inView) {
+            ++culledCells_;
+            continue;
+          }
+          if (count && seg.first >= first + count && seg.first - (first + count) <= kCellBridge) {
+            count = seg.first + seg.count - first;
+          } else {
+            emitRange();
+            first = seg.first, count = seg.count;
+          }
+        }
+        emitRange();
+        ++i;
+        continue;
       }
       cmds_.emit(Op::DrawIndexed, indices.count, run, indices.start, 0u, i);
       i += run;

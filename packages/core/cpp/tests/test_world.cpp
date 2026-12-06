@@ -101,11 +101,11 @@ void testEmptyWorld() {
   vrm_world_frame(world, 1.0f / 60.0f, 800, 600);
   Counts first = walk(world);
   CHECK(first.wellFormed);
-  CHECK(first.byOp[Op::CreateShader] == 3);           // render, skinning, palette
+  CHECK(first.byOp[Op::CreateShader] == 4);           // render, sky, skinning, palette
   CHECK(first.byOp[Op::CreateBindGroupLayout] == 5);  // frame, material, shadow map, compute, palette
-  CHECK(first.byOp[Op::CreatePipelineLayout] == 4);   // main, shadow caster, compute, palette
+  CHECK(first.byOp[Op::CreatePipelineLayout] == 5);   // main, shadow caster, sky, compute, palette
   CHECK(first.byOp[Op::CreateComputePipeline] == 3);  // morph, skin, palette
-  CHECK(first.byOp[Op::CreatePipeline] == 2);         // the default material, and its shadow caster
+  CHECK(first.byOp[Op::CreatePipeline] == 3);         // the default material, its shadow caster, the sky
   CHECK(first.byOp[Op::CreateTexture] == 2);          // white fallback, 1x1 stand-in shadow map
   CHECK(first.byOp[Op::BeginComputePass] == 0);       // nothing to skin
   CHECK(first.byOp[Op::BeginPass] == 1);
@@ -1819,10 +1819,16 @@ void testAttachment() {
 
 void testLights() {
   vrmjs::World world;
-  vrm_light_desc lights[5] = {};
+  vrm_light_desc lights[VRM_MAX_LIGHTS + 1] = {};
   for (vrm_light_desc& l : lights) l.direction[1] = -1, l.decay = 2, l.color[0] = 1;
-  CHECK(!world.setLights(0, lights) && !world.setLights(5, lights));
-  CHECK(world.setLights(4, lights));
+  CHECK(!world.setLights(0, lights) && !world.setLights(VRM_MAX_LIGHTS + 1, lights));
+  CHECK(world.setLights(VRM_MAX_LIGHTS, lights));
+  // A spot light needs a direction and takes its cone.
+  lights[2].type = VRM_LIGHT_SPOT, lights[2].innerCone = 0.2f, lights[2].outerCone = 0.5f;
+  CHECK(world.setLights(3, lights));
+  lights[2].direction[1] = 0;
+  CHECK(!world.setLights(3, lights));
+  lights[2] = lights[0];
   lights[1].direction[1] = 0;
   CHECK(!world.setLights(2, lights));  // a directional light needs a direction
   lights[1].type = VRM_LIGHT_POINT;
@@ -1835,6 +1841,156 @@ void testLights() {
   world.frame(0, 64, 64);
   const Counts c = walk(world.commands().data(), static_cast<uint32_t>(world.commands().size()));
   CHECK(c.wellFormed);
+}
+
+// Scenery: static avatars are skinned once, again when they change, and
+// skipped as a whole while out of view.
+void testScenery() {
+  for (const uint32_t flags : {0u, uint32_t(VRM_WORLD_NO_COMPUTE)}) {
+    vrmjs::World world(flags);
+    const float camera[9] = {0, 0, 5, 0, 0, 0, 0.6f, 0.1f, 100};
+    world.setCamera(camera);
+    const int32_t parent = -1;
+    const float positions[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    vrm_primitive_desc desc{};
+    desc.vertexCount = 3;
+    desc.positions = positions;
+    const uint32_t actor = world.createAvatar(1, &parent, kIdentityTrs);
+    CHECK(world.addPrimitive(actor, desc) != 0);
+    const uint32_t room = world.createAvatar(1, &parent, kIdentityTrs);
+    const float wall[9] = {0, 0, 0, 2, 0, 0, 0, 2, 0};  // its own mesh, so it never instances with the actor
+    vrm_primitive_desc wallDesc{};
+    wallDesc.vertexCount = 3;
+    wallDesc.positions = wall;
+    CHECK(world.addPrimitive(room, wallDesc) != 0);
+    world.setAvatarStatic(room, true);
+
+    auto draws = [&] {
+      return walk(world.commands().data(), world.commands().size()).byOp[Op::DrawIndexed];
+    };
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastSkinnedChunks() == 2 && draws() == 2);
+    // Nothing changed: only the actor is skinned; both are drawn.
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastSkinnedChunks() == 1 && draws() == 2 && world.lastCulledAvatars() == 0);
+    // Moving the room skins it once more.
+    float matrix[16] = {};
+    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1;
+    matrix[12] = 0.5f;
+    CHECK(world.setAvatarTransform(room, matrix));
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastSkinnedChunks() == 2);
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastSkinnedChunks() == 1);
+    world.invalidateAvatar(room);
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastSkinnedChunks() == 2);
+    // Far off to the side it is out of view: not drawn, still not skinned.
+    matrix[12] = 500;
+    world.setAvatarTransform(room, matrix);
+    world.frame(0.0f, 100, 100);  // the frame that moves it
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastCulledAvatars() == 1 && draws() == 1 && world.lastDrawCallCount() == 1 && world.lastSkinnedChunks() == 1);
+    // A new avatar may move buffers: everything is skinned again.
+    matrix[12] = 0;
+    world.setAvatarTransform(room, matrix);
+    const uint32_t extra = world.createAvatar(1, &parent, kIdentityTrs);
+    CHECK(world.addPrimitive(extra, desc) != 0);
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastSkinnedChunks() == 3 && world.lastCulledAvatars() == 0);
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastSkinnedChunks() == 2);
+    // Hidden: neither skinned nor drawn.
+    world.setAvatarVisible(room, false);
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastDrawCount() == 2);
+    world.setAvatarVisible(room, true);
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastDrawCount() == 3 && world.lastSkinnedChunks() == 3);
+    // Back to an ordinary avatar: skinned every frame.
+    world.setAvatarStatic(room, false);
+    world.frame(0.0f, 100, 100);
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastSkinnedChunks() == 3);
+  }
+}
+
+// A large static mesh is ordered into cells, and only the cells in view are drawn.
+void testSceneryCells() {
+  for (const uint32_t flags : {0u, uint32_t(VRM_WORLD_NO_COMPUTE)}) {
+    vrmjs::World world(flags);
+    const float camera[9] = {0, 0, 5, 0, 0, 0, 0.6f, 0.1f, 100};
+    world.setCamera(camera);
+    const int32_t parent = -1;
+    // A strip of 8192 small triangles along x, from -200 to 200.
+    const uint32_t triangles = 8192;
+    std::vector<float> positions(triangles * 9), uvs1(triangles * 6, 0.25f), colors(triangles * 12, 0.5f);
+    for (uint32_t t = 0; t < triangles; ++t) {
+      const float x = -200.0f + 400.0f * static_cast<float>(t) / triangles;
+      const float tri[9] = {x, 0, 0, x + 0.04f, 0, 0, x, 0.04f, 0};
+      std::memcpy(&positions[t * 9], tri, sizeof tri);
+    }
+    vrm_primitive_desc desc{};
+    desc.vertexCount = triangles * 3;
+    desc.positions = positions.data();
+    const uint32_t room = world.createAvatar(1, &parent, kIdentityTrs);
+    world.setAvatarStatic(room, true);
+    CHECK(world.addPrimitive(room, desc) != 0);
+
+    auto drawn = [&] {
+      std::vector<uint32_t> counts;
+      const uint32_t* w = world.commands().data();
+      for (size_t i = 0; i < world.commands().size(); i += w[i] >> 16) {
+        if ((w[i] & 0xffff) == Op::DrawIndexed) counts.push_back(w[i + 1]);
+      }
+      return counts;
+    };
+    // Four cells of 2048 triangles; the two around the origin are in view and draw as one range.
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastCulledCells() == 2 && drawn() == std::vector<uint32_t>{2 * 2048 * 3});
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastCulledCells() == 2 && world.lastSkinnedChunks() == 0);
+    // Looking at the far end: one cell.
+    const float end[9] = {190, 0, 5, 190, 0, 0, 0.6f, 0.1f, 100};
+    world.setCamera(end);
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastCulledCells() == 3 && drawn() == std::vector<uint32_t>{2048 * 3});
+    // Moved, the cells move with it.
+    float matrix[16] = {};
+    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1;
+    matrix[12] = -380;
+    CHECK(world.setAvatarTransform(room, matrix));
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastCulledCells() == 4 && drawn().empty());
+    // An ordinary avatar with the same mesh is not cut up (and does not share it).
+    const uint32_t meshes = world.meshCount();
+    const uint32_t actor = world.createAvatar(1, &parent, kIdentityTrs);
+    CHECK(world.addPrimitive(actor, desc) != 0 && world.meshCount() == meshes + 1);
+    world.setCamera(camera);
+    world.frame(0.0f, 100, 100);
+    CHECK(drawn() == std::vector<uint32_t>{triangles * 3});
+
+    // A second UV set and colours make a different mesh, and are written out once.
+    vrm_primitive_desc painted = desc;
+    painted.uvs1 = uvs1.data();
+    painted.colors = colors.data();
+    const uint32_t prop = world.createAvatar(1, &parent, kIdentityTrs);
+    CHECK(world.addPrimitive(prop, painted) != 0 && world.meshCount() == meshes + 2);
+    world.frame(0.0f, 100, 100);
+    world.frame(0.0f, 100, 100);
+    CHECK(world.lastDrawCount() == 3);
+  }
+}
+
+void testFogAndToneMapping() {
+  vrmjs::World world;
+  const float color[3] = {0.5f, 0.6f, 0.7f};
+  world.setFog(VRM_FOG_LINEAR, color, 2, 30, 0);
+  world.setFog(VRM_FOG_LINEAR, color, 30, 2, 0);  // ignored: far before near
+  world.setToneMapping(VRM_TONE_MAPPING_ACES);
+  world.setToneMapping(99);  // unknown: none
+  world.frame(0.0f, 64, 64);
+  CHECK(world.commands().size() > 0);
 }
 
 int main() {
@@ -1862,6 +2018,9 @@ int main() {
   testSpringPhysics();
   testAttachment();
   testLights();
+  testScenery();
+  testSceneryCells();
+  testFogAndToneMapping();
   if (failures == 0) std::printf("test_world: all checks passed\n");
   return failures == 0 ? 0 : 1;
 }

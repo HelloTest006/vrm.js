@@ -5,6 +5,7 @@ import {
   isGlb,
   loadAnimations,
   loadModel,
+  loadModelAsync,
   readNodeConstraints,
   parseGlb,
   readAccessor,
@@ -310,7 +311,7 @@ describe('loadModel', () => {
 
   it('rejects unsupported required extensions and incomplete humanoids with clear errors', () => {
     expect(() => loadModel(triangleGlb({ extensions: { VRM: {} } }))).toThrow(/missing required bones/);
-    expect(() => loadModel(triangleGlb({ extensionsRequired: ['KHR_draco_mesh_compression'] }))).toThrow(/KHR_draco_mesh_compression/);
+    expect(() => loadModel(triangleGlb({ extensionsRequired: ['KHR_materials_variants_x'] }))).toThrow(/KHR_materials_variants_x/);
     expect(() => loadModel(triangleGlb({ extensions: { VRMC_vrm: { specVersion: '1.0', humanoid: { humanBones: {} } } } }))).toThrow(
       /missing required bones/,
     );
@@ -697,5 +698,93 @@ describe('VRM 0.x', () => {
     expect(inverseBind[2]).toBe(3);
     expect(inverseBind[5]).toBe(6);
     expect(inverseBind[12]).toBe(-13);
+  });
+});
+
+describe('room model features', () => {
+  // A .gltf (JSON) whose geometry sits in a separate file, with what room
+  // models carry: a second UV set, vertex colours, a lamp and a lightmap.
+  const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const uv0 = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const uv1 = new Float32Array([0.25, 0.25, 0.75, 0.25, 0.25, 0.75]);
+  const colors = new Uint8Array([255, 0, 0, 0, 255, 0, 0, 0, 255]); // RGB, normalized bytes
+  const { bin, offsets } = pack([positions, uv0, uv1, colors]);
+  const view = (i: number, byteLength: number) => ({ buffer: 0, byteOffset: offsets[i], byteLength });
+  const document = {
+    asset: { version: '2.0' },
+    extensionsUsed: ['KHR_lights_punctual', 'MOZ_lightmap'],
+    extensions: {
+      KHR_lights_punctual: {
+        lights: [{ name: 'lamp', type: 'spot', color: [1, 0.5, 0.25], intensity: 40, range: 6, spot: { innerConeAngle: 0.2, outerConeAngle: 0.6 } }, { type: 'directional' }],
+      },
+    },
+    scene: 0,
+    scenes: [{ nodes: [0, 1, 2] }],
+    nodes: [{ mesh: 0 }, { name: 'lamp', translation: [0, 2, 0], extensions: { KHR_lights_punctual: { light: 0 } } }, { extensions: { KHR_lights_punctual: { light: 1 } } }],
+    buffers: [{ uri: 'room%20data.bin', byteLength: bin.byteLength }],
+    bufferViews: [view(0, 36), view(1, 24), view(2, 24), view(3, 9)],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5126, count: 3, type: 'VEC2' },
+      { bufferView: 2, componentType: 5126, count: 3, type: 'VEC2' },
+      { bufferView: 3, componentType: 5121, normalized: true, count: 3, type: 'VEC3' },
+    ],
+    images: [{ uri: 'light.png' }],
+    textures: [{ source: 0 }],
+    materials: [
+      {
+        name: 'wall',
+        pbrMetallicRoughness: { metallicFactor: 0 },
+        occlusionTexture: { index: 0, texCoord: 1 },
+        extensions: { MOZ_lightmap: { index: 0, texCoord: 1, intensity: 2 } },
+      },
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1, TEXCOORD_1: 2, COLOR_0: 3 }, material: 0 }] }],
+  };
+  const gltf = new TextEncoder().encode(JSON.stringify(document));
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+  it('loads a .gltf with separate files, a second UV set, vertex colours, lights and a lightmap', async () => {
+    const asked: string[] = [];
+    const model = await loadModelAsync(gltf, {
+      resolve: async (uri) => {
+        asked.push(uri);
+        return uri.endsWith('.bin') ? bin : png;
+      },
+    });
+    expect(asked.sort()).toEqual(['light.png', 'room%20data.bin']);
+    const prim = model.primitives[0]!;
+    expect(Array.from(prim.uvs1!)).toEqual(Array.from(uv1));
+    // Colours come out as RGBA floats; RGB input is opaque.
+    expect(Array.from(prim.colors!)).toEqual([1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]);
+    expect(model.images[0]!.mimeType).toBe('image/png');
+    const material = model.materials[0]!;
+    expect(material.occlusionTexture!.texCoord).toBe(1);
+    expect(material.lightmapTexture).toMatchObject({ texture: 0, texCoord: 1, intensity: 2 });
+    expect(model.lights).toHaveLength(2);
+    expect(model.lights[0]).toMatchObject({ name: 'lamp', type: 'spot', node: 1, color: [1, 0.5, 0.25], intensity: 40, range: 6 });
+    expect(model.lights[0]!.innerConeAngle).toBeCloseTo(0.2);
+    expect(model.lights[0]!.outerConeAngle).toBeCloseTo(0.6);
+    // Schema defaults: white, intensity 1, no range limit.
+    expect(model.lights[1]).toMatchObject({ type: 'directional', node: 2, color: [1, 1, 1], intensity: 1, range: 0 });
+  });
+
+  it('says what to do when the files are missing or the loader cannot fetch them', async () => {
+    expect(() => loadModel(gltf)).toThrow(/loadModelAsync/);
+    await expect(loadModelAsync(gltf)).rejects.toThrow(/room data\.bin|room%20data\.bin/);
+  });
+
+  // The Khronos samples, when `pnpm smoke:rooms` has downloaded them.
+  const samples = new URL('../../../bench/public/models/samples/', import.meta.url);
+  const sample = (path: string) => new URL(path, samples);
+  const resolveIn = (folder: string) => async (uri: string) => new Uint8Array(readFileSync(sample(folder + uri)));
+  it.skipIf(!existsSync(sample('meshopt/BrainStem.gltf')))('decodes meshopt geometry (KHR and EXT) to the same model', async () => {
+    const khr = await loadModelAsync(readFileSync(sample('meshopt/BrainStem.gltf')), { resolve: resolveIn('meshopt/') });
+    const ext = await loadModelAsync(readFileSync(sample('meshopt-ext/BrainStem.gltf')), { resolve: resolveIn('meshopt-ext/') });
+    expect(khr.primitives.length).toBeGreaterThan(0);
+    expect(khr.primitives.length).toBe(ext.primitives.length);
+    const vertices = (m: typeof khr) => m.primitives.reduce((sum, p) => sum + p.positions.length / 3, 0);
+    expect(vertices(khr)).toBe(vertices(ext));
+    expect(khr.primitives.every((p) => p.positions.every(Number.isFinite))).toBe(true);
   });
 });

@@ -20,8 +20,10 @@ engine.start();
 - **VRM 1.0 and 0.x**: humanoid, expressions (with overrides and material binds), look-at (bone and expression), first-person views, node constraints, spring bones with colliders, MToon with outlines, `.vrma` animations with blending and cross-fades.
 - **Matches three-vrm**: every feature is compared pixel by pixel against three-vrm and three.js r187 on sample models (`pnpm golden`, 560 checks per backend).
 - **Two backends**: WebGPU, and WebGL2 as an automatic fallback. Same API, same image.
-- **Lighting**: a key light you can place (sun or lamp), up to three more lights, ambient and hemisphere light, exposure, soft shadows.
+- **Lighting**: a key light you can place (sun or lamp), up to 15 more lights (suns, lamps, spots), ambient and hemisphere light, exposure, tone mapping, fog, soft shadows, anti-aliasing.
 - **PBR**: glTF metallic-roughness with multiple-scattering compensation, clearcoat, index of refraction and specular (`KHR_materials_clearcoat`, `_ior`, `_specular`), and environment lighting from a colour gradient or a panorama image.
+- **Scenes**: rooms, props and backdrops around the avatar, prepared once instead of every frame and drawn only where in view, with the lights in their files, baked lighting, a sky or panorama backdrop, camera presets, and scenes saved whole as one file.
+- **Room models as they come**: `.glb` or `.gltf` with separate files, Draco and meshopt geometry, KTX2/Basis textures, second UV sets, vertex colours. The decoders are built in and load on demand; nothing to install.
 - **Accessories**: attach any `.glb` or `.vrm` to a bone of an avatar.
 - **Physics beyond the spec** (opt-in): frame-rate independent springs, whole-bone collision, swing-angle limits, gusty wind.
 - **Custom shaders**: replace stages of the material shader with WGSL hook functions; they work on both backends.
@@ -42,10 +44,10 @@ With shadows on, 16 avatars take 31.3 ms in three-vrm and 1.9 ms in VRM.js. Thes
 ## Documentation
 
 - [Getting started](docs/getting-started.md)
-- [API guide](docs/api.md): engine, avatars, lighting, PBR and environment, accessories, physics, animation, custom shaders
+- [API guide](docs/api.md): engine, avatars, lighting, PBR and environment, scenes, accessories, physics, animation, custom shaders
 - [Migrating from three-vrm](docs/migrating-from-three-vrm.md)
 - Examples in [`examples/`](examples): `pnpm dev`, then open the printed URL
-  - `app`: a simple viewer application (`pnpm viewer` opens it): open or drop a model, orbit, expressions, animations
+  - `app`: a simple viewer application (`pnpm viewer` opens it): open or drop a model, orbit, expressions, animations, a demo room and scenery
   - `basic`: the least code that shows an avatar
   - `studio`: lights, environment, an accessory and wind
   - `viewer`: every feature behind a control; drag and drop models, animations, accessories and panoramas
@@ -86,6 +88,8 @@ pnpm typecheck
 pnpm test            # unit tests
 pnpm test:native     # the core's own tests, built natively
 pnpm smoke           # the viewer in a headless browser (add --backend webgl2)
+pnpm smoke:scene     # scenery, backdrop and scene files, same
+pnpm smoke:rooms     # room models: compression, lights, lightmaps, fog, saving (downloads samples)
 pnpm golden          # image comparison against three-vrm (add --backend webgl2)
 ```
 

@@ -88,8 +88,24 @@ enum {
 enum {
   VRM_LIGHT_DIRECTIONAL = 0,  // three.js DirectionalLight
   VRM_LIGHT_POINT = 1,        // three.js PointLight
+  VRM_LIGHT_SPOT = 2,         // three.js SpotLight (no shadow)
 };
-#define VRM_MAX_LIGHTS 4
+#define VRM_MAX_LIGHTS 16
+
+enum {
+  VRM_FOG_NONE = 0,
+  VRM_FOG_LINEAR = 1,  // three.js Fog: none before `near`, full at `far`
+  VRM_FOG_EXP2 = 2,    // three.js FogExp2
+};
+
+enum {
+  VRM_TONE_MAPPING_NONE = 0,  // clamp
+  VRM_TONE_MAPPING_REINHARD = 1,
+  VRM_TONE_MAPPING_CINEON = 2,
+  VRM_TONE_MAPPING_ACES = 3,
+  VRM_TONE_MAPPING_AGX = 4,
+  VRM_TONE_MAPPING_NEUTRAL = 5,  // Khronos PBR Neutral
+};
 
 typedef struct vrm_light_desc {
   uint32_t type;       // VRM_LIGHT_*
@@ -98,8 +114,10 @@ typedef struct vrm_light_desc {
   float direction[3];
   float position[3];   // point lights
   float color[3];      // linear, already multiplied by intensity
-  float distance;      // point lights: where the light fades out (0: never)
-  float decay;         // point lights: falloff exponent (2 is physical)
+  float distance;      // point and spot lights: where the light fades out (0: never)
+  float decay;         // point and spot lights: falloff exponent (2 is physical)
+  float innerCone;     // spot lights: half angle (radians) inside which the light is full
+  float outerCone;     // spot lights: half angle at which it ends
 } vrm_light_desc;
 
 typedef struct vrm_spring_collider_desc {
@@ -148,6 +166,7 @@ enum {
   VRM_TEXTURE_UV_ANIMATION_MASK = 8,  // blue
   VRM_TEXTURE_SLOTS = 9,
   // VRM_SHADING_STANDARD reuses the MToon-only slots.
+  VRM_TEXTURE_LIGHTMAP = 4,            // baked light (rgb), usually on the second UV set
   VRM_TEXTURE_METALLIC_ROUGHNESS = 1,  // glTF: roughness green, metallic blue
   VRM_TEXTURE_OCCLUSION = 2,           // glTF: red
 };
@@ -204,6 +223,10 @@ typedef struct vrm_material_desc {
   float specularColor[3];    // specularColorFactor, linear
   float clearcoat;           // KHR_materials_clearcoat clearcoatFactor (0 = none)
   float clearcoatRoughness;
+  // Bit per texture slot: set when the slot is sampled with the second UV
+  // set (TEXCOORD_1) instead of the first.
+  uint32_t texCoords;
+  float lightmapIntensity;   // VRM_SHADING_STANDARD: scales VRM_TEXTURE_LIGHTMAP
 } vrm_material_desc;
 
 // Image-based lighting: light arriving from all around, which standard
@@ -220,6 +243,11 @@ typedef struct vrm_environment_desc {
   // The texture becomes the environment's: do not use it in materials.
   uint32_t texture;
   float rotation;    // radians about +Y
+  // The environment drawn behind everything, as the backdrop: its
+  // brightness (0, the default: not drawn; independent of `intensity`) and
+  // how blurred it is (0 sharp to 1).
+  float background;
+  float backgroundBlur;
 } vrm_environment_desc;
 
 typedef struct vrm_primitive_desc {
@@ -239,6 +267,8 @@ typedef struct vrm_primitive_desc {
   const float* morphPositions;  // [target][vertex] x3 deltas, or null
   const float* morphNormals;    // [target][vertex] x3 deltas, or null
   uint32_t firstPerson;         // VRM_FIRST_PERSON_*
+  const float* uvs1;        // second UV set, x2 per vertex, or null
+  const float* colors;      // vertex colours, linear RGBA x4 per vertex, or null
 } vrm_primitive_desc;
 
 typedef struct vrm_expression_desc {
@@ -467,6 +497,11 @@ VRM_API uint32_t vrm_world_set_lights(vrm_world* world, uint32_t count, const vr
 VRM_API void vrm_world_set_hemisphere(vrm_world* world, const float* sky3, const float* ground3);
 // Scales the lit colour before it is encoded for display. Default 1.
 VRM_API void vrm_world_set_exposure(vrm_world* world, float exposure);
+// Fog (VRM_FOG_*): surfaces fade to `color3` (sRGB, like the clear colour)
+// with distance from the camera. Linear fog uses `near` and `far`, EXP2 `density`.
+VRM_API void vrm_world_set_fog(vrm_world* world, uint32_t mode, const float* color3, float near, float far, float density);
+// How bright colours are brought into range (VRM_TONE_MAPPING_*), after the exposure.
+VRM_API void vrm_world_set_tone_mapping(vrm_world* world, uint32_t mode);
 // Returns 0 on invalid input.
 VRM_API uint32_t vrm_world_set_environment(vrm_world* world, const vrm_environment_desc* desc);
 // Configures the light's shadow map. Returns 0 on invalid input.
@@ -476,6 +511,23 @@ VRM_API uint32_t vrm_world_set_shadow(vrm_world* world, const vrm_shadow_desc* d
 VRM_API const float* vrm_world_shadow_matrix(vrm_world* world);
 // Whether the avatar's meshes cast and receive shadows (both by default).
 VRM_API void vrm_avatar_set_shadow(vrm_world* world, uint32_t avatar, uint32_t cast, uint32_t receive);
+// Scenery (rooms, props): a static avatar is posed and skinned once and
+// then costs nothing per frame beyond its draws, which are skipped while
+// it is out of view. Moving it (vrm_avatar_set_transform) updates it;
+// after writing its node transforms or morph weights call
+// vrm_avatar_invalidate. Animations, springs and look-at do not run on it.
+VRM_API void vrm_avatar_set_static(vrm_world* world, uint32_t avatar, uint32_t is_static);
+VRM_API void vrm_avatar_invalidate(vrm_world* world, uint32_t avatar);
+// Hidden avatars are neither skinned nor drawn (visible by default).
+VRM_API void vrm_avatar_set_visible(vrm_world* world, uint32_t avatar, uint32_t visible);
+// Last frame: vertex chunks (primitives without compute) skinned, and
+// static avatars skipped because they were out of view.
+VRM_API uint32_t vrm_world_skinned_chunks(vrm_world* world);
+VRM_API uint32_t vrm_world_culled_avatars(vrm_world* world);
+// Parts of static avatars (cells of their meshes) skipped as out of view in the last frame.
+VRM_API uint32_t vrm_world_culled_cells(vrm_world* world);
+// Draw calls of the last frame's main pass.
+VRM_API uint32_t vrm_world_draw_calls(vrm_world* world);
 
 // An avatar is a node hierarchy plus the skins and primitives attached to it.
 // `parents` holds -1 for roots; `trs` holds 10 floats per node:

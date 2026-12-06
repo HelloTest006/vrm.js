@@ -19,7 +19,7 @@ describe('WGSL to GLSL', () => {
     const material = shader('material');
     const main = translateWgsl(material, { vertex: 'vs', fragment: 'fs' });
     expect(main.uniformBlocks).toEqual([{ name: 'wg_ub_frame', group: 0, binding: 0 }]);
-    expect(main.storageBuffers.map((b) => b.binding).sort()).toEqual([1, 2, 3]);
+    expect(main.storageBuffers.map((b) => b.binding).sort()).toEqual([1, 2, 3, 4]);
     // Nine material textures, the shadow map and the environment map, each paired with its sampler.
     expect(main.textures).toHaveLength(11);
     expect(main.textures.filter((t) => t.group === 2)).toMatchObject([
@@ -41,6 +41,8 @@ describe('WGSL to GLSL', () => {
       { name: 'wg_a0', location: 0, integer: false },
       { name: 'wg_a1', location: 1, integer: false },
       { name: 'wg_a2', location: 2, integer: true },
+      { name: 'wg_a3', location: 3, integer: false },
+      { name: 'wg_a4', location: 4, integer: false },
     ]);
     expect(input.storageBuffers.map((b) => b.binding).sort()).toEqual([1, 2]);
     expect(input.usesBaseVertex).toBe(false);
@@ -50,7 +52,7 @@ describe('WGSL to GLSL', () => {
     expect(casterInput.attributes).toHaveLength(3);
     expect(casterInput.storageBuffers).toEqual([]);
     // The lights are arrays in the frame uniform block.
-    expect(main.fragment).toContain('vec4[4] lightPositions;');
+    expect(main.fragment).toContain('vec4[16] lightPositions;');
 
     const skin = translateWgsl(shader('skin_feedback'), { vertex: 'vs', fragment: null, feedback: true });
     expect(skin.feedbackVaryings).toEqual(['wg_v0', 'wg_v1']);

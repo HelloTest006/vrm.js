@@ -8,6 +8,8 @@ export interface TextureRef {
   texture: number;
   /** 2x3 row-major affine UV transform (KHR_texture_transform). */
   uvTransform: UvTransform;
+  /** Which UV set it is sampled with: 0 (TEXCOORD_0) or 1 (TEXCOORD_1). */
+  texCoord: number;
 }
 
 export type ModelAlphaMode = 'OPAQUE' | 'MASK' | 'BLEND';
@@ -71,6 +73,11 @@ export interface ModelMaterial {
   metallicRoughnessTexture: TextureRef | null;
   /** Standard shading only: red darkens the ambient light, scaled by `strength`. */
   occlusionTexture: (TextureRef & { strength: number }) | null;
+  /**
+   * Baked lighting (MOZ_lightmap; standard shading only): light stored in a
+   * texture, usually on the second UV set, added to what the lights give.
+   */
+  lightmapTexture: (TextureRef & { intensity: number }) | null;
   /** Standard shading only: index of refraction (KHR_materials_ior), 1.5 by default. */
   ior: number;
   /** Standard shading only: KHR_materials_specular factors (the colour is linear), or null. */
@@ -116,8 +123,8 @@ export function readMaterial(source: GltfMaterial, textureCount: number, warning
     }
     const transform = info.extensions?.KHR_texture_transform;
     const texCoord = transform?.texCoord ?? info.texCoord ?? 0;
-    if (texCoord !== 0) warnings.push(`material "${name}": ${what} uses TEXCOORD_${texCoord}, which is not supported; using TEXCOORD_0`);
-    return { texture: info.index, uvTransform: uvTransform(transform) };
+    if (texCoord !== 0 && texCoord !== 1) warnings.push(`material "${name}": ${what} uses TEXCOORD_${texCoord}, which is not supported; using TEXCOORD_0`);
+    return { texture: info.index, uvTransform: uvTransform(transform), texCoord: texCoord === 1 ? 1 : 0 };
   };
   const scaled = (info: (GltfTextureInfo & { scale?: number }) | undefined, what: string) => {
     const ref = texture(info, what);
@@ -127,6 +134,13 @@ export function readMaterial(source: GltfMaterial, textureCount: number, warning
   const occlusion = (info: (GltfTextureInfo & { strength?: number }) | undefined) => {
     const ref = texture(info, 'occlusionTexture');
     return ref ? { ...ref, strength: num(info!.strength, 1) } : null;
+  };
+
+  // MOZ_lightmap samples the second UV set unless it says otherwise.
+  const lightmap = (info: (GltfTextureInfo & { intensity?: number }) | undefined) => {
+    if (!info || typeof info !== 'object') return null;
+    const ref = texture({ ...info, texCoord: info.texCoord ?? 1 }, 'lightmap');
+    return ref ? { ...ref, intensity: num(info.intensity, 1) } : null;
   };
 
   const pbr = source.pbrMetallicRoughness;
@@ -175,6 +189,7 @@ export function readMaterial(source: GltfMaterial, textureCount: number, warning
     roughness: num(pbr?.roughnessFactor, 1),
     metallicRoughnessTexture: shading === 'standard' ? texture(pbr?.metallicRoughnessTexture, 'metallicRoughnessTexture') : null,
     occlusionTexture: shading === 'standard' ? occlusion(source.occlusionTexture) : null,
+    lightmapTexture: shading === 'standard' ? lightmap(ext.MOZ_lightmap) : null,
     // glTF allows an ior of 0 (meaning "infinite": pure Fresnel-less reflection); treated as the default.
     ior: ior >= 1 ? ior : 1.5,
     specular: specularExt

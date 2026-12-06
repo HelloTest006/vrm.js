@@ -89,6 +89,17 @@ engine.shadow = { enabled: true, mapSize: 2048, radius: 2 };
 
 Colours are linear RGB, and intensities follow three.js: a white directional light of intensity π lights a white surface facing it to full white.
 
+## A room around it
+
+```ts
+import { Scenery } from '@vrmjs/vrm';
+
+const room = await Scenery.load('/models/room.glb', { engine });
+engine.environment = { skyColor: [0.45, 0.65, 1], groundColor: [0.3, 0.3, 0.28], intensity: 0.5, background: true };
+```
+
+Scenery is any glTF model (`.glb`, or `.gltf` with its files; Draco, meshopt and KTX2 compression are read). It is prepared once rather than every frame, so a large room costs little; see [Scenes and scenery](api.md#scenes-and-scenery) for backdrops, lights and baked lighting, fog, camera presets and scene files.
+
 ## Many avatars
 
 Load the same file again and the copies share textures, materials and draw calls:
@@ -119,5 +130,5 @@ Force one with `Engine.create(canvas, { backend: 'webgl2' })`. Both draw the sam
 
 ## Next
 
-- [API guide](api.md) for everything else: materials and PBR, environment lighting, accessories, physics options, custom shaders.
+- [API guide](api.md) for everything else: materials and PBR, environment lighting, scenes, accessories, physics options, custom shaders.
 - [Migrating from three-vrm](migrating-from-three-vrm.md) if you have three-vrm code today.

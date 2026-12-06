@@ -26,7 +26,10 @@ import {
 import type { GpuBackend } from '@vrmjs/gpu';
 import {
   HUMAN_BONES,
-  loadModel,
+  decodeKtx2,
+  loadModelAsync,
+  sniffImageType,
+  type ModelLight,
   type ExpressionOverrideMode,
   type FirstPersonType,
   type HumanBoneName,
@@ -40,9 +43,9 @@ import {
 } from '@vrmjs/loader';
 import type { Engine } from './engine.ts';
 import { playOn, type PlayOptions, type VRMAnimation, type VRMAnimationAction } from './animation.ts';
-import { CoreView, readSource, type VRMSource } from './view.ts';
+import { CoreView, fileResolver, readSource, type ModelFiles, type VRMSource } from './view.ts';
 
-export type { VRMSource } from './view.ts';
+export type { VRMSource, ModelFiles } from './view.ts';
 
 export interface VRMLoadOptions {
   engine: Engine;
@@ -56,6 +59,26 @@ export interface VRMLoadOptions {
    * because sampling level 0 only aliases at a distance.
    */
   exactSamplers?: boolean;
+  /**
+   * The other files of a `.gltf` model (its `.bin` and images), when the
+   * model itself is given as a file or as bytes: `File`s (from a file input
+   * or a drop), or data by file name. A model loaded from a URL fetches
+   * them from next to it by itself.
+   */
+  files?: ModelFiles;
+  /** Where a `.gltf` model's other files are fetched from, when it is given as bytes. Default: the URL it was loaded from. */
+  baseUrl?: string | URL;
+  /**
+   * Baked lighting: an image per material name, holding the light that
+   * falls on the surface, laid out on the model's second UV set (the first
+   * when it has only one). Standard (PBR) materials only. Files can also
+   * carry their own (the `MOZ_lightmap` extension).
+   */
+  lightmaps?: Record<string, VRMSource>;
+  /** Scales `lightmaps`. Default 1. */
+  lightmapIntensity?: number;
+  /** @internal Scenery: the model stands still, so its meshes are prepared for culling in parts. */
+  scenery?: boolean;
 }
 
 /** A custom shader created by `Engine.createShader`. */
@@ -607,6 +630,8 @@ export class VRM {
   readonly nodeNames: readonly string[];
   /** Load-time notes about skipped or approximated content. */
   readonly warnings: readonly string[];
+  /** Lights in the file (glTF `KHR_lights_punctual`). Scenery turns them on; see `Scenery.lights`. */
+  readonly fileLights: readonly ModelLight[];
   /** @internal Core avatar handle. */
   readonly handle: number;
   readonly #resources: Uploaded;
@@ -616,6 +641,7 @@ export class VRM {
   readonly #actions: VRMAnimationAction[] = [];
   #view: VRMView = 'all';
   #castShadow = true;
+  #visible = true;
   #receiveShadow = true;
   #disposed = false;
   #attachedTo: VRM | null = null;
@@ -636,6 +662,7 @@ export class VRM {
     this.#restParents = model.nodes.map((n) => n.parent);
     this.#restTrs = model.nodes.map((n) => Array.from(n.trs));
     this.warnings = model.warnings;
+    this.fileLights = model.lights;
     const { world } = engine;
     const memory = engine.core.memory;
     this.materials = new VRMMaterials(world, model.materials.map((m) => m.name), uploaded.materials);
@@ -700,6 +727,15 @@ export class VRM {
   set castShadow(value: boolean) {
     this.#castShadow = value;
     this.engine.world.setAvatarShadow(this.handle, value, this.#receiveShadow);
+  }
+
+  /** Hidden avatars are neither simulated for drawing nor drawn. Default true. */
+  get visible(): boolean {
+    return this.#visible;
+  }
+  set visible(value: boolean) {
+    this.#visible = value;
+    this.engine.world.setAvatarVisible(this.handle, value);
   }
 
   /** Whether shadows fall on this avatar. Default true. */
@@ -823,8 +859,26 @@ export class VRM {
   static async load(source: VRMSource, options: VRMLoadOptions): Promise<VRM> {
     const { engine, signal } = options;
     const bytes = await readSource(source, signal);
-    const model = loadModel(bytes);
-    const uploaded = await upload(engine.world, engine.backend, model, options.unlit === true, options.exactSamplers === true, signal);
+    const model = await loadModelAsync(bytes, { resolve: fileResolver(source, options.files, options.baseUrl, signal) });
+    signal?.throwIfAborted();
+    // Lightmaps given by hand become textures of the model, as if the file had named them.
+    for (const [name, image] of Object.entries(options.lightmaps ?? {})) {
+      const targets = model.materials.filter((m) => m.name === name && m.shading === 'standard');
+      if (targets.length === 0) {
+        model.warnings.push(`lightmaps: no standard material named "${name}"`);
+        continue;
+      }
+      const data = await readSource(image, signal);
+      model.images.push({ bytes: data, mimeType: sniffImageType(data) || 'image/png' });
+      model.textures.push({
+        image: model.images.length - 1,
+        sampler: { magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', mipmaps: true, addressU: 'clamp-to-edge', addressV: 'clamp-to-edge' },
+      });
+      for (const material of targets) {
+        material.lightmapTexture = { texture: model.textures.length - 1, uvTransform: [1, 0, 0, 0, 1, 0], texCoord: 1, intensity: options.lightmapIntensity ?? 1 };
+      }
+    }
+    const uploaded = await upload(engine.world, engine.backend, model, options.unlit === true, options.exactSamplers === true, signal, options.scenery === true);
     // Shaders compile while the load is still pending, not during the first frame.
     await engine.prepare();
     return new VRM(engine, model, uploaded);
@@ -872,6 +926,19 @@ export class VRM {
   setTransform(matrix: ArrayLike<number>): void {
     if (matrix.length !== 16) throw new Error('VRM.js: setTransform needs 16 numbers');
     this.engine.world.setAvatarTransform(this.handle, matrix);
+  }
+
+  /**
+   * A node's matrix in the model's own space, in the pose the file was
+   * saved in (column-major 4x4). Multiply by the model's transform for
+   * world space.
+   */
+  restNodeMatrix(node: number): number[] {
+    let matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const chain: number[] = [];
+    for (let n = node; n >= 0; n = this.#restParents[n]!) chain.push(n);
+    for (const n of chain.reverse()) matrix = multiplyMatrices(matrix, trsMatrix(this.#restTrs[n]!));
+    return matrix;
   }
 
   /** Moves the avatar, keeping it upright and unscaled. `yaw` is in radians about +Y. */
@@ -947,6 +1014,29 @@ function imageKey(image: { bytes: Uint8Array; mimeType: string }): string {
   return `${image.mimeType}:${bytes.byteLength}:${(a >>> 0).toString(36)}:${(b >>> 0).toString(36)}`;
 }
 
+/** Column-major 4x4 from translation, rotation (xyzw) and scale. */
+function trsMatrix(trs: ArrayLike<number>): number[] {
+  const [x, y, z, w] = [trs[3]!, trs[4]!, trs[5]!, trs[6]!];
+  const [sx, sy, sz] = [trs[7]!, trs[8]!, trs[9]!];
+  return [
+    (1 - 2 * (y * y + z * z)) * sx, 2 * (x * y + z * w) * sx, 2 * (x * z - y * w) * sx, 0,
+    2 * (x * y - z * w) * sy, (1 - 2 * (x * x + z * z)) * sy, 2 * (y * z + x * w) * sy, 0,
+    2 * (x * z + y * w) * sz, 2 * (y * z - x * w) * sz, (1 - 2 * (x * x + y * y)) * sz, 0,
+    trs[0]!, trs[1]!, trs[2]!, 1,
+  ];
+}
+
+/** a x b, both column-major 4x4. */
+export function multiplyMatrices(a: ArrayLike<number>, b: ArrayLike<number>): number[] {
+  const out = new Array<number>(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      out[c * 4 + r] = a[r]! * b[c * 4]! + a[4 + r]! * b[c * 4 + 1]! + a[8 + r]! * b[c * 4 + 2]! + a[12 + r]! * b[c * 4 + 3]!;
+    }
+  }
+  return out;
+}
+
 interface Uploaded {
   avatar: number;
   materials: number[];
@@ -975,7 +1065,11 @@ function textureSlots(m: ModelMaterial, unlit: boolean): Array<[TextureSlot, Tex
       [TextureSlot.UvAnimationMask, t.uvAnimationMaskTexture, false],
     );
   } else {
-    slots.push([TextureSlot.MetallicRoughness, m.metallicRoughnessTexture, false], [TextureSlot.Occlusion, m.occlusionTexture, false]);
+    slots.push(
+      [TextureSlot.MetallicRoughness, m.metallicRoughnessTexture, false],
+      [TextureSlot.Occlusion, m.occlusionTexture, false],
+      [TextureSlot.Lightmap, m.lightmapTexture, true],
+    );
   }
   return slots;
 }
@@ -991,7 +1085,7 @@ const FIRST_PERSON: Record<FirstPersonType, FirstPerson> = {
 const CONSTRAINT = { roll: ConstraintType.Roll, aim: ConstraintType.Aim, rotation: ConstraintType.Rotation } as const;
 
 /** Creates the model's GPU resources and avatar in the world. */
-async function upload(world: World, backend: GpuBackend, model: ModelData, unlit: boolean, exactSamplers: boolean, signal?: AbortSignal): Promise<Uploaded> {
+async function upload(world: World, backend: GpuBackend, model: ModelData, unlit: boolean, exactSamplers: boolean, signal?: AbortSignal, scenery = false): Promise<Uploaded> {
   // Only images that some material samples are decoded (not thumbnails),
   // once per colour space they are sampled in, and only when no avatar in
   // this world has uploaded the same image already (see TextureCache).
@@ -1018,8 +1112,16 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
   await Promise.all(
     [...usedImages].map(async (index) => {
       const image = model.images[index]!;
+      const options: ImageBitmapOptions = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
+      if (image.mimeType === 'image/ktx2') {
+        // Basis Universal: transcoded to plain RGBA.
+        const decoded = await decodeKtx2(image.bytes);
+        const pixels = new Uint8ClampedArray(decoded.pixels.buffer as ArrayBuffer, decoded.pixels.byteOffset, decoded.pixels.byteLength);
+        bitmaps.set(index, await createImageBitmap(new ImageData(pixels, decoded.width, decoded.height), options));
+        return;
+      }
       const blob = new Blob([image.bytes as Uint8Array<ArrayBuffer>], { type: image.mimeType });
-      bitmaps.set(index, await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }));
+      bitmaps.set(index, await createImageBitmap(blob, options));
     }),
   ).catch((error: unknown) => {
     for (const bitmap of bitmaps.values()) bitmap.close();
@@ -1066,7 +1168,7 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
   };
   const bind = (ref: TextureRef, srgb: boolean): TextureBinding => {
     const texture = model.textures[ref.texture]!;
-    return { texture: imageTextures.get(`${texture.image}/${srgb}`)!, sampler: samplerFor(texture.sampler), uvTransform: ref.uvTransform };
+    return { texture: imageTextures.get(`${texture.image}/${srgb}`)!, sampler: samplerFor(texture.sampler), uvTransform: ref.uvTransform, texCoord: ref.texCoord };
   };
 
   const materials = model.materials.map((m) => {
@@ -1084,6 +1186,7 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
       metallic: m.metallic,
       roughness: m.roughness,
       occlusionStrength: m.occlusionTexture?.strength ?? 1,
+      lightmapIntensity: m.lightmapTexture?.intensity ?? 1,
       ior: m.ior,
       ...(m.specular ? { specular: m.specular } : {}),
       ...(m.clearcoat ? { clearcoat: m.clearcoat } : {}),
@@ -1096,6 +1199,7 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
         desc.baseColorTexture = binding.texture;
         desc.sampler = binding.sampler;
         desc.uvTransform = binding.uvTransform;
+        desc.texCoord = binding.texCoord;
       } else {
         desc.textures![slot] = binding;
       }
@@ -1130,6 +1234,8 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
     trs.set(node.trs, i * 10);
   });
   const avatar = world.createAvatar(parents, trs);
+  // Before its primitives: a static avatar's meshes are split into cells as they are added.
+  if (scenery) world.setAvatarStatic(avatar, true);
   const skins = model.skins.map((skin) => world.addSkin(avatar, skin.joints, skin.inverseBind));
   // The humanoid comes first: 'auto' first-person primitives need its head.
   if (model.vrm) {
@@ -1146,6 +1252,8 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
       positions: prim.positions,
       normals: prim.normals,
       uvs: prim.uvs,
+      uvs1: prim.uvs1,
+      colors: prim.colors,
       joints: prim.joints,
       weights: prim.weights,
       indices: prim.indices,

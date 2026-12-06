@@ -1,4 +1,4 @@
-import { Core, MAX_LIGHTS, protocol, type LightDesc, type ShadowCamera, type SpringLodDesc, type WasmSource, type World } from '@vrmjs/core';
+import { Core, MAX_LIGHTS, ToneMapping as CoreToneMapping, protocol, type LightDesc, type ShadowCamera, type SpringLodDesc, type WasmSource, type World } from '@vrmjs/core';
 import { WebGL2Backend, WebGPUBackend, type GpuBackend } from '@vrmjs/gpu';
 import type { Shader } from './vrm.ts';
 
@@ -20,6 +20,8 @@ export interface EngineOptions {
   backend?: 'auto' | 'webgpu' | 'webgl2';
   /** WebGL2 only: keep the canvas contents after each frame (for reading it back later). */
   preserveDrawingBuffer?: boolean;
+  /** Smooth edges (4x multisampling). On by default; `false` saves some GPU time and memory. */
+  antialias?: boolean;
 }
 
 export interface Camera {
@@ -44,9 +46,12 @@ type Vec3 = [number, number, number];
  * 'point' is three.js PointLight: it sits at `position`, shines every way
  * and fades with distance, so `intensity` is in candela (a light two metres
  * from the avatar needs about four times a directional light's intensity).
+ *
+ * 'spot' is three.js SpotLight: a point light that only shines in a cone,
+ * from `position` towards `target`.
  */
 export interface Light {
-  type?: 'directional' | 'point';
+  type?: 'directional' | 'point' | 'spot';
   /** Directional lights: the way the light travels (from the light into the scene). */
   direction?: Vec3;
   /** Where the light is, in world space (metres). */
@@ -59,7 +64,36 @@ export interface Light {
   distance?: number;
   /** Point lights: how fast the light fades with distance. Default 2 (physical). */
   decay?: number;
+  /** Spot lights: the cone's half angle in radians, up to pi/2. Default pi/4. */
+  angle?: number;
+  /** Spot lights: how much of the cone is a soft edge, 0 (hard) to 1. Default 0. */
+  penumbra?: number;
 }
+
+/**
+ * Fog: everything fades to `color` with distance from the camera. `color`
+ * is sRGB like `engine.background`, so giving both the same colour makes the
+ * scene fade into the backdrop. Either linear between `near` and `far`
+ * (three.js Fog), or exponential with a `density` (three.js FogExp2).
+ */
+export type Fog = { color: Vec3; near: number; far: number } | { color: Vec3; density: number };
+
+/**
+ * How colours brighter than the display can show are brought into range
+ * (three.js's operators). 'none' clips them, which is what three-vrm's
+ * examples do; 'aces', 'agx' and 'neutral' roll highlights off the way a
+ * camera does, which suits rooms lit by lamps and windows.
+ */
+export type ToneMapping = 'none' | 'reinhard' | 'cineon' | 'aces' | 'agx' | 'neutral';
+
+const TONE_MAPPING: Record<ToneMapping, CoreToneMapping> = {
+  none: CoreToneMapping.None,
+  reinhard: CoreToneMapping.Reinhard,
+  cineon: CoreToneMapping.Cineon,
+  aces: CoreToneMapping.Aces,
+  agx: CoreToneMapping.Agx,
+  neutral: CoreToneMapping.Neutral,
+};
 
 /** The former name of `Light`. */
 export type DirectionalLight = Light;
@@ -99,6 +133,15 @@ export interface Environment {
   intensity: number;
   /** Turns the environment about the vertical axis, in radians. */
   rotation?: number;
+  /**
+   * Shows the environment behind everything, as the backdrop (a skybox):
+   * `true`, or its brightness. Independent of `intensity`, so a backdrop can
+   * be shown without it lighting the scene and the other way round.
+   * Default false: the canvas is cleared to `engine.background`.
+   */
+  background?: boolean | number;
+  /** How blurred the backdrop is, 0 (sharp, the default) to 1. */
+  backgroundBlur?: number;
 }
 
 /** Gusty wind: see `engine.windTurbulence`. */
@@ -115,10 +158,11 @@ function lightDesc(l: Light): LightDesc {
   const type = l.type ?? 'directional';
   const target = l.target ?? [0, 0, 0];
   let direction: Vec3 = l.direction ?? [-1, -1, -1];
-  if (l.position && (type === 'point' || l.position.some((v, i) => v !== target[i]))) {
+  if (l.position && (type !== 'directional' || l.position.some((v, i) => v !== target[i]))) {
     direction = [target[0] - l.position[0], target[1] - l.position[1], target[2] - l.position[2]];
   }
-  if (type === 'point' && !l.position) throw new Error('VRM.js: a point light needs a position');
+  if (type !== 'directional' && !l.position) throw new Error(`VRM.js: a ${type} light needs a position`);
+  const angle = Math.min(Math.max(l.angle ?? Math.PI / 4, 0.001), Math.PI / 2);
   if (direction.every((v) => v === 0)) direction = [0, -1, 0];
   return {
     type,
@@ -127,6 +171,8 @@ function lightDesc(l: Light): LightDesc {
     color: [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity],
     distance: l.distance,
     decay: l.decay,
+    innerCone: angle * (1 - Math.min(Math.max(l.penumbra ?? 0, 0), 1)),
+    outerCone: angle,
   };
 }
 
@@ -157,12 +203,13 @@ export interface Shadow {
 
 async function createBackend(canvas: HTMLCanvasElement, options: EngineOptions): Promise<GpuBackend> {
   const wanted = options.backend ?? 'auto';
-  const webgl2 = (): Promise<GpuBackend> => WebGL2Backend.create(canvas, { preserveDrawingBuffer: options.preserveDrawingBuffer });
+  const antialias = options.antialias !== false;
+  const webgl2 = (): Promise<GpuBackend> => WebGL2Backend.create(canvas, { preserveDrawingBuffer: options.preserveDrawingBuffer, antialias });
   if (wanted === 'webgl2') return webgl2();
-  if (wanted === 'webgpu') return WebGPUBackend.create(canvas, { gpuTiming: options.gpuTiming });
+  if (wanted === 'webgpu') return WebGPUBackend.create(canvas, { gpuTiming: options.gpuTiming, antialias });
   if (!WebGPUBackend.isSupported()) return webgl2();
   try {
-    return await WebGPUBackend.create(canvas, { gpuTiming: options.gpuTiming });
+    return await WebGPUBackend.create(canvas, { gpuTiming: options.gpuTiming, antialias });
   } catch (error) {
     // No adapter or device. (A canvas keeps its first context type, but
     // WebGPU fails before taking the context in those cases.)
@@ -227,7 +274,11 @@ export class Engine {
    * frame; mutate it freely.
    */
   light: Light = { direction: [-1, -1, -1], color: [1, 1, 1], intensity: Math.PI };
-  /** Up to three more lights (fill, rim, lamps...). They cast no shadow. Read every frame. */
+  /**
+   * More lights (fill, rim, lamps...). They cast no shadow. Read every
+   * frame. With the key light and the lights scenery brings along, at most
+   * 16 shine at once; every light costs a little on every pixel.
+   */
   lights: Light[] = [];
   /** Ambient light (none by default). */
   ambient: AmbientLight = { color: [1, 1, 1], intensity: 0 };
@@ -237,6 +288,10 @@ export class Engine {
   environment: Environment = { skyColor: [0.7, 0.85, 1], groundColor: [0.25, 0.22, 0.2], intensity: 0 };
   /** Overall brightness: scales every lit colour before it is displayed. Default 1. */
   exposure = 1;
+  /** How bright colours are brought into range, after the exposure. Default 'none'. See `ToneMapping`. */
+  toneMapping: ToneMapping = 'none';
+  /** Fog (none by default). See `Fog`. Read every frame. */
+  fog: Fog | null = null;
   /** The key light's shadow (off by default). Read every frame; mutate it freely. */
   shadow: Shadow = { enabled: false };
   /** Called at the start of every frame with the step in seconds: the place to pose avatars. */
@@ -246,7 +301,11 @@ export class Engine {
   #raf = 0;
   #lastTime = 0;
   #disposed = false;
+  #flight: { from: Camera; to: Camera; elapsed: number; seconds: number } | null = null;
   #lightKey = '';
+  #viewKey = '';
+  readonly #lightSources = new Set<() => readonly Light[]>();
+  #tooManyLights = false;
   #environmentTexture = 0;
   #environmentLoad = 0;
   #shadowKey = '';
@@ -272,6 +331,23 @@ export class Engine {
     const ratio = Math.min(globalThis.devicePixelRatio || 1, this.#maxPixelRatio);
     this.backend.resize(Math.round(this.canvas.clientWidth * ratio), Math.round(this.canvas.clientHeight * ratio));
 
+    if (this.#flight) {
+      // A camera move in progress: ease in and out between the two.
+      const flight = this.#flight;
+      flight.elapsed += dt;
+      const t = Math.min(flight.elapsed / flight.seconds, 1);
+      const k = t * t * (3 - 2 * t);
+      const mix = (a: number, b: number): number => a + (b - a) * k;
+      const mix3 = (a: Vec3, b: Vec3): Vec3 => [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])];
+      this.camera = {
+        position: mix3(flight.from.position, flight.to.position),
+        target: mix3(flight.from.target, flight.to.target),
+        fov: mix(flight.from.fov, flight.to.fov),
+        near: flight.to.near,
+        far: flight.to.far,
+      };
+      if (t >= 1) this.#flight = null;
+    }
     const c = this.camera;
     this.world.setCamera({ position: c.position, target: c.target, fovY: (c.fov * Math.PI) / 180, near: c.near, far: c.far });
     const [r, g, b, a] = this.background;
@@ -290,16 +366,30 @@ export class Engine {
       this.world.setSpringLod(this.springLod);
     }
     const { ambient: am, hemisphere: hemi } = this;
-    const key = JSON.stringify([this.light, this.lights, am, hemi, this.exposure, this.environment, this.#environmentTexture]);
+    // The key light, the engine's own, then what scenery brings, up to the limit.
+    let lights = [this.light, ...this.lights];
+    for (const source of this.#lightSources) lights.push(...source());
+    if (lights.length > MAX_LIGHTS) {
+      if (!this.#tooManyLights) console.warn(`VRM.js: ${lights.length} lights; only the first ${MAX_LIGHTS} shine`);
+      this.#tooManyLights = true;
+      lights = lights.slice(0, MAX_LIGHTS);
+    }
+    const key = JSON.stringify([lights, am, hemi, this.exposure, this.environment, this.#environmentTexture]);
     if (key !== this.#lightKey) {
-      if (this.lights.length > MAX_LIGHTS - 1) throw new Error(`VRM.js: engine.lights takes at most ${MAX_LIGHTS - 1} lights`);
       const scaled = (c: Vec3, s: number): Vec3 => [c[0] * s, c[1] * s, c[2] * s];
-      this.world.setLights([this.light, ...this.lights].map(lightDesc));
+      this.world.setLights(lights.map(lightDesc));
       this.world.setAmbient(scaled(am.color, am.intensity));
       this.world.setHemisphere(scaled(hemi.skyColor, hemi.intensity), scaled(hemi.groundColor, hemi.intensity));
       this.world.setExposure(this.exposure);
       this.#applyEnvironment();
       this.#lightKey = key;
+    }
+
+    const viewKey = JSON.stringify([this.fog, this.toneMapping]);
+    if (viewKey !== this.#viewKey) {
+      this.#viewKey = viewKey;
+      this.world.setFog(this.fog);
+      this.world.setToneMapping(TONE_MAPPING[this.toneMapping] ?? CoreToneMapping.None);
     }
 
     const shadowKey = JSON.stringify(this.shadow);
@@ -312,6 +402,33 @@ export class Engine {
     this.backend.execute(this.core.memory.buffer, this.world.commandPtr, this.world.commandWords);
   }
 
+  /**
+   * Moves the camera to a new position, target and field of view (what is
+   * left out stays), gliding there over `seconds`; 0 (the default) jumps.
+   * Setting `engine.camera` yourself during a move is overwritten until it
+   * ends; `moveCamera` again to change course.
+   */
+  moveCamera(to: Partial<Camera>, seconds = 0): void {
+    const from = structuredClone(this.camera);
+    const target: Camera = { ...from, ...structuredClone(to) };
+    if (seconds > 0) {
+      this.#flight = { from, to: target, elapsed: 0, seconds };
+    } else {
+      this.#flight = null;
+      this.camera = target;
+    }
+  }
+
+  /**
+   * Adds lights that something else owns (scenery does this for the lights
+   * in its file): `source` is asked for them every frame. Returns the
+   * function that removes them again.
+   */
+  addLightSource(source: () => readonly Light[]): () => void {
+    this.#lightSources.add(source);
+    return () => void this.#lightSources.delete(source);
+  }
+
   #applyEnvironment(): void {
     const e = this.environment;
     this.world.setEnvironment({
@@ -320,6 +437,8 @@ export class Engine {
       ...(e.horizonColor ? { horizon: e.horizonColor } : {}),
       intensity: e.intensity,
       rotation: e.rotation ?? 0,
+      background: e.background === true ? 1 : e.background || 0,
+      backgroundBlur: e.backgroundBlur ?? 0,
       texture: this.#environmentTexture,
     });
   }

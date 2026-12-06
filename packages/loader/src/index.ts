@@ -2,6 +2,10 @@ export { LoaderError, isGlb, parseGlb, type GlbContents } from './glb.ts';
 export { readAccessor, readAccessorFloat, ComponentType, type AccessorData, type BufferResolver } from './accessor.ts';
 export {
   loadModel,
+  loadModelAsync,
+  type ModelResources,
+  type LoadModelOptions,
+  type ModelLight,
   type ModelData,
   type ModelNode,
   type ModelSkin,
@@ -23,6 +27,7 @@ export {
   type TextureRef,
 } from './materials.ts';
 export { decompose } from './matrix.ts';
+export { decodeKtx2, sniffImageType, setDecoderAssetReader, type DecodedImage } from './decoders.ts';
 export {
   readSpringBone,
   type SpringBoneInfo,

@@ -12,6 +12,7 @@ Everything here is exported from `@vrmjs/vrm`. The source carries a doc comment 
 - [Lighting](#lighting)
 - [Shadows](#shadows)
 - [PBR materials and environment lighting](#pbr-materials-and-environment-lighting)
+- [Scenes and scenery](#scenes-and-scenery)
 - [Accessories](#accessories)
 - [Materials and custom shaders](#materials-and-custom-shaders)
 - [First-person views](#first-person-views)
@@ -26,6 +27,7 @@ Conventions: lengths are metres, +Y is up, avatars face +Z. Colours are linear R
 const engine = await Engine.create(canvas, {
   backend: 'auto',     // 'auto' | 'webgpu' | 'webgl2'
   maxPixelRatio: 2,    // cap on devicePixelRatio
+  antialias: true,     // smooth edges (4x multisampling); the default
 });
 ```
 
@@ -61,6 +63,7 @@ const vrm = await VRM.load(source, { engine, signal, unlit, exactSamplers });
 | `setTransform(matrix)` | Places it with a column-major 4×4 matrix. |
 | `nodeNames`, `nodeTransforms`, `setMorphWeight(node, target, weight)` | Low-level access to nodes and morph targets. |
 | `castShadow`, `receiveShadow` | Both `true` by default. |
+| `visible` | Hidden avatars are not drawn. |
 | `dispose()` | Removes the avatar. |
 
 Loading the same file twice shares its textures and draws the copies instanced.
@@ -170,15 +173,31 @@ engine.light = { position: [2, 3, 2], target: [0, 1, 0], color: [1, 1, 1], inten
 // A lamp: it sits at `position`, shines every way and fades with distance.
 engine.light = { type: 'point', position: [0.5, 1.8, 1], color: [1, 0.9, 0.8], intensity: 12, distance: 0, decay: 2 };
 
-// Up to three more lights (fill, rim, lamps). They cast no shadow.
-engine.lights = [{ position: [-2, 1.5, -2], color: [0.55, 0.7, 1], intensity: 1.2 }];
+// More lights (fill, rim, lamps, spots). They cast no shadow.
+engine.lights = [
+  { position: [-2, 1.5, -2], color: [0.55, 0.7, 1], intensity: 1.2 },
+  // A spot: a cone `angle` radians wide from its axis, soft over the outer `penumbra` (0-1) of it.
+  { type: 'spot', position: [0, 3, 1], target: [0, 1, 0], color: [1, 1, 1], intensity: 40, distance: 0, angle: 0.5, penumbra: 0.3 },
+];
 
 engine.ambient = { color: [1, 1, 1], intensity: 0.3 * Math.PI };
 engine.hemisphere = { skyColor: [0.6, 0.8, 1], groundColor: [0.45, 0.35, 0.25], intensity: 1 };
 engine.exposure = 1.2;   // overall brightness
 ```
 
-Lights behave as their three.js counterparts (`DirectionalLight`, `PointLight`, `AmbientLight`, `HemisphereLight`) with the same intensity units, and MToon materials respond to them as in three-vrm.
+Lights behave as their three.js counterparts (`DirectionalLight`, `PointLight`, `SpotLight`, `AmbientLight`, `HemisphereLight`) with the same intensity units, and MToon materials respond to them as in three-vrm. Up to 16 lights shine at once, counting the key light and the lights in scenery files; more than that are left out, with a warning in the console.
+
+### Tone mapping and fog
+
+```ts
+engine.toneMapping = 'neutral';   // 'none' (default) | 'neutral' | 'aces' | 'agx' | 'reinhard' | 'cineon'
+
+engine.fog = { color: [0.8, 0.85, 0.95], near: 4, far: 30 };   // fades in between two distances
+engine.fog = { color: [0.8, 0.85, 0.95], density: 0.05 };      // or thickens with distance
+engine.fog = null;
+```
+
+Tone mapping squeezes bright light into what a screen can show instead of clipping it to white, which matters in lit rooms: lamps and windows keep their colour. The curves are three.js's (`NeutralToneMapping`, `ACESFilmicToneMapping`, `AgXToneMapping`, `ReinhardToneMapping`, `CineonToneMapping`), and `engine.exposure` applies before them. Fog colour is sRGB, like `engine.background`: give both the same colour and the far end of a scene fades into the backdrop.
 
 ## Shadows
 
@@ -234,6 +253,140 @@ await engine.setEnvironmentMap(null);            // back to the gradient
 ```
 
 The map is an ordinary 8-bit image, so it holds scenery and soft light but not the brightness of a sun: keep `engine.light` for that. Rough reflections are blurred using the image's mip chain, which is an approximation.
+
+## Scenes and scenery
+
+Scenery is what stands behind and around the avatars: a room, a stage, furniture, a landscape. Any glTF model works: a `.glb`, or a `.gltf` with its `.bin` and image files.
+
+```ts
+import { Scenery } from '@vrmjs/vrm';
+
+const room = await Scenery.load('/room.glb', { engine });
+const chair = await Scenery.load('/chair.glb', {
+  engine,
+  position: [1, 0, -0.5],
+  rotation: [0, 0.6, 0],   // Euler angles, radians
+  scale: 1.2,
+  castShadow: true,
+});
+
+chair.place({ position: [1.5, 0, -0.5] });   // move, turn or resize later
+room.visible = false;
+room.materials.setColor('Color', [0.8, 0.7, 0.6, 1], 'wall');
+chair.dispose();
+```
+
+Scenery is static, and that is what makes it cheap. An avatar is posed and prepared for drawing every frame; scenery is prepared once, when it is loaded or moved, and after that costs only its draw calls. What is out of view is not drawn, and that works within a model too: a room that is one large file is split into parts of about two thousand triangles when it is loaded, and only the parts in view are drawn (`engine.world.frameStats.culledCells` counts the rest). Standing inside a test room of 1.75 million vertices, that halves the time the GPU spends drawing it. Hidden scenery costs nothing. (On a test room of 1.75 million vertices this takes the per-frame preparation on the GPU from 24 ms to 0.3 ms.) In exchange, animations, spring bones and look-at do not run on scenery; load a model with `VRM.load` when you need those. After changing a scenery model's nodes or morph weights by hand, call `scenery.refresh()`.
+
+Shadows fall on scenery by default, but scenery does not cast them unless you ask (`castShadow: true`). The shadow map is fitted around everything that casts, so a whole room casting would spread it thin and blur the avatar's shadow; turn it on for props near the avatar.
+
+### Model files
+
+What room models commonly use is read:
+
+- **Compressed files**: Draco and meshopt geometry (`KHR_draco_mesh_compression`, `EXT_meshopt_compression`, `KHR_meshopt_compression`) and KTX2/Basis textures (`KHR_texture_basisu`), besides PNG, JPEG, WebP and AVIF. The decoders are part of the library and are only downloaded when a file needs them; there is nothing to install or configure.
+- **`.gltf` with separate files**: from a URL, the `.bin` and images are fetched from next to it. From files, pass the others along; the whole drop or file selection is fine:
+
+  ```ts
+  input.onchange = () => {
+    const files = [...input.files];
+    const main = files.find((f) => /\.(gltf|glb)$/i.test(f.name));
+    Scenery.load(main, { engine, files });
+  };
+  ```
+
+- **A second UV set** (`TEXCOORD_1`), for the textures that name it, and **vertex colours** (`COLOR_0`), which tint standard and unlit materials.
+- **Lights in the file** (`KHR_lights_punctual`: lamps, spots, suns). They shine like `engine.lights`, move with the scenery, and go out when it is hidden. `scenery.lights` lists them, `scenery.lightsEnabled = false` turns them off and `scenery.lightIntensity` scales them; `lights: false` and `lightIntensity` are load options too. They cast no shadows.
+- **Baked lighting.** A lightmap is an image of the light that falls on each surface, computed ahead of time in a tool such as Blender; it costs one texture read however many lamps it stands for. Give one per material name, laid out on the model's second UV set (the first when it has only one):
+
+  ```ts
+  const room = await Scenery.load('/room.glb', {
+    engine,
+    lightmaps: { walls: '/room-walls-light.jpg', floor: '/room-floor-light.jpg' },
+    lightmapIntensity: 1,
+  });
+  ```
+
+  A file can also carry its own (the `MOZ_lightmap` extension). Baked light adds to standard (PBR) materials; with a fully baked room, turn the live lights down so they are not counted twice.
+
+All of this applies to `VRM.load` as well (avatars and accessories), which takes the same `files`, `baseUrl`, `lightmaps` and `lightmapIntensity` options.
+
+### The backdrop
+
+What shows where there is no scenery is, by default, `engine.background`, a flat colour. Three other options:
+
+```ts
+// A sky: the environment drawn behind everything.
+engine.environment = { skyColor: [0.45, 0.65, 1], groundColor: [0.3, 0.3, 0.28], intensity: 0.5, background: true };
+
+// A panorama as the backdrop (and as what glossy surfaces reflect).
+await engine.setEnvironmentMap('/panorama.jpg');
+engine.environment.background = true;
+engine.environment.backgroundBlur = 0.3;   // 0 sharp to 1
+
+// A picture, a video or the page itself: make the canvas transparent and put anything behind it.
+engine.background = [0, 0, 0, 0];
+```
+
+`background` can also be a number, the backdrop's brightness. It is separate from `intensity`, which is how strongly the environment lights the scene: a backdrop can be shown without lighting anything, and the other way round.
+
+### Scenes
+
+A `Scene` gathers the scenery, lights, environment, fog, tone mapping and camera positions, and loads from and saves to a file:
+
+```ts
+import { Scene } from '@vrmjs/vrm';
+
+const scene = await Scene.load('/scenes/studio.json', { engine });
+scene.useCamera('closeup', 0.8);     // glide there in 0.8 s
+scene.find('chair')?.place({ rotation: [0, 1.2, 0] });
+
+const sofa = await scene.add('/sofa.glb', { position: [-1.5, 0, -1] });
+scene.saveCamera('wide');            // remember the current camera under a name
+
+const file = await scene.save();     // everything, as one file (a Blob)
+const again = await Scene.load(file, { engine });
+
+scene.dispose();                     // frees the scenery; lights and camera stay
+```
+
+The description is plain JSON, and can be written by hand:
+
+```json
+{
+  "version": 1,
+  "scenery": [
+    { "url": "room.glb", "name": "room" },
+    { "url": "chair.glb", "name": "chair", "position": [1, 0, -0.5], "rotation": [0, 0.6, 0], "castShadow": true }
+  ],
+  "cameras": {
+    "front": { "position": [0, 1.3, 3.5], "target": [0, 1, 0], "fov": 30 },
+    "closeup": { "position": [0.3, 1.4, 1.2], "target": [0, 1.35, 0], "fov": 25 }
+  },
+  "light": { "position": [2, 3, 2], "target": [0, 1, 0], "color": [1, 1, 1], "intensity": 2.5 },
+  "ambient": { "color": [1, 1, 1], "intensity": 0.6 },
+  "environment": { "skyColor": [0.45, 0.65, 1], "groundColor": [0.3, 0.3, 0.28], "intensity": 0.5, "background": true, "map": "sky.jpg" },
+  "shadow": { "enabled": true, "mapSize": 2048 }
+}
+```
+
+Every key is optional, and loading a scene only touches what it names (`toneMapping`, `fog`, `lights` and `exposure` are keys too). URLs are relative to the scene file. Avatars are not part of a scene: load them with `VRM.load` as before.
+
+`scene.save()` returns the whole scene as one file: a zip archive holding the description (`scene.json`) and the models and images that were loaded from files or data — a dropped room with its `.bin` and textures, lightmaps, a panorama — which a description alone could not refer to. What came from a URL stays a URL; `scene.save({ embed: 'all' })` puts those in the file too, so it works anywhere. `Scene.load` takes such a file as a URL, `File`, `Blob` or bytes, as well as a description or the URL of one. Offer the Blob as a download or keep it in IndexedDB.
+
+`JSON.stringify(scene)` gives the description alone, which is small enough for `localStorage`; what was loaded from files is left out of it.
+
+`engine.moveCamera(camera, seconds)` is the glide on its own, without a scene.
+
+Limits for now:
+
+- KTX2 textures are unpacked to plain RGBA when loaded: they save download size, not GPU memory.
+- Lights in scenery files cast no shadows (only the key light does), and at most 16 lights shine at once.
+- MToon materials ignore vertex colours and lightmaps, as in three-vrm.
+- Parts of a room hidden behind other parts (rather than outside the view) are still drawn: there is no occlusion culling.
+- `save({ embed: 'all' })` leaves a `.gltf` that was loaded from a URL as a URL, since its other files are not known; `.glb` models are embedded.
+- Animations in scenery files do not play.
+- All models in an engine share vertex buffers of at most 128 MB each, which is roughly two to four million vertices in total; a model that does not fit is refused.
 
 ## Accessories
 

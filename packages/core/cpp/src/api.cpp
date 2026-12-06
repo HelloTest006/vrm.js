@@ -125,6 +125,27 @@ uint32_t vrm_world_set_shadow(vrm_world* world, const vrm_shadow_desc* desc) {
 
 const float* vrm_world_shadow_matrix(vrm_world* world) { return world->impl.shadowMatrix(); }
 
+void vrm_avatar_set_static(vrm_world* world, uint32_t avatar, uint32_t is_static) {
+  world->impl.setAvatarStatic(avatar, is_static != 0);
+}
+
+void vrm_avatar_invalidate(vrm_world* world, uint32_t avatar) { world->impl.invalidateAvatar(avatar); }
+
+void vrm_avatar_set_visible(vrm_world* world, uint32_t avatar, uint32_t visible) {
+  world->impl.setAvatarVisible(avatar, visible != 0);
+}
+
+uint32_t vrm_world_skinned_chunks(vrm_world* world) { return world->impl.lastSkinnedChunks(); }
+uint32_t vrm_world_culled_avatars(vrm_world* world) { return world->impl.lastCulledAvatars(); }
+uint32_t vrm_world_culled_cells(vrm_world* world) { return world->impl.lastCulledCells(); }
+uint32_t vrm_world_draw_calls(vrm_world* world) { return world->impl.lastDrawCallCount(); }
+
+void vrm_world_set_fog(vrm_world* world, uint32_t mode, const float* color3, float near, float far, float density) {
+  if (color3) world->impl.setFog(mode, color3, near, far, density);
+}
+
+void vrm_world_set_tone_mapping(vrm_world* world, uint32_t mode) { world->impl.setToneMapping(mode); }
+
 void vrm_avatar_set_shadow(vrm_world* world, uint32_t avatar, uint32_t cast, uint32_t receive) {
   world->impl.setAvatarShadow(avatar, cast != 0, receive != 0);
 }

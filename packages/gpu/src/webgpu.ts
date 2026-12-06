@@ -119,6 +119,8 @@ export interface WebGPUBackendOptions {
    * 'timestamp-query'); results land in `gpuTimings` a few frames later.
    */
   gpuTiming?: boolean;
+  /** Smooths edges with 4x multisampling. Off by default here; `Engine` turns it on. */
+  antialias?: boolean;
 }
 
 /** GPU time of the last timed frame, per kind of pass, in milliseconds. */
@@ -142,6 +144,9 @@ export class WebGPUBackend implements GpuBackend {
   readonly #format: GPUTextureFormat;
   readonly #mips: MipGenerator;
   #depth: GPUTexture | null = null;
+  /** Samples per pixel of the main pass: 4 with antialiasing, else 1. */
+  readonly #samples: number;
+  #multisampled: GPUTexture | null = null;
 
   readonly #buffers = new Map<number, GPUBuffer>();
   readonly #shaders = new Map<number, GPUShaderModule>();
@@ -168,7 +173,9 @@ export class WebGPUBackend implements GpuBackend {
     device: GPUDevice,
     adapterInfo: GPUAdapterInfo,
     timing = false,
+    antialias = false,
   ) {
+    this.#samples = antialias ? 4 : 1;
     if (timing) {
       this.#querySet = device.createQuerySet({ type: 'timestamp', count: TIMED_PASSES * 2 });
       this.#resolveBuffer = device.createBuffer({
@@ -205,7 +212,7 @@ export class WebGPUBackend implements GpuBackend {
     const device = await adapter.requestDevice(timing ? { requiredFeatures: ['timestamp-query'] } : undefined);
     const context = canvas.getContext('webgpu') as GPUCanvasContext | null;
     if (!context) throw new Error('VRM.js: could not get a WebGPU canvas context');
-    return new WebGPUBackend(canvas, context, device, adapter.info, timing);
+    return new WebGPUBackend(canvas, context, device, adapter.info, timing, options.antialias === true);
   }
 
   resize(width: number, height: number): void {
@@ -355,6 +362,7 @@ export class WebGPUBackend implements GpuBackend {
               cullMode: lookup(CULL_MODES, u32[p + 4]!, 'cull mode'),
               frontFace: 'ccw',
             },
+            multisample: { count: shadow ? 1 : this.#samples },
             depthStencil: {
               format: shadow ? SHADOW_FORMAT : DEPTH_FORMAT,
               depthWriteEnabled: (flags & PipelineFlags.DepthWrite) !== 0,
@@ -434,14 +442,18 @@ export class WebGPUBackend implements GpuBackend {
             });
             break;
           }
+          // With antialiasing the pass draws into a multisampled texture that resolves into the canvas.
+          const surface = this.#context.getCurrentTexture().createView();
+          const multisampled = this.#samples > 1 ? this.#multisampledView() : null;
           pass = encode().beginRenderPass({
             timestampWrites: timestamps(2),
             colorAttachments: [
               {
-                view: this.#context.getCurrentTexture().createView(),
+                view: multisampled ?? surface,
+                resolveTarget: multisampled ? surface : undefined,
                 clearValue: { r: f32[p + 2]!, g: f32[p + 3]!, b: f32[p + 4]!, a: f32[p + 5]! },
                 loadOp: flags & PassFlags.ClearColor ? 'clear' : 'load',
-                storeOp: 'store',
+                storeOp: multisampled ? 'discard' : 'store',
               },
             ],
             depthStencilAttachment: {
@@ -605,6 +617,8 @@ export class WebGPUBackend implements GpuBackend {
     this.#samplers.clear();
     this.#depth?.destroy();
     this.#depth = null;
+    this.#multisampled?.destroy();
+    this.#multisampled = null;
     this.#context.unconfigure();
     this.device.destroy();
   }
@@ -718,9 +732,24 @@ export class WebGPUBackend implements GpuBackend {
       this.#depth = this.device.createTexture({
         size: [width, height],
         format: DEPTH_FORMAT,
+        sampleCount: this.#samples,
         usage: GPUTextureUsage.RENDER_ATTACHMENT,
       });
     }
     return this.#depth.createView();
+  }
+
+  #multisampledView(): GPUTextureView {
+    const { width, height } = this.#canvas;
+    if (!this.#multisampled || this.#multisampled.width !== width || this.#multisampled.height !== height) {
+      this.#multisampled?.destroy();
+      this.#multisampled = this.device.createTexture({
+        size: [width, height],
+        format: this.#format,
+        sampleCount: this.#samples,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+    }
+    return this.#multisampled.createView();
   }
 }

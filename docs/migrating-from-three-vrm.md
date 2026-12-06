@@ -95,13 +95,18 @@ What went away: the loader plugin, the `VRMUtils` optimisation calls (the loader
 | `MToonMaterial` uniforms | `vrm.materials.setColor(type, rgba, material?)` |
 | `onBeforeCompile` / a custom material | `engine.createShader(wgslHooks)` + `vrm.materials.setShader(shader)` |
 | `THREE.DirectionalLight` | `engine.light` (key light) and `engine.lights` |
-| `THREE.PointLight` | A light with `type: 'point'` |
+| `THREE.PointLight`, `THREE.SpotLight` | A light with `type: 'point'` or `type: 'spot'` |
 | `THREE.AmbientLight`, `THREE.HemisphereLight` | `engine.ambient`, `engine.hemisphere` |
-| `renderer.toneMappingExposure` | `engine.exposure` (a plain multiplier; there is no tone mapping) |
+| `renderer.toneMapping`, `renderer.toneMappingExposure` | `engine.toneMapping` (`'none'` by default), `engine.exposure` |
+| `scene.fog` (`Fog`, `FogExp2`) | `engine.fog = { color, near, far }` or `{ color, density }` |
+| `new WebGLRenderer({ antialias: true })` | On by default; `Engine.create(canvas, { antialias: false })` turns it off |
+| `DRACOLoader`, `KTX2Loader`, `MeshoptDecoder` set-up | Not needed: the decoders are built in and load on demand |
+| `material.lightMap` | `lightmaps: { materialName: image }` when loading |
 | `light.castShadow`, `light.shadow.*`, `renderer.shadowMap` | `engine.shadow = { enabled, mapSize, bias, normalBias, radius, intensity, camera }` |
 | `mesh.castShadow` / `receiveShadow` | `vrm.castShadow` / `vrm.receiveShadow` |
 | `scene.environment` | `engine.environment`, `engine.setEnvironmentMap(image)` |
-| `scene.background`, `renderer.setClearColor` | `engine.background` |
+| `scene.background`, `renderer.setClearColor` | `engine.background`, or `engine.environment.background` for a sky |
+| `scene.add(gltf.scene)` for a room or prop | `Scenery.load(url, { engine, position, rotation, scale })` |
 | `bone.add(object3d)` to carry a prop | `vrm.attach(model, { bone, position, rotation, scale })` |
 | `renderer.setAnimationLoop` | `engine.start()` + `engine.onFrame` |
 | `renderer.setPixelRatio(Math.min(devicePixelRatio, 2))` | `Engine.create(canvas, { maxPixelRatio: 2 })` (2 is the default) |
@@ -124,9 +129,11 @@ What went away: the loader plugin, the `VRMUtils` optimisation calls (the loader
 
 **Environment lighting reaches MToon** as diffuse light in VRM.js. In three-vrm, `scene.environment` affects only standard materials. Leave `engine.environment.intensity` at 0 for the three-vrm look.
 
-**No tone mapping, fog or post-processing.** Output is sRGB with an exposure multiplier.
+**Edges are anti-aliased by default** (4x multisampling), where `WebGLRenderer` is not unless asked. Pass `antialias: false` to `Engine.create` for a pixel-exact match.
 
-**Other objects in the scene.** There is no general scene graph. Props and accessories are models: load a `.glb` with `VRM.load` and place it with `setPosition` / `setTransform`, or attach it to a bone.
+**No post-processing.** Tone mapping and fog are built in (`engine.toneMapping`, `engine.fog`); effects such as bloom or depth of field are not.
+
+**Other objects in the scene.** There is no general scene graph. Rooms and props are scenery: load a `.glb` or `.gltf` with `Scenery.load` and place it; the lights in the file come with it. Things an avatar wears or holds are accessories: load them with `VRM.load` and attach them to a bone.
 
 ## Checking the result
 
