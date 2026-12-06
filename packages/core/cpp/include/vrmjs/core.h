@@ -572,6 +572,26 @@ VRM_API uint32_t vrm_avatar_add_expression(vrm_world* world, uint32_t avatar, co
 // One weight per expression, in the order they were added.
 VRM_API float* vrm_avatar_expression_weights(vrm_world* world, uint32_t avatar);
 
+// The motion overlay: what is laid over the pose, look-at and expressions
+// after the animations have been mixed (for motion that comes from outside:
+// tracking, procedural layers). The host writes it; all zeros (with identity
+// quaternions) changes nothing. Layout, in floats:
+//   per bone (VRM_HUMAN_BONE_COUNT of them), VRM_MOTION_BONE_FLOATS:
+//     a rotation (xyzw) and the weight (0-1) it replaces the bone's with,
+//     then a rotation (xyzw) turned on top of the result (avatar axes)
+//   VRM_MOTION_HIPS: a position and its weight, then an offset added
+//   VRM_MOTION_LOOK: yaw and pitch in degrees, and their weight
+//   VRM_MOTION_EXPRESSIONS, VRM_MOTION_EXPRESSION_FLOATS per expression:
+//     a value and its weight, then a value added
+// The pointer stays valid until the avatar gains an expression or is
+// removed. Null for an unknown avatar.
+#define VRM_MOTION_BONE_FLOATS 9
+#define VRM_MOTION_HIPS (VRM_HUMAN_BONE_COUNT * VRM_MOTION_BONE_FLOATS)
+#define VRM_MOTION_LOOK (VRM_MOTION_HIPS + 7)
+#define VRM_MOTION_EXPRESSIONS (VRM_MOTION_LOOK + 3)
+#define VRM_MOTION_EXPRESSION_FLOATS 3
+VRM_API float* vrm_avatar_motion_overlay(vrm_world* world, uint32_t avatar);
+
 // Spring bones. Colliders first, then springs that reference them. The rest
 // pose is the node transforms at the time of the call.
 VRM_API uint32_t vrm_avatar_add_spring_collider(vrm_world* world, uint32_t avatar, const vrm_spring_collider_desc* desc);

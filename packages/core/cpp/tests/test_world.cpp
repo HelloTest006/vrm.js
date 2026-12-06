@@ -1125,6 +1125,62 @@ void testLookAt() {
   CHECK(!world2.setLookAt(avatar2, desc));
 }
 
+void testMotionOverlay() {
+  vrmjs::World world;
+  const uint32_t avatar = makeHumanoid(world);
+  vrm_expression_desc e{};
+  CHECK(world.addExpression(avatar, e) == 1);
+  CHECK(world.motionOverlay(999) == nullptr);
+  float* motion = world.motionOverlay(avatar);
+  CHECK(motion != nullptr && motion == world.motionOverlay(avatar));
+  // A fresh overlay changes nothing.
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 2).m[5], 1));
+
+  // The spine turned 90 degrees about Z, at full weight: as if it had been posed so.
+  const float h = std::sqrt(0.5f);
+  float* spine = motion + 1 * VRM_MOTION_BONE_FLOATS;
+  spine[0] = 0, spine[1] = 0, spine[2] = h, spine[3] = h, spine[4] = 1;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 2).m[4], -1) && near(world.nodeWorld(avatar, 2).m[5], 0));
+  // The host's own pose is untouched.
+  CHECK(near(world.pose(avatar)[4 + 3], 1));
+  // At half weight: half way (45 degrees).
+  spine[4] = 0.5f;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 2).m[4], -h) && near(world.nodeWorld(avatar, 2).m[5], h));
+  // An added rotation turns what is there further: 45 + 45 degrees.
+  const float s = std::sin(3.14159265f / 8), c = std::cos(3.14159265f / 8);
+  spine[5] = 0, spine[6] = 0, spine[7] = s, spine[8] = c;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 2).m[4], -1) && near(world.nodeWorld(avatar, 2).m[5], 0));
+  // Weight 0 with only the added rotation: 45 degrees over the posed bone.
+  spine[4] = 0;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 2).m[4], -h));
+
+  // Hips: moved towards a position by weight, plus an offset.
+  float* hips = motion + VRM_MOTION_HIPS;
+  hips[0] = 2, hips[1] = 1, hips[2] = 0, hips[3] = 0.5f;
+  hips[4] = 0, hips[5] = 0.25f, hips[6] = 0;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 1).m[12], 1) && near(world.nodeWorld(avatar, 1).m[13], 1.25f));
+
+  // Bad numbers are ignored rather than spread.
+  spine[4] = 1, spine[0] = NAN;
+  hips[0] = INFINITY;
+  world.frame(0, 100, 100);
+  CHECK(std::isfinite(world.nodeWorld(avatar, 2).m[4]) && std::isfinite(world.nodeWorld(avatar, 1).m[12]));
+
+  // A new expression makes room for itself; the overlay starts afresh.
+  CHECK(world.addExpression(avatar, e) == 2);
+  motion = world.motionOverlay(avatar);
+  CHECK(motion[VRM_MOTION_BONE_FLOATS + 4] == 0 && motion[VRM_MOTION_BONE_FLOATS + 3] == 1);
+  motion[VRM_MOTION_EXPRESSIONS + VRM_MOTION_EXPRESSION_FLOATS + 0] = 1;
+  motion[VRM_MOTION_EXPRESSIONS + VRM_MOTION_EXPRESSION_FLOATS + 1] = 1;
+  world.frame(0, 100, 100);
+}
+
 void testAnimation() {
   using namespace vrmjs::math;
   vrmjs::World world;
@@ -2021,6 +2077,7 @@ int main() {
   testScenery();
   testSceneryCells();
   testFogAndToneMapping();
+  testMotionOverlay();
   if (failures == 0) std::printf("test_world: all checks passed\n");
   return failures == 0 ? 0 : 1;
 }

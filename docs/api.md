@@ -162,6 +162,129 @@ vrm.actions;                                              // what is playing
 
 Animations drive bones, expressions and look-at, and blend with each other and with what you set by hand, like three.js `AnimationMixer` actions. A clip is uploaded once and can play on any number of avatars.
 
+## Motion layers
+
+`vrm.motion` is for motion that comes from code: tracking data, a head that
+follows the mouse, breathing, a nod on a chat message. Each source gets a
+layer, and layers are laid over the avatar instead of overwriting each
+other.
+
+```ts
+const face = vrm.motion.layer({ name: 'face', smoothing: 0.06 });
+
+// Whenever data arrives, at any rate:
+face.setEuler('head', pitch, yaw, roll);      // radians, as humanoid.setEuler
+face.setExpression('aa', mouthOpen);          // 0-1
+face.setExpression('blink', blink);
+face.setLookAt(eyeYaw, eyePitch);             // degrees
+
+// When the data stops:
+face.fadeTo(0, 0.4);                          // what is underneath shows again
+```
+
+From the bottom up, an avatar's pose is what you set by hand (`vrm.humanoid`,
+`vrm.expressions`, `vrm.lookAt`), then the animations playing, then the
+layers in the order they were added. A layer covers only what it has set,
+by its `weight`: here the face layer has the head and the mouth, and an
+animation playing underneath keeps the rest of the body. Values stay until
+they are set again or cleared (`clearRotation`, `clearExpression`,
+`clearLookAt`, `clearHipsPosition`, or `clear()` for all of it).
+
+| On a layer | |
+| --- | --- |
+| `setRotation(bone, x, y, z, w)`, `setEuler(bone, x, y, z)` | A bone's rotation, in normalized space like the humanoid's |
+| `setHipsPosition(x, y, z)` | Where the hips are, in avatar space |
+| `setExpression(name, value)` | An expression's value; names the avatar lacks are ignored |
+| `setLookAt(yaw, pitch)` | Where the eyes look, in degrees; wins over a look-at target |
+| `weight`, `fadeTo(weight, seconds)` | How much of the layer shows |
+| `smoothing` | Seconds the layer takes to catch up with what was set. Tracking data often arrives slower than the picture is drawn; 0.05 to 0.1 hides the steps |
+| `remove()` | Takes the layer off |
+
+A layer made with `mode: 'add'` adds to what is underneath instead of
+replacing it: a rotation turns the bone further, an expression value or
+hips offset is summed. That suits small motion on top of anything:
+
+```ts
+const breath = vrm.motion.layer({ mode: 'add' });
+engine.onFrame = () => breath.setEuler('chest', Math.sin(performance.now() / 700) * 0.02, 0, 0);
+```
+
+Added rotations go on after all the replacing layers, whatever the order
+they were made in. `vrm.motion.layers` lists the layers and
+`vrm.motion.find(name)` gets one by name.
+
+## Tracking (VMC)
+
+VRM.js does not track faces itself. It takes motion from a tracker that
+speaks the VMC protocol, which most of them do (VSeeFace, VMagicMirror,
+VirtualMotionCapture, Warudo, XR Animator): the tracker does the camera work natively, and the avatar
+on the page follows.
+
+```ts
+const vmc = await VMC.connect();
+vmc.drive(vrm);
+```
+
+Two things run beside the page:
+
+1. The tracker, with its VMC protocol sender turned on, sending to port
+   39539 (the usual one).
+2. The bridge: `npx @vrmjs/vmc-bridge`. VMC travels as UDP packets, which a
+   web page cannot receive; the bridge passes them on over a WebSocket
+   (`ws://127.0.0.1:39540`) and does nothing else. It is one file without
+   dependencies (`packages/vmc-bridge/bridge.mjs`); `--help` lists its
+   options. For those without Node the same bridge is a single small
+   program (about 30 KB, `packages/vmc-bridge/bridge.c`):
+   `pnpm build:bridge` builds it for Windows, Linux and macOS.
+
+The page and the bridge can start in either order: `VMC.connect` keeps
+trying. Without a tracker, `node scripts/vmc-send.mjs` sends a head that
+looks around and a mouth that talks, to see it working.
+
+`drive` puts the tracker on a [motion layer](#motion-layers) of its own, so
+animations and idle motion carry on underneath, and show again (after
+`timeout`, over `fade` seconds) when the data stops.
+
+```ts
+const driver = vmc.drive(vrm, {
+  bones: 'upper',        // 'all', 'upper' (default: no hips or legs), 'head', or a list of bones
+  expressions: true,     // mouth, blinks and whatever else the tracker sends
+  eyes: true,            // the tracker's eye bones, as a gaze through the avatar's look-at settings
+  hipsPosition: false,   // only right when both ends have the same avatar
+  smoothing: 0.05,
+  timeout: 1,
+  fade: 0.4,
+});
+driver.layer.weight;     // the layer is yours to adjust
+driver.active;           // whether the tracker has the avatar now
+driver.stop();
+```
+
+Bones arrive under Unity's names and axes and are converted to VRM's.
+Expressions are matched to the avatar's by name, whichever way the sender
+spells them: VRM 0's (`Joy`, `A`, `Blink_L`), VRM 1's (`happy`, `aa`,
+`blinkLeft`), or the avatar's own custom ones (such as the ARKit set of a
+"perfect sync" avatar), without regard to case.
+
+The data is also there raw, for anything else:
+
+```ts
+vmc.bones.get('head');           // { position, rotation }, in VRM's axes
+vmc.expressions.get('A');        // by the sender's name
+vmc.root;                        // where the sender's avatar stands
+vmc.onMessage = (address, args) => { … };   // every OSC message on the port
+vmc.connected; vmc.receiving;
+vmc.close();
+```
+
+A page served over https can still reach the bridge in Chrome, Firefox
+and OBS, which allow `ws://127.0.0.1` from secure pages. To take a tracker on another machine,
+start the bridge with `--host 0.0.0.0`. `--origin https://your.site` makes
+the bridge refuse pages of other sites.
+
+On a [stage](#obs), tracking is a setting: `stage.set({ tracking: 'vmc' })`,
+`?tracking=vmc` in the source's address, or the box in the control panel.
+
 ## Lighting
 
 ```ts
@@ -424,6 +547,7 @@ await stage.set({ obsScenes: { 'Just chatting': 'face', Game: 'bust' } });   // 
 | `model`, `scene`, `animation` | What is loaded: a URL (or a file handed over with `setFile`). |
 | `framing`, `camera`, `glide` | The shot, the camera when the shot is `'custom'`, and how many seconds a change takes. |
 | `expressions`, `idle`, `blink`, `lookAtCamera` | What the avatar does when left alone. |
+| `tracking` | `'vmc'` to follow a tracker through the bridge (see [Tracking](#tracking-vmc)), or the bridge's address; `null` for none. While the tracker sends, it has the upper body, face and eyes; the rest carries on underneath. |
 | `backdrop`, `color` | `'transparent'` (the default), a `'color'`, or a `'sky'`. |
 | `shadows`, `lightAngle`, `brightness` | Lighting, when no scene file sets it. |
 | `obsScenes` | OBS scene name to framing. |
@@ -495,7 +619,7 @@ await far.obs('SetCurrentProgramScene', { sceneName: 'Game' });   // and OBS its
 
 Messages are anything structured-cloneable; files and binary data only travel between pages of the same browser.
 
-Limits for now: there is no face or body tracking, so the avatar moves by idle motion, animations and what the panel sets; and the frame reaches OBS through its browser, not through Spout, NDI or a virtual camera of its own.
+Limits for now: face and body tracking come from a separate tracker over VMC, not from the page itself; and the frame reaches OBS through its browser, not through Spout, NDI or a virtual camera of its own.
 
 ## Accessories
 

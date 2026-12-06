@@ -43,6 +43,7 @@ import {
 } from '@vrmjs/loader';
 import type { Engine } from './engine.ts';
 import { playOn, type PlayOptions, type VRMAnimation, type VRMAnimationAction } from './animation.ts';
+import { VRMMotion } from './motion.ts';
 import { CoreView, fileResolver, readSource, type ModelFiles, type VRMSource } from './view.ts';
 
 export type { VRMSource, ModelFiles } from './view.ts';
@@ -626,6 +627,8 @@ export class VRM {
   readonly materials: VRMMaterials;
   /** Eye gaze, or null when the model has no lookAt settings. */
   readonly lookAt: VRMLookAt | null;
+  /** Motion layers: tracking, procedural motion and the like, laid over the pose and the animations. */
+  readonly motion: VRMMotion;
   readonly constraints: VRMConstraints;
   readonly nodeNames: readonly string[];
   /** Load-time notes about skipped or approximated content. */
@@ -703,6 +706,8 @@ export class VRM {
       new CoreView(memory, () => world.constraintWeights(this.handle)),
     );
     this.#actionView = new CoreView(memory, () => world.actions(this.handle));
+    const motionView = new CoreView(memory, () => world.motionOverlay(this.handle));
+    this.motion = new VRMMotion(this.expressions.names, () => motionView.get(), (task) => engine.addFrameTask(task));
     this.#expressionHandles = new Map(this.expressions.names.map((name, i) => [name, i + 1]));
   }
 
@@ -913,6 +918,7 @@ export class VRM {
     this.#attachedTo?.detach(this);
     for (const accessory of this.#attachments) accessory.#attachedTo = null;
     this.#attachments.clear();
+    this.motion.dispose();
     const { world } = this.engine;
     const r = this.#resources;
     world.destroyAvatar(r.avatar);

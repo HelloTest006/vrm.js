@@ -173,6 +173,7 @@ class World {
 
   uint32_t addExpression(uint32_t avatar, const vrm_expression_desc& desc);
   float* expressionWeights(uint32_t avatar);
+  float* motionOverlay(uint32_t avatar);
 
   uint32_t addSpringCollider(uint32_t avatar, const vrm_spring_collider_desc& desc);
   uint32_t addSpring(uint32_t avatar, const vrm_spring_desc& desc);
@@ -405,6 +406,7 @@ class World {
     std::unique_ptr<Humanoid> humanoid;
     std::vector<Expression> expressions;
     std::vector<float> expressionWeights;
+    std::vector<float> motion;            // the motion overlay (see vrm_avatar_motion_overlay); empty until asked for
     std::vector<float> expressionInput;   // scratch: weights after animations and look-at
     std::vector<float> expressionAccum;   // scratch: animation mixing
     std::vector<float> expressionAccumWeight;
@@ -521,6 +523,8 @@ class World {
   const float* animate(Avatar& avatar, float dt);
   void applyHumanoid(Avatar& avatar, const float* pose);
   void applyLookAt(Avatar& avatar);
+  const float* overlayPose(Avatar& avatar, const float* pose);
+  void overlayExpressions(Avatar& avatar);
   void updateTransforms(Avatar& avatar);
   void updateSprings(Avatar& avatar, float dt, uint32_t frames = 1);
   void runSprings(Avatar& avatar, float dt);

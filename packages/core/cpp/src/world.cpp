@@ -1925,6 +1925,21 @@ uint32_t World::addExpression(uint32_t handle, const vrm_expression_desc& desc) 
   return static_cast<uint32_t>(a->expressions.size());
 }
 
+float* World::motionOverlay(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  if (!a) return nullptr;
+  const size_t size = VRM_MOTION_EXPRESSIONS + a->expressionWeights.size() * VRM_MOTION_EXPRESSION_FLOATS;
+  if (a->motion.size() != size) {
+    a->motion.assign(size, 0.0f);
+    // Identity rotations: a zeroed overlay changes nothing.
+    for (int b = 0; b < VRM_HUMAN_BONE_COUNT; ++b) {
+      a->motion[b * VRM_MOTION_BONE_FLOATS + 3] = 1.0f;
+      a->motion[b * VRM_MOTION_BONE_FLOATS + 8] = 1.0f;
+    }
+  }
+  return a->motion.data();
+}
+
 float* World::expressionWeights(uint32_t handle) {
   Avatar* a = avatar(handle);
   return a && !a->expressionWeights.empty() ? a->expressionWeights.data() : nullptr;
@@ -2235,6 +2250,13 @@ VRMJS_STAGE void World::applyLookAt(Avatar& a) {
   const Humanoid& h = *a.humanoid;
   float yaw = a.lookInput[0], pitch = a.lookInput[1];
   if (l.state[5] != 0) lookAtYawPitch(l, worldOf(rigNodes(a), h.boneNodes[5]), l.state + 2, yaw, pitch);
+  if (!a.motion.empty()) {
+    // The overlay's gaze wins over the target by its weight.
+    const float* look = a.motion.data() + VRM_MOTION_LOOK;
+    const float weight = std::min(std::max(look[2], 0.0f), 1.0f);
+    yaw += (look[0] - yaw) * weight;
+    pitch += (look[1] - pitch) * weight;
+  }
   if (!std::isfinite(yaw) || !std::isfinite(pitch)) yaw = pitch = 0;
   l.state[6] = yaw;
   l.state[7] = pitch;
@@ -2458,6 +2480,56 @@ VRMJS_STAGE const float* World::animate(Avatar& a, float dt) {
     std::memcpy(out, hips, 3 * sizeof(float));
   }
   return h->posed;
+}
+
+// Lays the motion overlay over the pose the animations left: each bone is
+// turned towards the overlay's rotation by its weight, then turned further
+// by the added rotation. Returns the pose to apply.
+VRMJS_STAGE const float* World::overlayPose(Avatar& a, const float* pose) {
+  Humanoid* h = a.humanoid.get();
+  if (a.motion.empty() || !h || !pose) return pose;
+  const float* m = a.motion.data();
+  bool copied = pose == h->posed;
+  const auto own = [&]() {
+    if (!copied) std::memcpy(h->posed, pose, sizeof h->posed), copied = true;
+  };
+  for (int b = 0; b < VRM_HUMAN_BONE_COUNT; ++b) {
+    const float* o = m + b * VRM_MOTION_BONE_FLOATS;
+    const float weight = o[4];
+    const bool added = o[5] != 0 || o[6] != 0 || o[7] != 0;
+    if (!(weight > 0) && !added) continue;
+    own();
+    float* out = h->posed + b * 4;
+    math::Quat q = math::normalize({out[0], out[1], out[2], out[3]});
+    if (weight > 0) q = math::slerp(q, math::normalize({o[0], o[1], o[2], o[3]}), std::min(weight, 1.0f));
+    if (added) q = math::mul(math::normalize({o[5], o[6], o[7], o[8]}), q);
+    if (!std::isfinite(q.x + q.y + q.z + q.w)) continue;
+    out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
+  }
+  const float* hips = m + VRM_MOTION_HIPS;
+  if (hips[3] > 0 || hips[4] != 0 || hips[5] != 0 || hips[6] != 0) {
+    own();
+    float* out = h->posed + VRM_HUMAN_BONE_COUNT * 4;
+    const float weight = std::min(std::max(hips[3], 0.0f), 1.0f);
+    for (int k = 0; k < 3; ++k) {
+      const float value = out[k] + (hips[k] - out[k]) * weight + hips[4 + k];
+      if (std::isfinite(value)) out[k] = value;
+    }
+  }
+  return copied ? h->posed : pose;
+}
+
+// The same for expressions, after look-at has had its say.
+VRMJS_STAGE void World::overlayExpressions(Avatar& a) {
+  if (a.motion.empty()) return;
+  const float* m = a.motion.data() + VRM_MOTION_EXPRESSIONS;
+  const size_t count = std::min(a.expressionInput.size(), (a.motion.size() - VRM_MOTION_EXPRESSIONS) / VRM_MOTION_EXPRESSION_FLOATS);
+  for (size_t i = 0; i < count; ++i, m += VRM_MOTION_EXPRESSION_FLOATS) {
+    const float weight = std::min(std::max(m[1], 0.0f), 1.0f);
+    if (weight == 0 && m[2] == 0) continue;
+    const float value = a.expressionInput[i] + (m[0] - a.expressionInput[i]) * weight + m[2];
+    if (std::isfinite(value)) a.expressionInput[i] = value;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3016,9 +3088,10 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
       }
       continue;
     }
-    const float* pose = animate(*a, dt);
+    const float* pose = overlayPose(*a, animate(*a, dt));
     if (a->humanoid && a->humanoid->enabled) applyHumanoid(*a, pose);
     if (a->lookAt && a->lookAt->enabled) applyLookAt(*a);
+    overlayExpressions(*a);
     if (a->constraints && a->constraintsEnabled) a->constraints->update(rigNodes(*a));
     updateTransforms(*a);
     if (a->springs && a->springsEnabled) runSprings(*a, dt);

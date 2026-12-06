@@ -44,6 +44,7 @@ function render(): void {
       const air = [status.obs.streaming ? 'streaming' : '', status.obs.recording ? 'recording' : ''].filter(Boolean).join(', ');
       lines.push(`OBS scene: ${status.obs.scene ?? '?'}${status.obs.visible ? '' : ' (stage hidden)'}${air ? ` · ${air}` : ''}`);
     }
+    if (status.tracking) lines.push(`Tracking: ${!status.tracking.connected ? 'no bridge (run npx @vrmjs/vmc-bridge)' : status.tracking.receiving ? 'receiving' : 'bridge connected, no data from the tracker'}`);
     if (status.busy) lines.push(status.busy);
     connection.textContent = lines.join('\n');
   }
@@ -71,6 +72,7 @@ function render(): void {
     if (input instanceof HTMLInputElement && input.type === 'checkbox') input.checked = value === true;
     else input.value = String(value);
   }
+  $<HTMLInputElement>('tracking').checked = state.tracking !== null;
   $('colorRow').hidden = state.backdrop !== 'color';
   if (dragging !== $('color')) {
     $<HTMLInputElement>('color').value = `#${state.color.map((c) => Math.round(c * 255).toString(16).padStart(2, '0')).join('')}`;
@@ -152,6 +154,8 @@ async function main(): Promise<void> {
       set({ [key]: value } as Partial<StageState>);
     });
   }
+  // A stage set to a bridge address of its own keeps it; the box only turns tracking on and off.
+  $<HTMLInputElement>('tracking').addEventListener('input', (e) => set({ tracking: (e.target as HTMLInputElement).checked ? 'vmc' : null }));
   $<HTMLInputElement>('color').addEventListener('input', (e) => {
     const hex = (e.target as HTMLInputElement).value;
     set({ color: [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number] });
