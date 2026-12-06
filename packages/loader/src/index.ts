@@ -55,4 +55,5 @@ export {
   type ExpressionOverrideMode,
   type MaterialColorType,
 } from './vrm.ts';
+export { readVrm0, mirrorVrm0, convertVrm0Materials, type Vrm0Meta } from './vrm0.ts';
 export type * from './gltf.ts';

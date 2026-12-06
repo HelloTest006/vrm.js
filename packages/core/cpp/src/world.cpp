@@ -1680,13 +1680,13 @@ uint32_t World::addSpringCollider(uint32_t handle, const vrm_spring_collider_des
 
 uint32_t World::addSpring(uint32_t handle, const vrm_spring_desc& desc) {
   Avatar* a = avatar(handle);
-  if (!a || desc.jointCount < 2 || desc.jointCount > 4096 || !desc.jointNodes || !desc.jointParams) return 0;
+  if (!a || desc.jointCount < 1 || desc.jointCount > 4096 || !desc.jointNodes || !desc.jointParams) return 0;
   if (!a->springs) a->springs = std::make_unique<SpringSystem>(static_cast<uint32_t>(a->parents.size()));
   std::vector<SpringParams> params(desc.jointCount);
   static_assert(sizeof(SpringParams) == VRM_SPRING_PARAM_FLOATS * sizeof(float));
   std::memcpy(params.data(), desc.jointParams, params.size() * sizeof(SpringParams));
   return a->springs->addSpring(desc.jointCount, desc.jointNodes, params.data(), desc.colliderCount, desc.colliders,
-                               desc.center, a->parents.data(), a->trs.data());
+                               desc.center, a->parents.data(), a->trs.data(), desc.tailLength);
 }
 
 float* World::springParams(uint32_t handle) {

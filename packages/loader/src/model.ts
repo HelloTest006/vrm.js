@@ -6,6 +6,7 @@ import { decompose } from './matrix.ts';
 import { readNodeConstraints, type NodeConstraint } from './constraints.ts';
 import { readSpringBone, type SpringBoneInfo } from './springs.ts';
 import { readVrm, type VrmInfo } from './vrm.ts';
+import { convertVrm0Materials, mirrorVrm0, readVrm0, vrm0Extension } from './vrm0.ts';
 
 export interface ModelNode {
   name: string;
@@ -52,6 +53,11 @@ export interface ModelSampler {
   magFilter: FilterMode;
   minFilter: FilterMode;
   mipmapFilter: FilterMode;
+  /**
+   * False when the file's minFilter is plain NEAREST or LINEAR (no mipmaps).
+   * The renderer still builds mips by default; `exactSamplers` honours this.
+   */
+  mipmaps: boolean;
   addressU: AddressMode;
   addressV: AddressMode;
 }
@@ -75,9 +81,9 @@ export interface ModelData {
   materials: ModelMaterial[];
   textures: ModelTexture[];
   images: ModelImage[];
-  /** VRM 1.0 data, or null for plain glTF. */
+  /** VRM data (VRM 0.x converted to 1.0, see `vrm.metaVersion`), or null for plain glTF. */
   vrm: VrmInfo | null;
-  /** VRMC_springBone data, or null. */
+  /** VRMC_springBone data (or VRM 0.x secondary animation, converted), or null. */
   springBone: SpringBoneInfo | null;
   /** VRMC_node_constraint constraints, in node order. */
   constraints: NodeConstraint[];
@@ -112,6 +118,7 @@ function sampler(source: GltfSampler | undefined): ModelSampler {
     // NEAREST and LINEAR (no mipmaps) still get a mip chain here: sampling
     // level 0 only would alias badly at a distance, which no exporter intends.
     mipmapFilter: min === GL_NEAREST_MIPMAP_NEAREST || min === GL_LINEAR_MIPMAP_NEAREST ? 'nearest' : 'linear',
+    mipmaps: min !== GL_NEAREST && min !== GL_LINEAR,
     addressU: wrap(source?.wrapS),
     addressV: wrap(source?.wrapT),
   };
@@ -136,8 +143,19 @@ export function loadModel(data: ArrayBuffer | Uint8Array): ModelData {
   const unsupported = (gltf.extensionsRequired ?? []).filter((e) => !SUPPORTED_REQUIRED.has(e));
   if (unsupported.length > 0) throw new LoaderError(`file requires unsupported extensions: ${unsupported.join(', ')}`);
 
-  const vrm = readVrm(gltf, warnings);
-  const springBone = readSpringBone(gltf, warnings);
+  // VRM 0.x: converted to VRM 1.0 data. Its materials are rewritten as
+  // VRMC_materials_mtoon before they are read, and the model is turned to
+  // face +Z once the geometry is read (see vrm0.ts).
+  const isVrm0 = !gltf.extensions?.VRMC_vrm && vrm0Extension(gltf) !== undefined;
+  let vrm: VrmInfo | null;
+  let springBone: SpringBoneInfo | null;
+  if (isVrm0) {
+    convertVrm0Materials(gltf, warnings);
+    ({ vrm, springBone } = readVrm0(gltf, warnings));
+  } else {
+    vrm = readVrm(gltf, warnings);
+    springBone = readSpringBone(gltf, warnings);
+  }
   const constraints = readNodeConstraints(gltf, warnings);
 
   const bufferCache = new Map<number, Uint8Array>();
@@ -307,6 +325,8 @@ export function loadModel(data: ArrayBuffer | Uint8Array): ModelData {
       });
     });
   });
+
+  if (isVrm0) mirrorVrm0(nodes, skins, primitives);
 
   // ---- Materials, textures, images ----
   const textures: ModelTexture[] = (gltf.textures ?? []).map((texture, index) => {

@@ -1,6 +1,7 @@
 // Downloads the public sample models the benchmark uses into
-// bench/public/models (git-ignored). Both are VRM 1.0 samples published by
-// their authors for testing; see each repository for licence terms.
+// bench/public/models (git-ignored). Samples published by their authors for
+// testing; see each repository for licence terms (AliciaSolid: the Niconi
+// Solid licence, linked from UniVRM's Tests/Models).
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,11 @@ const MODELS = [
   {
     file: 'Seed-san.vrm',
     url: 'https://raw.githubusercontent.com/vrm-c/vrm-specification/master/samples/Seed-san/vrm/Seed-san.vrm',
+  },
+  {
+    // VRM 0.x (0.51) sample from UniVRM's test models.
+    file: 'AliciaSolid_vrm-0.51.vrm',
+    url: 'https://raw.githubusercontent.com/vrm-c/UniVRM/master/Tests/Models/Alicia_vrm-0.51/AliciaSolid_vrm-0.51.vrm',
   },
   {
     // VRMC_vrm_animation sample from three-vrm-animation's examples.

@@ -30,6 +30,11 @@ export interface Spring {
   colliderGroups: number[];
   /** Node index, or -1 for world space. */
   center: number;
+  /**
+   * VRM 0.x: the last joint is simulated too, with a virtual tail this far
+   * along its own bone direction (0.07). Absent for VRM 1.0.
+   */
+  tailLength?: number;
 }
 
 export interface SpringBoneInfo {

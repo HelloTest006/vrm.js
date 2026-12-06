@@ -57,10 +57,13 @@ class SpringSystem {
   // next node being its tail (as in VRMC_springBone 1.0). `params` holds one
   // entry per node (the last is unused). `colliders` are collider handles,
   // already expanded from collider groups. `center` is a node or -1.
-  // `restTrs` is the rest pose. Returns a 1-based spring handle, or 0.
+  // `restTrs` is the rest pose. With `tailLength` > 0 the last node is
+  // simulated as well, with a virtual tail that far along its own local
+  // translation (three-vrm's rule for VRM 0.x leaf bones). Returns a
+  // 1-based spring handle, or 0.
   uint32_t addSpring(uint32_t jointCount, const uint32_t* jointNodes, const SpringParams* params,
                      uint32_t colliderCount, const uint32_t* colliders, int32_t center, const int32_t* parents,
-                     const float* restTrs);
+                     const float* restTrs, float tailLength = 0);
 
   // Settles every joint against the pose of the next simulated frame.
   void reset() { needsReset_ = true; }
@@ -89,6 +92,7 @@ class SpringSystem {
     uint32_t depth;
     bool active;                            // false for degenerate (zero-length) bones
     bool stale;                             // a joint above moves it: refresh its world first
+    bool virtualTail;                       // no child node: the tail is childLocal in its own space
     math::Mat4 initialLocal;
     math::Quat initialLocalRotation;
     float childLocal[3];

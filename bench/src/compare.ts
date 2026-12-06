@@ -214,7 +214,7 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
     engine.ambient = { color: [1, 1, 1], intensity: lit.ambient };
   }
   if (options.shadow) engine.shadow = { enabled: true, ...options.shadow };
-  const vrm = await VRM.load(options.model, { engine, unlit: !lit });
+  const vrm = await VRM.load(options.model, { engine, unlit: !lit, exactSamplers: true });
   const device = (engine.backend as unknown as { device: GPUDevice }).device;
   if (options.lookAt) {
     if (!vrm.lookAt) throw new Error('model has no lookAt');
@@ -232,9 +232,10 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
     const rest = vrm.humanoid!.restHipsPosition;
     const offset = pose.hipsOffset ?? [0, 0, 0];
     vrm.humanoid!.setHipsPosition(rest[0] + offset[0], rest[1] + offset[1], rest[2] + offset[2]);
+    // Expressions the model lacks (VRM 0.x has no "surprised") are skipped
+    // on both sides; one side missing one shows up as a colour difference.
     for (const [name, weight] of Object.entries(pose.expressions ?? {})) {
-      if (!vrm.expressions.has(name)) throw new Error(`model has no expression "${name}"`);
-      vrm.expressions.set(name, weight);
+      if (vrm.expressions.has(name)) vrm.expressions.set(name, weight);
     }
   };
   // The first frame uploads resources.
@@ -270,10 +271,13 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
   const loader = new GLTFLoader();
   const lit = options.lighting;
   const animated = options.pose !== undefined || options.springs !== undefined || options.lookAt !== undefined || options.animation !== undefined;
-  const useVrm = animated || lit !== undefined || options.firstPerson === true;
+  // VRM 0.x always goes through three-vrm: its materials only become MToon
+  // (with v0 colours converted) there, and VRM.js always converts them.
+  const useVrm = animated || lit !== undefined || options.firstPerson === true || (await isVrm0File(options.model));
   if (useVrm) loader.register((parser) => new VRMLoaderPlugin(parser));
   const gltf = await loader.loadAsync(options.model);
   const vrm = gltf.userData.vrm as ThreeVRM | undefined;
+  turnVrm0(gltf);
   if (lit) {
     const light = new THREE.DirectionalLight(new THREE.Color().setRGB(...lit.color, THREE.LinearSRGBColorSpace), lit.intensity);
     light.position.set(-lit.direction[0], -lit.direction[1], -lit.direction[2]);
@@ -384,14 +388,38 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
   return pixelsOf(canvas);
 }
 
+/**
+ * VRM 0.x on the three-vrm side: VRMUtils.rotateVRM0 (the scene turned half
+ * a turn about Y). VRM.js turns the model itself at load time instead.
+ */
+function turnVrm0(gltf: { scene: THREE.Object3D; parser: { json: { extensions?: Record<string, unknown> } } }): boolean {
+  const v0 = !gltf.parser.json.extensions?.VRMC_vrm && gltf.parser.json.extensions?.VRM !== undefined;
+  if (v0) gltf.scene.rotation.y = Math.PI;
+  return v0;
+}
+
 function applyThreePose(vrm: ThreeVRM, pose: PoseSpec, restHips: THREE.Vector3): void {
+  // three-vrm poses a VRM 0.x model in its own (-Z facing) frame; VRM.js
+  // uses VRM 1.0's for both. Half a turn about Y: x and z negate.
+  const s = vrm.meta?.metaVersion === '0' ? -1 : 1;
   for (const [bone, [x, y, z]] of Object.entries(pose.bones ?? {})) {
     const node = vrm.humanoid.getNormalizedBoneNode(bone as VRMHumanBoneName);
     if (!node) throw new Error(`three-vrm: model has no bone "${bone}"`);
-    node.rotation.set(x, y, z, 'XYZ');
+    node.rotation.set(s * x, y, s * z, 'XYZ');
   }
-  vrm.humanoid.getNormalizedBoneNode('hips')!.position.copy(restHips).add(new THREE.Vector3(...(pose.hipsOffset ?? [0, 0, 0])));
-  for (const [name, weight] of Object.entries(pose.expressions ?? {})) vrm.expressionManager!.setValue(name, weight);
+  const [ox, oy, oz] = pose.hipsOffset ?? [0, 0, 0];
+  vrm.humanoid.getNormalizedBoneNode('hips')!.position.copy(restHips).add(new THREE.Vector3(s * ox, oy, s * oz));
+  for (const [name, weight] of Object.entries(pose.expressions ?? {})) {
+    if (vrm.expressionManager!.getExpression(name)) vrm.expressionManager!.setValue(name, weight);
+  }
+}
+
+/** Whether a .vrm URL is VRM 0.x, from its GLB JSON chunk. */
+async function isVrm0File(url: string): Promise<boolean> {
+  const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+  const view = new DataView(bytes.buffer);
+  const json = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + view.getUint32(12, true))));
+  return !json.extensions?.VRMC_vrm && json.extensions?.VRM !== undefined;
 }
 
 /** VRM.update's steps in its order, with a hook before the spring bones. */
@@ -525,6 +553,8 @@ async function springTrace(options: CompareOptions): Promise<Array<{ frame: numb
   loader.register((parser) => new VRMLoaderPlugin(parser));
   const gltf = await loader.loadAsync(options.model);
   const theirs = gltf.userData.vrm as ThreeVRM;
+  // VRM 0.x: our node rotations are theirs turned half a turn (x, z negated).
+  const s = turnVrm0(gltf) ? -1 : 1;
   const nodes = (await gltf.parser.getDependencies('node')) as THREE.Object3D[];
   const restHips = theirs.humanoid.getNormalizedBoneNode('hips')!.position.clone();
   const jointNodes = new Set<number>();
@@ -554,7 +584,7 @@ async function springTrace(options: CompareOptions): Promise<Array<{ frame: numb
     let worst = -1;
     for (const n of jointNodes) {
       const q = nodes[n]!.quaternion;
-      const d = Math.abs(q.x * trs[n * 10 + 3]! + q.y * trs[n * 10 + 4]! + q.z * trs[n * 10 + 5]! + q.w * trs[n * 10 + 6]!);
+      const d = Math.abs(s * q.x * trs[n * 10 + 3]! + q.y * trs[n * 10 + 4]! + s * q.z * trs[n * 10 + 5]! + q.w * trs[n * 10 + 6]!);
       const deg = (2 * Math.acos(Math.min(1, d)) * 180) / Math.PI;
       if (deg > maxDeg) (maxDeg = deg), (worst = n);
     }

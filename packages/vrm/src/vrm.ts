@@ -35,6 +35,7 @@ import {
   type ModelSampler,
   type TextureRef,
   type VrmMeta,
+  type Vrm0Meta,
 } from '@vrmjs/loader';
 import type { Engine } from './engine.ts';
 import { playOn, type PlayOptions, type VRMAnimation, type VRMAnimationAction } from './animation.ts';
@@ -48,6 +49,12 @@ export interface VRMLoadOptions {
   signal?: AbortSignal;
   /** Draw every material unlit (base colour x texture), ignoring MToon and lights. */
   unlit?: boolean;
+  /**
+   * Follow the file's samplers literally, as three.js does: textures whose
+   * minFilter is plain NEAREST or LINEAR get no mip chain. Off by default,
+   * because sampling level 0 only aliases at a distance.
+   */
+  exactSamplers?: boolean;
 }
 
 /** A custom shader created by `Engine.createShader`. */
@@ -244,7 +251,11 @@ export interface SpringSettings {
  * Settings can be changed at any time; they apply from the next frame.
  */
 export class VRMSpringBones {
-  /** Spring names in file order (VRMC_springBone `springs[].name`). */
+  /**
+   * Spring names in file order (VRMC_springBone `springs[].name`). VRM 0.x
+   * bone groups (named by their comment) can become several springs with
+   * the same name; `set(settings, name)` changes all of them.
+   */
   readonly names: readonly string[];
   readonly #ranges: ReadonlyArray<readonly [start: number, count: number]>;
   readonly #params: CoreView;
@@ -466,6 +477,14 @@ export class VRM {
   readonly engine: Engine;
   /** VRM metadata, or null when the file is plain glTF. */
   readonly meta: VrmMeta | null;
+  /**
+   * '1' for VRM 1.0, '0' for VRM 0.x (as three-vrm's `meta.metaVersion`),
+   * null for plain glTF. VRM 0.x models are converted on load: they face +Z
+   * and pose, look-at and springs follow VRM 1.0 conventions, so there is
+   * no `rotateVRM0` step. The file's own 0.x meta is `metaV0`.
+   */
+  readonly metaVersion: '0' | '1' | null;
+  readonly metaV0: Vrm0Meta | null;
   readonly specVersion: string | null;
   readonly humanoid: VRMHumanoid | null;
   readonly expressions: VRMExpressions;
@@ -494,6 +513,8 @@ export class VRM {
     this.handle = uploaded.avatar;
     this.#resources = uploaded;
     this.meta = model.vrm?.meta ?? null;
+    this.metaVersion = model.vrm?.metaVersion ?? null;
+    this.metaV0 = model.vrm?.metaV0 ?? null;
     this.specVersion = model.vrm?.specVersion ?? null;
     this.nodeNames = model.nodes.map((n) => n.name);
     this.warnings = model.warnings;
@@ -511,8 +532,11 @@ export class VRM {
     const springs = model.springBone?.springs ?? [];
     let start = 0;
     const ranges = springs.map((s): [number, number] => {
-      const range: [number, number] = [start, s.joints.length - 1];
-      start += s.joints.length - 1;
+      // Every joint but the last is simulated; VRM 0.x chains simulate the
+      // last one too (with a virtual tail).
+      const simulated = s.joints.length - ((s.tailLength ?? 0) > 0 ? 0 : 1);
+      const range: [number, number] = [start, simulated];
+      start += simulated;
       return range;
     });
     this.springs = new VRMSpringBones(
@@ -598,7 +622,7 @@ export class VRM {
     const { engine, signal } = options;
     const bytes = await readSource(source, signal);
     const model = loadModel(bytes);
-    const uploaded = await upload(engine.world, engine.backend, model, options.unlit === true, signal);
+    const uploaded = await upload(engine.world, engine.backend, model, options.unlit === true, options.exactSamplers === true, signal);
     return new VRM(engine, model, uploaded);
   }
 
@@ -759,22 +783,28 @@ const FIRST_PERSON: Record<FirstPersonType, FirstPerson> = {
 const CONSTRAINT = { roll: ConstraintType.Roll, aim: ConstraintType.Aim, rotation: ConstraintType.Rotation } as const;
 
 /** Creates the model's GPU resources and avatar in the world. */
-async function upload(world: World, backend: GpuBackend, model: ModelData, unlit: boolean, signal?: AbortSignal): Promise<Uploaded> {
+async function upload(world: World, backend: GpuBackend, model: ModelData, unlit: boolean, exactSamplers: boolean, signal?: AbortSignal): Promise<Uploaded> {
   // Only images that some material samples are decoded (not thumbnails),
   // once per colour space they are sampled in, and only when no avatar in
   // this world has uploaded the same image already (see TextureCache).
   const cache = textureCache(world);
-  const wanted = new Map<string, { image: number; srgb: boolean; cacheKey: string }>();
+  const wanted = new Map<string, { image: number; srgb: boolean; mips: boolean; cacheKey: string }>();
   const contentKeys = new Map<number, string>();
   for (const material of model.materials) {
     for (const [, ref, srgb] of textureSlots(material, unlit)) {
       if (!ref) continue;
-      const image = model.textures[ref.texture]!.image;
+      const texture = model.textures[ref.texture]!;
+      const image = texture.image;
       let content = contentKeys.get(image);
       if (content === undefined) contentKeys.set(image, (content = imageKey(model.images[image]!)));
-      wanted.set(`${image}/${srgb}`, { image, srgb, cacheKey: `${content}/${srgb}` });
+      // With exactSamplers, an image skips its mip chain only when every
+      // texture sampling it asks for none.
+      const key = `${image}/${srgb}`;
+      const mips = !exactSamplers || texture.sampler.mipmaps || wanted.get(key)?.mips === true;
+      wanted.set(key, { image, srgb, mips, cacheKey: '' });
     }
   }
+  for (const w of wanted.values()) w.cacheKey = `${contentKeys.get(w.image)}/${w.srgb}${w.mips ? '' : '/nomips'}`;
   const usedImages = new Set([...wanted.values()].filter((w) => !cache.has(w.cacheKey)).map((w) => w.image));
   const bitmaps = new Map<number, ImageBitmap>();
   await Promise.all(
@@ -792,14 +822,14 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
     signal.throwIfAborted();
   }
 
-  // Every texture gets a full mip chain; colour data is sRGB-encoded. The
-  // backend takes ownership of (and closes) each registered bitmap, so an
-  // image sampled in both colour spaces gets a copy for its second texture.
+  // Every texture gets a full mip chain (unless exactSamplers says not);
+  // colour data is sRGB-encoded. The backend takes ownership of (and closes)
+  // each registered bitmap, so an image sampled in both colour spaces gets a copy for its second texture.
   // (The cache is checked again: a concurrent load may have filled it.)
   const imageTextures = new Map<string, number>();
   const acquired: string[] = [];
   const registered = new Set<number>();
-  for (const [key, { image, srgb, cacheKey }] of wanted) {
+  for (const [key, { image, srgb, mips, cacheKey }] of wanted) {
     let handle = cache.acquire(cacheKey);
     if (handle === 0) {
       const decoded = bitmaps.get(image)!;
@@ -807,7 +837,7 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
       registered.add(image);
       const slot = backend.registerImage(bitmap);
       const format = srgb ? protocol.TextureFormat.Rgba8UnormSrgb : protocol.TextureFormat.Rgba8Unorm;
-      handle = world.addImageTexture(slot, bitmap.width, bitmap.height, format, protocol.TextureFlags.GenerateMips);
+      handle = world.addImageTexture(slot, bitmap.width, bitmap.height, format, mips ? protocol.TextureFlags.GenerateMips : 0);
       cache.add(cacheKey, handle);
     }
     acquired.push(cacheKey);
@@ -968,6 +998,7 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
         joints: spring.joints,
         colliders: spring.colliderGroups.flatMap((g) => sb.colliderGroups[g]!.colliders.map((c) => colliders[c]!)),
         center: spring.center,
+        tailLength: spring.tailLength,
       });
     }
   }

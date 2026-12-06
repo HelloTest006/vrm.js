@@ -806,6 +806,40 @@ void testSprings() {
     CHECK(rig.world.addSpringCollider(rig.avatar, c) == 0);
   }
 
+  // VRM 0.x leaves: a single joint with a virtual tail along its own bone
+  // direction. Node 1 sits one unit along +X from the root, so its tail is
+  // 0.07 further along +X; gravity with full drag hangs it straight down.
+  {
+    vrmjs::World world;
+    const int32_t parents[2] = {-1, 0};
+    const float trs[20] = {
+        0, 0, 0, 0, 0, 0, 1, 1, 1, 1,  //
+        1, 0, 0, 0, 0, 0, 1, 1, 1, 1,  //
+    };
+    const uint32_t avatar = world.createAvatar(2, parents, trs);
+    const uint32_t nodes[1] = {1};
+    float params[16] = {};
+    params[1] = 0, params[2] = 2, params[3] = 1;  // stiffness, gravity, drag
+    params[5] = -1;
+    vrm_spring_desc desc{};
+    desc.jointCount = 1;
+    desc.jointNodes = nodes;
+    desc.jointParams = params;
+    desc.center = -1;
+    CHECK(world.addSpring(avatar, desc) == 0);  // one joint needs a virtual tail
+    desc.tailLength = 0.07f;
+    CHECK(world.addSpring(avatar, desc) == 1);
+    world.frame(0, 64, 64);
+    const float* tail = world.springTail(avatar, 0);
+    CHECK(near(tail[0], 1.07f) && near(tail[1], 0) && near(tail[2], 0));
+    for (int i = 0; i < 600; ++i) world.frame(1.0f / 60.0f, 64, 64);
+    tail = world.springTail(avatar, 0);
+    CHECK(near(tail[0], 1, 2e-3f) && near(tail[1], -0.07f, 2e-3f) && near(tail[2], 0, 1e-4f));
+    // The joint itself turned: its local +X now points down.
+    const vrmjs::math::Mat4& m = world.nodeWorld(avatar, 1);
+    CHECK(near(m.m[0], 0, 0.03f) && near(m.m[1], -1, 0.03f));
+  }
+
   // The first frame settles the joint at rest, even with dt = 0.
   {
     SpringRig rig(1, 0, 0.4f);

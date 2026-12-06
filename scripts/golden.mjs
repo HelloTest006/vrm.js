@@ -1,6 +1,6 @@
 // Golden test: renders each sample model with VRM.js and with three.js from
 // the same cameras and compares silhouettes and colours.
-//   node scripts/golden.mjs [--headed]
+//   node scripts/golden.mjs [--headed] [--only view] [--model name]
 // Writes side-by-side images to build/golden/.
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -12,9 +12,13 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const headed = process.argv.includes('--headed');
 // --only <substring>: run just the views whose name contains it.
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
+// --model <substring>: run just the models whose file name contains it.
+const onlyModel = process.argv.includes('--model') ? process.argv[process.argv.indexOf('--model') + 1] : null;
 const outDir = join(root, 'build/golden');
 
-const MODELS = ['VRM1_Constraint_Twist_Sample.vrm', 'Seed-san.vrm'];
+// AliciaSolid is VRM 0.x (0.51): converted on load, compared against
+// three-vrm with rotateVRM0.
+const MODELS = ['VRM1_Constraint_Twist_Sample.vrm', 'Seed-san.vrm', 'AliciaSolid_vrm-0.51.vrm'];
 const ASSETS = [...MODELS, 'test.vrma'];
 const VIEWS = {
   full: { width: 480, height: 640, camera: { position: [0, 0.85, 3.4], target: [0, 0.8, 0], fov: 30 } },
@@ -139,6 +143,7 @@ console.log(`browser: ${channel} ${browser.version()}${headed ? '' : ' (headless
 let failed = false;
 try {
   for (const model of MODELS) {
+    if (onlyModel && !model.includes(onlyModel)) continue;
     for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS, ...LIT_VIEWS, ...LOOK_VIEWS, ...SHADOW_VIEWS, ...PBR_VIEWS })) {
       if (only && !view.includes(only)) continue;
       if (setup.onlyModel && setup.onlyModel !== model) continue;

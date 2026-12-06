@@ -1,5 +1,6 @@
 import { LoaderError } from './glb.ts';
 import type { Gltf } from './gltf.ts';
+import type { Vrm0Meta } from './vrm0.ts';
 
 /** The VRM 1.0 humanoid bone names (VRMC_vrm humanoid). */
 export const HUMAN_BONES = [
@@ -107,7 +108,15 @@ export type FirstPersonType = 'auto' | 'both' | 'thirdPersonOnly' | 'firstPerson
 
 export interface VrmInfo {
   specVersion: string;
+  /**
+   * '1' for VRM 1.0; '0' for VRM 0.x files, which the loader converts to VRM
+   * 1.0 data and turns to face +Z (see vrm0.ts).
+   */
+  metaVersion: '0' | '1';
+  /** VRM 1.0 meta; for VRM 0.x, the closest equivalents (the original is `metaV0`). */
   meta: VrmMeta;
+  /** The VRM 0.x meta as the file states it. */
+  metaV0?: Vrm0Meta;
   /** Node index for each humanoid bone the model maps. */
   humanBones: Partial<Record<HumanBoneName, number>>;
   /** Presets first (in file order), then custom expressions. */
@@ -218,19 +227,10 @@ function readExpression(
   return expression;
 }
 
-/**
- * Reads VRMC_vrm (VRM 1.0). Returns null for plain glTF. VRM 0.x files are
- * rejected for now: they need conversion (they face -Z and use different
- * extensions), which is scheduled for milestone M7.
- */
+/** Reads VRMC_vrm (VRM 1.0). Returns null without it (plain glTF, or VRM 0.x: see vrm0.ts). */
 export function readVrm(gltf: Gltf, warnings: string[] = []): VrmInfo | null {
   const ext = gltf.extensions?.VRMC_vrm as VrmcVrm | undefined;
-  if (!ext) {
-    if (gltf.extensions?.VRM) {
-      throw new LoaderError('this is a VRM 0.x file; VRM 0.x support is planned (milestone M7), only VRM 1.0 loads today');
-    }
-    return null;
-  }
+  if (!ext) return null;
   const specVersion = String(ext.specVersion ?? '');
   if (!specVersion.startsWith('1.')) throw new LoaderError(`unsupported VRMC_vrm specVersion "${specVersion}"`);
 
@@ -302,6 +302,7 @@ export function readVrm(gltf: Gltf, warnings: string[] = []): VrmInfo | null {
   const meta = ext.meta ?? {};
   return {
     specVersion,
+    metaVersion: '1',
     meta: {
       ...meta,
       name: String(meta.name ?? ''),

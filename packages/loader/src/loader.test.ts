@@ -11,7 +11,13 @@ import {
   readAccessorFloat,
   readMaterial,
   readSpringBone,
+  readVrm0,
+  convertVrm0Materials,
+  mirrorVrm0,
   type Gltf,
+  type ModelNode,
+  type ModelPrimitive,
+  type ModelSkin,
 } from './index.ts';
 
 /** Packs a glTF document and binary chunk into a GLB. */
@@ -294,6 +300,7 @@ describe('loadModel', () => {
       magFilter: 'nearest',
       minFilter: 'nearest',
       mipmapFilter: 'nearest',
+      mipmaps: true,
       addressU: 'clamp-to-edge',
       addressV: 'repeat',
     });
@@ -301,8 +308,8 @@ describe('loadModel', () => {
     expect(model.images[0]!.bytes.length).toBe(3);
   });
 
-  it('rejects VRM 0.x and unsupported required extensions with clear errors', () => {
-    expect(() => loadModel(triangleGlb({ extensions: { VRM: {} } }))).toThrow(/VRM 0\.x/);
+  it('rejects unsupported required extensions and incomplete humanoids with clear errors', () => {
+    expect(() => loadModel(triangleGlb({ extensions: { VRM: {} } }))).toThrow(/missing required bones/);
     expect(() => loadModel(triangleGlb({ extensionsRequired: ['KHR_draco_mesh_compression'] }))).toThrow(/KHR_draco_mesh_compression/);
     expect(() => loadModel(triangleGlb({ extensions: { VRMC_vrm: { specVersion: '1.0', humanoid: { humanBones: {} } } } }))).toThrow(
       /missing required bones/,
@@ -540,5 +547,155 @@ describe('VRM animation', () => {
     const [animation] = loadAnimations(readFileSync(vrma));
     expect(animation!.duration).toBeCloseTo(3);
     expect(animation!.tracks.map((t) => t.kind).sort()).toEqual(['expression', 'lookAt', 'rotation']);
+  });
+});
+
+describe('VRM 0.x', () => {
+  const BONES = [
+    'hips', 'spine', 'head', 'leftUpperLeg', 'leftLowerLeg', 'leftFoot', 'rightUpperLeg', 'rightLowerLeg', 'rightFoot',
+    'leftUpperArm', 'leftLowerArm', 'leftHand', 'rightUpperArm', 'rightLowerArm', 'rightHand', 'leftThumbProximal',
+  ];
+  // Nodes 0-15: bones; 16: the mesh; 17-20: a spring tree 17 -> (18 -> 19, 20).
+  function vrm0Gltf(): Gltf {
+    const nodes: object[] = BONES.map(() => ({}));
+    nodes.push({ mesh: 0 }, { children: [18, 20] }, { children: [19] }, {}, {});
+    return {
+      asset: { version: '2.0' },
+      extensionsUsed: ['VRM'],
+      nodes,
+      meshes: [{ primitives: [{ attributes: {}, targets: [{}, {}] }] }],
+      materials: [{ name: 'body' }, { name: 'hair' }, { name: 'veil' }],
+      extensions: {
+        VRM: {
+          meta: { title: 'Test', author: 'Someone', version: '1' },
+          humanoid: { humanBones: BONES.map((bone, node) => ({ bone, node })) },
+          blendShapeMaster: {
+            blendShapeGroups: [
+              { name: 'Joy', presetName: 'joy', binds: [{ mesh: 0, index: 1, weight: 50 }] },
+              {
+                name: 'Wink',
+                presetName: 'unknown',
+                materialValues: [
+                  { materialName: 'body', propertyName: '_MainTex_ST', targetValue: [2, 0.5, 0.1, 0.2] },
+                  { materialName: 'hair', propertyName: '_Color', targetValue: [1, 0, 0, 1] },
+                ],
+              },
+            ],
+          },
+          firstPerson: {
+            firstPersonBoneOffset: { x: 0.1, y: 0.05, z: 0.02 },
+            lookAtTypeName: 'Bone',
+            lookAtHorizontalInner: { xRange: 30, yRange: 5 },
+            meshAnnotations: [{ mesh: 0, firstPersonFlag: 'ThirdPersonOnly' }],
+          },
+          secondaryAnimation: {
+            colliderGroups: [{ node: 2, colliders: [{ offset: { x: 1, y: 2, z: 3 }, radius: 0.1 }] }],
+            boneGroups: [
+              { comment: 'hair', stiffiness: 0.5, gravityPower: 1, gravityDir: { x: 0, y: -1, z: 1 }, hitRadius: 0.02, bones: [17], colliderGroups: [0, 5] },
+            ],
+          },
+          materialProperties: [
+            {
+              shader: 'VRM/MToon',
+              renderQueue: 3001,
+              keywordMap: { _ALPHABLEND_ON: true },
+              floatProperties: { _ShadeToony: 0.5, _ShadeShift: 0, _OutlineWidth: 2, _OutlineWidthMode: 1, _UvAnimScrollY: 0.5 },
+              vectorProperties: { _Color: [0.5, 0.5, 0.5, 0.8], _MainTex: [0.25, 0.5, 2, 0.25] },
+              textureProperties: { _MainTex: 0 },
+            },
+            { shader: 'VRM/UnlitTransparent', renderQueue: 3000, vectorProperties: { _Color: [0.5, 1, 1, 0.5] } },
+            { shader: 'VRM_USE_GLTFSHADER' },
+          ],
+        },
+      },
+    } as unknown as Gltf;
+  }
+
+  it('converts the humanoid, expressions, look-at, first person and meta', () => {
+    const warnings: string[] = [];
+    const { vrm } = readVrm0(vrm0Gltf(), warnings);
+    expect(vrm.metaVersion).toBe('0');
+    expect(vrm.meta).toMatchObject({ name: 'Test', authors: ['Someone'], version: '1' });
+    expect(vrm.metaV0).toMatchObject({ title: 'Test' });
+    // VRM 0.x thumb proximal is VRM 1.0's metacarpal.
+    expect(vrm.humanBones.leftThumbMetacarpal).toBe(15);
+    expect(vrm.humanBones.leftThumbProximal).toBeUndefined();
+
+    const [happy, wink] = vrm.expressions;
+    expect(happy).toMatchObject({ name: 'happy', preset: true, morphBinds: [{ node: 16, index: 1, weight: 0.5 }] });
+    expect(wink).toMatchObject({ name: 'Wink', preset: false });
+    // Unity ST (scale, offset) with the V flip: offset y = 1 - 0.2 - 0.5.
+    expect(wink!.textureTransformBinds).toEqual([{ material: 0, scale: [2, 0.5], offset: [0.1, expect.closeTo(0.3, 6)] }]);
+    expect(wink!.colorBinds).toEqual([{ material: 1, type: 'color', value: [1, 0, 0, 1] }]);
+
+    expect(vrm.firstPerson.get(16)).toBe('thirdPersonOnly');
+    const look = vrm.lookAt!;
+    expect(look.type).toBe('bone');
+    // Turned half a turn with the model: x negated, z kept (three-vrm negates z in the unturned model).
+    expect(look.offsetFromHeadBone).toEqual([-0.1, 0.05, 0.02]);
+    expect(look.rangeMapHorizontalInner).toEqual({ inputMaxValue: 30, outputScale: 5 });
+    expect(look.rangeMapVerticalUp).toEqual({ inputMaxValue: 90, outputScale: 10 });
+    expect(warnings).toEqual(['VRM 0.x: bone group 0 references missing collider group 5']);
+  });
+
+  it('splits bone groups into chains with virtual tails', () => {
+    const warnings: string[] = [];
+    const springBone = readVrm0(vrm0Gltf(), warnings).springBone!;
+    expect(springBone.colliders).toEqual([{ node: 2, shape: 'sphere', offset: [-1, 2, 3], radius: 0.1, tail: [0, 0, 0], inside: false }]);
+    expect(springBone.springs.map((s) => s.joints.map((j) => j.node))).toEqual([[17, 18, 19], [20]]);
+    const spring = springBone.springs[0]!;
+    expect(spring).toMatchObject({ name: 'hair', colliderGroups: [0], center: -1, tailLength: 0.07 });
+    // gravityDir is world space and stays as it is; dragForce defaults to 0.4.
+    expect(spring.joints[0]).toEqual({ node: 17, hitRadius: 0.02, stiffness: 0.5, gravityPower: 1, gravityDir: [0, -1, 1], dragForce: 0.4 });
+    expect(warnings).toEqual(['VRM 0.x: bone group 0 references missing collider group 5']);
+  });
+
+  it('converts MToon and unlit materials as three-vrm does', () => {
+    const gltf = vrm0Gltf();
+    const warnings: string[] = [];
+    convertVrm0Materials(gltf, warnings);
+    expect(warnings).toEqual([]);
+    const [mtoon, unlit, plain] = gltf.materials! as Array<Record<string, any>>;
+    const g = (c: number) => Math.pow(c, 2.2);
+    expect(mtoon!.name).toBe('body');
+    expect(mtoon!.alphaMode).toBe('BLEND');
+    expect(mtoon!.pbrMetallicRoughness.baseColorFactor).toEqual([g(0.5), g(0.5), g(0.5), 0.8]);
+    // _MainTex ST (offset 0.25, 0.5; scale 2, 0.25) as a glTF transform: offset y = 1 - 0.25 - 0.5.
+    expect(mtoon!.pbrMetallicRoughness.baseColorTexture.extensions.KHR_texture_transform).toEqual({ offset: [0.25, 0.25], scale: [2, 0.25] });
+    const ext = mtoon!.extensions.VRMC_materials_mtoon;
+    expect(ext.shadingToonyFactor).toBe(0.75);
+    expect(ext.shadingShiftFactor).toBe(-0.25);
+    expect(ext.outlineWidthMode).toBe('worldCoordinates');
+    expect(ext.outlineWidthFactor).toBe(0.02);
+    expect(ext.uvAnimationScrollYSpeedFactor).toBe(-0.5);
+    // Transparent queues 3000 and 3001 become offsets -1 and 0.
+    expect(ext.renderQueueOffsetNumber).toBe(0);
+    expect(unlit!.extensions.VRMC_materials_mtoon.renderQueueOffsetNumber).toBe(-1);
+    expect(unlit!.alphaMode).toBe('BLEND');
+    expect(unlit!.pbrMetallicRoughness.baseColorFactor).toEqual([g(0.5), 1, 1, g(0.5)]);
+    expect(plain).toEqual({ name: 'veil' });
+  });
+
+  it('turns geometry half a turn about Y', () => {
+    const node = { trs: [1, 2, 3, 0.1, 0.2, 0.3, 0.9, 1, 2, 3] } as unknown as ModelNode;
+    const inverseBind = new Float32Array(16).map((_, i) => i + 1);
+    const skin = { inverseBind } as unknown as ModelSkin;
+    const primitive = {
+      positions: new Float32Array([1, 2, 3]),
+      normals: new Float32Array([0, 0, 1]),
+      morphPositions: new Float32Array([4, 5, 6]),
+      morphNormals: null,
+    } as unknown as ModelPrimitive;
+    mirrorVrm0([node], [skin], [primitive]);
+    expect(Array.from(node.trs)).toEqual([-1, 2, -3, -0.1, 0.2, -0.3, 0.9, 1, 2, 3].map((v) => expect.closeTo(v, 6)));
+    expect(Array.from(primitive.positions!)).toEqual([-1, 2, -3]);
+    expect(Array.from(primitive.normals!)).toEqual([-0, 0, -1]);
+    expect(Array.from(primitive.morphPositions!)).toEqual([-4, 5, -6]);
+    // R M R^-1 with R = diag(-1, 1, -1, 1): column 0 row 1 flips, column 0 row 2 does not.
+    expect(inverseBind[0]).toBe(1);
+    expect(inverseBind[1]).toBe(-2);
+    expect(inverseBind[2]).toBe(3);
+    expect(inverseBind[5]).toBe(6);
+    expect(inverseBind[12]).toBe(-13);
   });
 });

@@ -78,8 +78,9 @@ uint32_t SpringSystem::addCollider(const SpringCollider& collider) {
 
 uint32_t SpringSystem::addSpring(uint32_t jointCount, const uint32_t* jointNodes, const SpringParams* params,
                                  uint32_t colliderCount, const uint32_t* colliders, int32_t center,
-                                 const int32_t* parents, const float* restTrs) {
-  if (jointCount < 2 || !jointNodes || !params) return 0;
+                                 const int32_t* parents, const float* restTrs, float tailLength) {
+  const bool virtualTail = tailLength > 0 && std::isfinite(tailLength);
+  if (jointCount < (virtualTail ? 1u : 2u) || !jointNodes || !params) return 0;
   if (colliderCount && !colliders) return 0;
   if (center >= static_cast<int32_t>(nodeCount_) || center < -1) return 0;
   for (uint32_t i = 0; i < jointCount; ++i) {
@@ -97,20 +98,28 @@ uint32_t SpringSystem::addSpring(uint32_t jointCount, const uint32_t* jointNodes
   const uint32_t colliderStart = static_cast<uint32_t>(colliderRefs_.size());
   for (uint32_t i = 0; i < colliderCount; ++i) colliderRefs_.push_back(colliders[i] - 1);
 
-  for (uint32_t i = 0; i + 1 < jointCount; ++i) {
+  const uint32_t simulated = virtualTail ? jointCount : jointCount - 1;
+  for (uint32_t i = 0; i < simulated; ++i) {
     Joint j{};
     j.node = jointNodes[i];
-    j.child = jointNodes[i + 1];
+    j.virtualTail = i + 1 == jointCount;
+    j.child = j.virtualTail ? j.node : jointNodes[i + 1];
     j.center = center;
     j.colliderStart = colliderStart;
     j.colliderCount = colliderCount;
     const float* t = restTrs + size_t(j.node) * 10;
     j.initialLocal = math::compose(t, t + 3, t + 7);
     j.initialLocalRotation = {t[3], t[4], t[5], t[6]};
-    // The tail's rest position in the joint's space: the child's local
-    // translation (three-vrm uses child.position, assuming a direct child).
-    const float* c = restTrs + size_t(j.child) * 10;
-    j.childLocal[0] = c[0], j.childLocal[1] = c[1], j.childLocal[2] = c[2];
+    if (j.virtualTail) {
+      // three-vrm: bone.position.normalize() * 0.07 (zero stays zero).
+      const V3 dir = normalize(load(t));
+      store(dir * tailLength, j.childLocal);
+    } else {
+      // The tail's rest position in the joint's space: the child's local
+      // translation (three-vrm uses child.position, assuming a direct child).
+      const float* c = restTrs + size_t(j.child) * 10;
+      j.childLocal[0] = c[0], j.childLocal[1] = c[1], j.childLocal[2] = c[2];
+    }
     const V3 axis = normalize(load(j.childLocal));
     store(axis, j.boneAxis);
     j.active = length(axis) > 0;
@@ -199,7 +208,10 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const fl
   // end of the previous update, not to where it is now. When the avatar
   // moves, the bone stretches a little; reproducing that keeps the motion
   // identical to three-vrm's.
-  const float boneLength = length(load(j.lastChildWorld) - worldPosition);
+  // A virtual tail has no node: three-vrm measures it through the joint's
+  // current world matrix instead.
+  const V3 childWorld = j.virtualTail ? transformPoint(world, load(j.childLocal)) : load(j.lastChildWorld);
+  const float boneLength = length(childWorld - worldPosition);
   Mat4 initialWorld;
   math::mulAffine(parentWorld.m, j.initialLocal.m, initialWorld.m);
   const V3 worldAxis = normalize(transformVector(initialWorld, load(j.boneAxis)));
@@ -262,7 +274,9 @@ void SpringSystem::update(float dt, const float force[3], float maxStep, const S
     for (uint32_t index : sorted_) {
       if (joints_[index].active) resetJoint(joints_[index], nodes);
     }
-    for (Joint& j : joints_) store(position(nodes.world[j.child]), j.lastChildWorld);
+    for (Joint& j : joints_) {
+      if (!j.virtualTail) store(position(nodes.world[j.child]), j.lastChildWorld);
+    }
     needsReset_ = false;
   }
   if (dt > 0) {
@@ -278,7 +292,9 @@ void SpringSystem::update(float dt, const float force[3], float maxStep, const S
     }
   }
   for (uint32_t node : downstream_) refreshWorld(node, nodes);
-  for (Joint& j : joints_) store(position(nodes.world[j.child]), j.lastChildWorld);
+  for (Joint& j : joints_) {
+    if (!j.virtualTail) store(position(nodes.world[j.child]), j.lastChildWorld);
+  }
 }
 
 }  // namespace vrmjs

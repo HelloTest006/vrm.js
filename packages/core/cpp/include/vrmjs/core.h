@@ -82,12 +82,15 @@ typedef struct vrm_spring_collider_desc {
 } vrm_spring_collider_desc;
 
 typedef struct vrm_spring_desc {
-  uint32_t jointCount;          // at least 2; every joint but the last is simulated
+  uint32_t jointCount;          // at least 2 (1 with tailLength); every joint but the last is simulated
   const uint32_t* jointNodes;
   const float* jointParams;     // VRM_SPRING_PARAM_FLOATS per joint (the last joint's are unused)
   uint32_t colliderCount;
   const uint32_t* colliders;    // collider handles, collider groups already expanded
   int32_t center;               // node whose space the simulation runs in, or -1 for world space
+  // When > 0, the last joint is simulated too, its tail this far along the
+  // direction of its own local translation (VRM 0.x leaf bones: 0.07).
+  float tailLength;
 } vrm_spring_desc;
 
 enum {

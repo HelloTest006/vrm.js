@@ -471,12 +471,17 @@ export interface SpringJointDesc {
 }
 
 export interface SpringDesc {
-  /** At least two; every joint but the last is simulated. */
+  /** At least two (one with `tailLength`); every joint but the last is simulated. */
   joints: readonly SpringJointDesc[];
   /** Collider handles from `addSpringCollider`, collider groups expanded. */
   colliders: readonly number[];
   /** Node whose space the spring is simulated in, or -1. */
   center: number;
+  /**
+   * When > 0, the last joint is simulated too, with a virtual tail this far
+   * along its own local translation (VRM 0.x leaf bones use 0.07).
+   */
+  tailLength?: number;
 }
 
 export interface ExpressionDesc {
@@ -950,7 +955,7 @@ export class World {
     }
   }
 
-  /** Adds a spring; its simulated joints (all but the last) append to the parameter view. */
+  /** Adds a spring; its simulated joints (all but the last, unless `tailLength`) append to the parameter view. */
   addSpring(avatar: number, desc: SpringDesc): number {
     const info = this.#info(avatar);
     const n = desc.joints.length;
@@ -969,9 +974,10 @@ export class World {
         ['u', desc.colliders.length],
         ['u', s.copy(new Uint32Array(desc.colliders))],
         ['i', desc.center],
+        ['f', desc.tailLength ?? 0],
       ]);
       const handle = this.#check(this.#exports.vrm_avatar_add_spring(this.#live(), avatar, ptr), 'spring');
-      info.springJoints += n - 1;
+      info.springJoints += (desc.tailLength ?? 0) > 0 ? n : n - 1;
       return handle;
     } finally {
       this.#scratch.free();
