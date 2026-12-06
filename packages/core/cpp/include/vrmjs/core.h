@@ -361,6 +361,11 @@ VRM_API void* vrm_alloc(uint32_t size);
 VRM_API void vrm_free(void* ptr);
 
 VRM_API vrm_world* vrm_world_create(void);
+// World flags. VRM_WORLD_NO_COMPUTE: for backends without compute shaders
+// (WebGL2). The joint palette and morphs are computed on the CPU and
+// vertices are skinned in feedback passes instead of compute passes.
+#define VRM_WORLD_NO_COMPUTE 1u
+VRM_API vrm_world* vrm_world_create_with(uint32_t flags);
 VRM_API void vrm_world_destroy(vrm_world* world);
 
 // Camera: eye xyz, target xyz, vertical field of view (radians), near, far.
@@ -512,8 +517,13 @@ VRM_API float* vrm_avatar_actions(vrm_world* world, uint32_t avatar);
 // Advances the world by `dt` seconds and rebuilds the command stream for a
 // surface of `width` x `height` pixels. This is the single per-frame call.
 VRM_API void vrm_world_frame(vrm_world* world, float dt, uint32_t width, uint32_t height);
+// Builds a command stream with only the resource creation pending since the
+// last frame or flush (buffers, textures, pipelines), without stepping or
+// drawing anything. Executing it early, after loading a model, lets the
+// backend compile shaders before the first frame needs them.
+VRM_API void vrm_world_flush(vrm_world* world);
 
-// The command stream built by the last vrm_world_frame call. The pointer and
+// The command stream built by the last vrm_world_frame or vrm_world_flush call. The pointer and
 // everything the stream points at stay valid until the next call into the world.
 VRM_API const uint32_t* vrm_world_commands(const vrm_world* world);
 VRM_API uint32_t vrm_world_command_words(const vrm_world* world);

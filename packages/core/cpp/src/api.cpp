@@ -9,6 +9,7 @@
 
 struct vrm_world {
   vrmjs::World impl;
+  explicit vrm_world(uint32_t flags) : impl(flags) {}
 };
 
 extern "C" {
@@ -19,10 +20,12 @@ void* vrm_alloc(uint32_t size) { return std::malloc(size); }
 
 void vrm_free(void* ptr) { std::free(ptr); }
 
-vrm_world* vrm_world_create(void) {
+vrm_world* vrm_world_create(void) { return vrm_world_create_with(0); }
+
+vrm_world* vrm_world_create_with(uint32_t flags) {
   void* memory = std::malloc(sizeof(vrm_world));
   if (!memory) return nullptr;
-  return new (memory) vrm_world();
+  return new (memory) vrm_world(flags);
 }
 
 void vrm_world_destroy(vrm_world* world) {
@@ -219,6 +222,8 @@ void vrm_world_frame(vrm_world* world, float dt, uint32_t width, uint32_t height
 }
 
 const uint32_t* vrm_world_commands(const vrm_world* world) { return world->impl.commands().data(); }
+
+void vrm_world_flush(vrm_world* world) { world->impl.flush(); }
 
 uint32_t vrm_world_command_words(const vrm_world* world) { return world->impl.commands().size(); }
 

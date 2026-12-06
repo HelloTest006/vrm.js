@@ -1,5 +1,5 @@
 import { Core, type ShadowCamera, type SpringLodDesc, type WasmSource, type World } from '@vrmjs/core';
-import { WebGPUBackend, type GpuBackend } from '@vrmjs/gpu';
+import { WebGL2Backend, WebGPUBackend, type GpuBackend } from '@vrmjs/gpu';
 import type { Shader } from './vrm.ts';
 
 export interface EngineOptions {
@@ -12,6 +12,14 @@ export interface EngineOptions {
    * 'timestamp-query' feature); read `backend.gpuTimings`. Off by default.
    */
   gpuTiming?: boolean;
+  /**
+   * Which renderer to use. 'auto' (the default) uses WebGPU and falls back to
+   * WebGL2 where WebGPU is missing or has no adapter. Read `engine.backend.kind`
+   * to see which one was chosen.
+   */
+  backend?: 'auto' | 'webgpu' | 'webgl2';
+  /** WebGL2 only: keep the canvas contents after each frame (for reading it back later). */
+  preserveDrawingBuffer?: boolean;
 }
 
 export interface Camera {
@@ -60,6 +68,25 @@ export interface Shadow {
    * the casting avatars every frame.
    */
   camera?: ShadowCamera;
+}
+
+async function createBackend(canvas: HTMLCanvasElement, options: EngineOptions): Promise<GpuBackend> {
+  const wanted = options.backend ?? 'auto';
+  const webgl2 = (): Promise<GpuBackend> => WebGL2Backend.create(canvas, { preserveDrawingBuffer: options.preserveDrawingBuffer });
+  if (wanted === 'webgl2') return webgl2();
+  if (wanted === 'webgpu') return WebGPUBackend.create(canvas, { gpuTiming: options.gpuTiming });
+  if (!WebGPUBackend.isSupported()) return webgl2();
+  try {
+    return await WebGPUBackend.create(canvas, { gpuTiming: options.gpuTiming });
+  } catch (error) {
+    // No adapter or device. (A canvas keeps its first context type, but
+    // WebGPU fails before taking the context in those cases.)
+    try {
+      return await webgl2();
+    } catch {
+      throw error;
+    }
+  }
 }
 
 /** Longest step handed to the simulation, so a background tab does not explode physics. */
@@ -121,13 +148,13 @@ export class Engine {
   private constructor(canvas: HTMLCanvasElement, core: Core, backend: GpuBackend, options: EngineOptions) {
     this.canvas = canvas;
     this.core = core;
-    this.world = core.createWorld();
+    this.world = core.createWorld({ compute: backend.kind === 'webgpu' });
     this.backend = backend;
     this.#maxPixelRatio = options.maxPixelRatio ?? 2;
   }
 
   static async create(canvas: HTMLCanvasElement, options: EngineOptions = {}): Promise<Engine> {
-    const [core, backend] = await Promise.all([Core.create({ wasm: options.wasm }), WebGPUBackend.create(canvas, { gpuTiming: options.gpuTiming })]);
+    const [core, backend] = await Promise.all([Core.create({ wasm: options.wasm }), createBackend(canvas, options)]);
     return new Engine(canvas, core, backend, options);
   }
 
@@ -168,6 +195,20 @@ export class Engine {
 
     this.world.frame(dt, this.canvas.width, this.canvas.height);
     this.backend.execute(this.core.memory.buffer, this.world.commandPtr, this.world.commandWords);
+  }
+
+  /**
+   * Creates the GPU resources of everything loaded so far and waits until
+   * its shaders are compiled, without blocking the page, so the next frame
+   * does not stall on them. `VRM.load` does this before it resolves; call it
+   * yourself after changes that need new shaders (custom shaders, turning
+   * shadows on) if a hitch on their first frame matters.
+   */
+  async prepare(): Promise<void> {
+    if (this.#disposed) return;
+    this.world.flush();
+    this.backend.execute(this.core.memory.buffer, this.world.commandPtr, this.world.commandWords);
+    await this.backend.compiled();
   }
 
   /**

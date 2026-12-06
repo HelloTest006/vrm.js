@@ -176,7 +176,9 @@ async function load(engine: Engine, source: VRMSource): Promise<VRM> {
 }
 
 try {
-  const engine = await Engine.create(canvas);
+  // ?backend=webgl2 (or webgpu) forces a renderer; the default picks WebGPU when it is available.
+  const wanted = new URLSearchParams(location.search).get('backend');
+  const engine = await Engine.create(canvas, { backend: wanted === 'webgl2' || wanted === 'webgpu' ? wanted : 'auto' });
   window.engine = engine;
   applyLights(engine);
   lightAngle.addEventListener('input', () => applyLights(engine));

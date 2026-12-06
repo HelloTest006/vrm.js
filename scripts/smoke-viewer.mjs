@@ -17,6 +17,11 @@ const option = (name) => {
 const headed = args.includes('--headed');
 const screenshot = option('screenshot');
 const model = `/models/${option('model') ?? 'VRM1_Constraint_Twist_Sample.vrm'}`;
+// --backend webgl2 forces the WebGL2 renderer (default: WebGPU).
+// --fallback missing|no-adapter instead leaves the choice to the engine in a
+// browser without WebGPU (no navigator.gpu, or no adapter): it must pick WebGL2.
+const fallback = option('fallback');
+const backend = fallback ? 'webgl2' : (option('backend') ?? 'webgpu');
 
 const server = await createServer({ root: join(root, 'examples'), logLevel: 'error', server: { port: 0 } });
 await server.listen();
@@ -27,18 +32,27 @@ let failed = false;
 try {
   const page = await browser.newPage({ viewport: { width: 800, height: 600 }, deviceScaleFactor: 1 });
   const errors = watchErrors(page);
-  await page.goto(`http://localhost:${port}/viewer/?paused&model=${encodeURIComponent(model)}`);
+  if (fallback === 'missing') {
+    await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined }));
+  } else if (fallback === 'no-adapter') {
+    await page.addInitScript(() => {
+      if (navigator.gpu) navigator.gpu.requestAdapter = async () => null;
+    });
+  } else if (fallback) {
+    throw new Error(`unknown --fallback ${fallback}`);
+  }
+  const choice = fallback ? '' : `&backend=${backend}`;
+  await page.goto(`http://localhost:${port}/viewer/?paused${choice}&model=${encodeURIComponent(model)}`);
   await page.waitForFunction(() => window.vrm || window.viewerError, null, { timeout: 60_000 });
 
   const report = await page.evaluate(async (model) => {
     if (window.viewerError) return { error: window.viewerError };
     const engine = window.engine;
     const canvas = engine.canvas;
-    const device = engine.backend.device;
 
     // First frame uploads everything; let the GPU finish before timing.
     engine.renderFrame(0);
-    await device.queue.onSubmittedWorkDone();
+    await engine.backend.finish();
 
     // CPU time of renderFrame: core frame + command execution + submit.
     const samples = [];
@@ -46,7 +60,7 @@ try {
       const t0 = performance.now();
       engine.renderFrame(1 / 60);
       samples.push(performance.now() - t0);
-      if (i % 30 === 29) await device.queue.onSubmittedWorkDone();
+      if (i % 30 === 29) await engine.backend.finish();
     }
     samples.sort((a, b) => a - b);
 
@@ -69,6 +83,8 @@ try {
     while (vrm.actions.length === 0 && performance.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     for (let i = 0; i < 60; i++) engine.renderFrame(1 / 60);
     const action = vrm.actions[0];
+    const animationTime = action?.time ?? null;
+    const animationWeight = action?.weight ?? null;
     const view = document.querySelector('#view');
     view.value = 'firstPerson';
     view.dispatchEvent(new Event('change'));
@@ -84,11 +100,13 @@ try {
     // merging off. Blended runs keep their order, so any difference would
     // come from depth ties between coplanar opaque triangles.
     const grab = async () => {
+      // The canvas is copied in the same task as the frame: a WebGPU canvas
+      // gives its picture up once the browser has presented it.
       engine.renderFrame(0);
-      await device.queue.onSubmittedWorkDone();
       const c = new OffscreenCanvas(canvas.width, canvas.height);
       const g = c.getContext('2d');
       g.drawImage(canvas, 0, 0);
+      await engine.backend.finish();
       return { pixels: g.getImageData(0, 0, c.width, c.height).data, words: engine.world.commandWords };
     };
     const countDraws = () => {
@@ -124,14 +142,15 @@ try {
     const secondCopyTextures = textureCreations();
     copy2.dispose();
     engine.renderFrame(0);
-    await device.queue.onSubmittedWorkDone();
+    await engine.backend.finish();
+
     return {
       width: canvas.width,
       height: canvas.height,
       covered,
       lookAtFollowsCamera: vrm.lookAt ? vrm.lookAt.target !== null : null,
-      animationTime: action?.time ?? null,
-      animationWeight: action?.weight ?? null,
+      animationTime,
+      animationWeight,
       firstPersonView,
       shadowMap,
       mergedDraws,
@@ -143,6 +162,7 @@ try {
       commandWords: engine.world.commandWords,
       warnings: window.vrm.warnings,
       meta: window.vrm.meta?.name,
+      backend: engine.backend.kind,
     };
   }, model);
 
@@ -157,6 +177,7 @@ try {
   const total = (report.width ?? 0) * (report.height ?? 0);
   const checks = [
     ['model loaded', !report.error],
+    [`rendered with ${backend}`, report.backend === backend],
     ['no console errors', errors.length === 0],
     ['model covers 3-60% of the view', report.covered > total * 0.03 && report.covered < total * 0.6],
     ['look-at follows the camera', report.lookAtFollowsCamera !== false],

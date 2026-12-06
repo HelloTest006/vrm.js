@@ -28,6 +28,8 @@ export interface BenchOptions {
   merge?: boolean;
   /** VRM.js only: per-pass GPU time from timestamp queries (when the adapter supports them). */
   gpuTiming?: boolean;
+  /** VRM.js only: which backend renders. Default: WebGPU. */
+  backend?: 'webgpu' | 'webgl2';
 }
 
 export type BenchMode = 'static' | 'pose' | 'springs' | 'full';

@@ -176,9 +176,8 @@ struct VertexOut {
 @location(4) shadowCoord: vec4f,
 @location(5) @interpolate(flat) receiveShadow: u32,
 };
-@vertex
-fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> VertexOut {
-let v = vertexHook(fetchVertex(drawIndex, vertexIndex));
+fn vertexStage(fetched: VertexData, drawIndex: u32) -> VertexOut {
+let v = vertexHook(fetched);
 let materialIndex = v.material;
 var out: VertexOut;
 out.worldPosition = v.position;
@@ -204,20 +203,38 @@ out.position = frame.viewProj * vec4f(v.position, 1.0);
 }
 return out;
 }
+@vertex
+fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> VertexOut {
+return vertexStage(fetchVertex(drawIndex, vertexIndex), drawIndex);
+}
+fn inputVertex(a: vec4f, b: vec3f, material: u32) -> VertexData {
+return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, material);
+}
+@vertex
+fn vsInput(@location(0) a: vec4f, @location(1) b: vec3f, @location(2) material: u32,
+@builtin(instance_index) drawIndex: u32) -> VertexOut {
+return vertexStage(inputVertex(a, b, material), drawIndex);
+}
 struct ShadowOut {
 @builtin(position) position: vec4f,
 @location(0) uv: vec2f,
 @location(1) @interpolate(flat) material: u32,
 };
-@vertex
-fn vsShadow(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> ShadowOut {
-let v = vertexHook(fetchVertex(drawIndex, vertexIndex));
-let materialIndex = v.material;
+fn shadowStage(fetched: VertexData) -> ShadowOut {
+let v = vertexHook(fetched);
 var out: ShadowOut;
 out.position = frame.lightViewProj * vec4f(v.position, 1.0);
 out.uv = v.uv;
-out.material = materialIndex;
+out.material = v.material;
 return out;
+}
+@vertex
+fn vsShadow(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> ShadowOut {
+return shadowStage(fetchVertex(drawIndex, vertexIndex));
+}
+@vertex
+fn vsShadowInput(@location(0) a: vec4f, @location(1) b: vec3f, @location(2) material: u32) -> ShadowOut {
+return shadowStage(inputVertex(a, b, material));
 }
 @fragment
 fn fsShadow(in: ShadowOut) {
@@ -416,6 +433,68 @@ let m3 = c0 * b0.w + c1 * b1.w + c2 * b2.w + c3;
 palette[s * 3u] = vec4f(m0.x, m1.x, m2.x, m3.x);
 palette[s * 3u + 1u] = vec4f(m0.y, m1.y, m2.y, m3.y);
 palette[s * 3u + 2u] = vec4f(m0.z, m1.z, m2.z, m3.z);
+}
+)wgsl";
+
+inline constexpr char skin_feedback_wgsl[] = R"wgsl(struct Chunk {
+source: u32,
+output: u32,
+count: u32,
+paletteBase: u32,
+accumBase: u32,
+material: u32,
+morphSlot: u32,
+};
+@group(0) @binding(0) var<storage, read> palette: array<vec4f>;
+@group(0) @binding(1) var<storage, read> accum: array<f32>;
+@group(0) @binding(2) var<storage, read> chunks: array<Chunk>;
+@group(0) @binding(3) var<storage, read> morphed: array<u32>;
+const NO_MORPH: u32 = 0xffffffffu;
+struct SourceVertex {
+@location(0) row0: vec4f,
+@location(1) row1: vec4f,
+@location(2) joints: vec4u,
+@location(3) weights: vec4f,
+};
+struct Skinned {
+@builtin(position) position: vec4f,
+@location(0) @interpolate(flat) a: vec4u,
+@location(1) @interpolate(flat) b: vec4u,
+};
+fn octEncode(n: vec3f) -> vec2f {
+let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+if (n.z >= 0.0) {
+return p;
+}
+return (1.0 - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+}
+@vertex
+fn vs(v: SourceVertex, @builtin(vertex_index) index: u32, @builtin(instance_index) c: u32) -> Skinned {
+let chunk = chunks[c];
+let lane = index - chunk.source;
+var position = v.row0.xyz;
+var normal = v.row1.xyz;
+if (chunk.accumBase != NO_MORPH && morphed[chunk.morphSlot] != 0u) {
+let slot = (chunk.accumBase + lane) * 6u;
+position += vec3f(accum[slot], accum[slot + 1u], accum[slot + 2u]);
+normal += vec3f(accum[slot + 3u], accum[slot + 4u], accum[slot + 5u]);
+}
+let j = (v.joints + chunk.paletteBase) * 3u;
+let w = v.weights;
+let r0 = palette[j.x] * w.x + palette[j.y] * w.y + palette[j.z] * w.z + palette[j.w] * w.w;
+let r1 = palette[j.x + 1u] * w.x + palette[j.y + 1u] * w.y + palette[j.z + 1u] * w.z + palette[j.w + 1u] * w.w;
+let r2 = palette[j.x + 2u] * w.x + palette[j.y + 2u] * w.y + palette[j.z + 2u] * w.z + palette[j.w + 2u] * w.w;
+let h = vec4f(position, 1.0);
+let p = vec3f(dot(r0, h), dot(r1, h), dot(r2, h));
+var n = vec3f(dot(r0.xyz, normal), dot(r1.xyz, normal), dot(r2.xyz, normal));
+let len = length(n);
+n = select(vec3f(0.0, 1.0, 0.0), n / len, len > 1e-12);
+let e = octEncode(n);
+var out: Skinned;
+out.position = vec4f(0.0, 0.0, 0.0, 1.0);
+out.a = bitcast<vec4u>(vec4f(p, e.x));
+out.b = vec4u(bitcast<u32>(e.y), bitcast<u32>(v.row0.w), bitcast<u32>(v.row1.w), chunk.material);
+return out;
 }
 )wgsl";
 

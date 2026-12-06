@@ -1,5 +1,6 @@
 // Native tests of the core. No framework: each CHECK prints and counts
 // failures, and the process exit code reports them.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1520,6 +1521,145 @@ void testPrimitiveMerging() {
   world.frame(0, 10, 10);
   CHECK(world.lastDrawCount() == 2);
   CHECK(world.mergedIndexListCount() == 1);
+}
+
+// Finds the nth command with the given opcode; returns its payload, or null.
+const uint32_t* findCommand(const vrmjs::World& world, uint32_t op, uint32_t nth = 0) {
+  const uint32_t* words = world.commands().data();
+  const uint32_t count = static_cast<uint32_t>(world.commands().size());
+  for (uint32_t i = 0; i < count; i += words[i] >> 16) {
+    if ((words[i] & 0xffffu) == op && nth-- == 0) return words + i + 1;
+  }
+  return nullptr;
+}
+
+// Worlds for backends without compute shaders (WebGL2): the palette and the
+// morph sums come from the CPU, and feedback passes skin the vertices.
+void testNoCompute() {
+  vrmjs::World world(VRM_WORLD_NO_COMPUTE);
+  const int32_t parents[2] = {-1, 0};
+  const float trs[20] = {
+      0, 0, 0, 0, 0, 0, 1, 1, 1, 1,  //
+      0, 1, 0, 0, 0, 0, 1, 1, 1, 1,  //
+  };
+  const uint32_t avatar = world.createAvatar(2, parents, trs);
+  const uint32_t joints[1] = {1};
+  float inverseBind[16] = {};
+  inverseBind[0] = inverseBind[5] = inverseBind[10] = inverseBind[15] = 1;
+  inverseBind[13] = -1;  // the joint sits at y = 1
+  const uint32_t skin = world.addSkin(avatar, 1, joints, inverseBind);
+
+  const float positions[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+  const uint16_t jointIdx[12] = {};
+  const float weights[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+  const uint16_t indices[3] = {0, 1, 2};
+  // One target: moves vertex 1 by (0, 0, 2) and vertex 2 by (4, 0, 0).
+  const float morphPositions[9] = {0, 0, 0, 0, 0, 2, 4, 0, 0};
+  vrm_primitive_desc desc{};
+  desc.node = 1;
+  desc.skin = skin;
+  desc.vertexCount = 3;
+  desc.positions = positions;
+  desc.joints = jointIdx;
+  desc.weights = weights;
+  desc.indexCount = 3;
+  desc.indices = indices;
+  desc.indexSize = 2;
+  desc.morphTargetCount = 1;
+  desc.morphPositions = morphPositions;
+  CHECK(world.addPrimitive(avatar, desc) == 1);
+  // A second, unskinned primitive on node 0 with four vertices.
+  const float quad[12] = {0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0};
+  const uint16_t quadIndices[6] = {0, 1, 2, 0, 2, 3};
+  vrm_primitive_desc plain{};
+  plain.node = 0;
+  plain.vertexCount = 4;
+  plain.positions = quad;
+  plain.indexCount = 6;
+  plain.indices = quadIndices;
+  plain.indexSize = 2;
+  CHECK(world.addPrimitive(avatar, plain) == 2);
+
+  // Move the avatar, so the palette is not the identity.
+  float transform[16] = {};
+  transform[0] = transform[5] = transform[10] = transform[15] = 1;
+  transform[12] = 3;
+  world.setAvatarTransform(avatar, transform);
+  world.frame(0, 64, 64);
+  Counts c = walk(world.commands().data(), static_cast<uint32_t>(world.commands().size()));
+  CHECK(c.wellFormed);
+  CHECK(c.byOp[Op::CreateComputePipeline] == 0);
+  CHECK(c.byOp[Op::BeginComputePass] == 0 && c.byOp[Op::Dispatch] == 0);
+  CHECK(c.byOp[Op::BeginFeedbackPass] == 1 && c.byOp[Op::EndFeedbackPass] == 1);
+  // One feedback draw per primitive instance, covering the avatar's block.
+  const uint32_t* pass = findCommand(world, Op::BeginFeedbackPass);
+  CHECK(pass && pass[1] == 0 && pass[2] == 7 * 32);
+  const uint32_t* draw0 = findCommand(world, Op::Draw, 0);
+  const uint32_t* draw1 = findCommand(world, Op::Draw, 1);
+  CHECK(draw0 && draw1 && draw0[0] + draw1[0] == 7);
+  CHECK(draw0 && draw1 && draw0[1] == 1 && draw0[3] == 0 && draw1[3] == 1);  // instance index = chunk
+  CHECK(draw0 && draw1 && draw0[2] + draw1[2] == std::max(draw0[0], draw1[0]));  // first vertex = first source vertex
+  CHECK(world.lastDrawCount() == 1);  // the two primitives still merge into one visible draw
+
+  // The palette upload holds finished matrices (world x inverse bind) as
+  // rows: the avatar's translation, with the bind pose undone.
+  CHECK(world.jointPalette()[3] == 3.0f && world.jointPalette()[7] == 0.0f);
+
+  // Morph weights are summed on the CPU and uploaded as floats.
+  CHECK(world.setMorphWeight(avatar, 1, 0, 0.5f));
+  world.frame(0, 64, 64);
+  c = walk(world.commands().data(), static_cast<uint32_t>(world.commands().size()));
+  CHECK(c.byOp[Op::ClearBuffer] == 0);
+  const float* sums = world.morphSums(avatar, 0);
+  CHECK(sums && near(sums[6 + 2], 1.0f) && near(sums[12 + 0], 2.0f) && near(sums[0], 0.0f));
+  // Back to zero: nothing is uploaded, the flag tells the shader to skip the sums.
+  CHECK(world.setMorphWeight(avatar, 1, 0, 0.0f));
+  world.frame(0, 64, 64);
+  CHECK(world.morphFlag(avatar, 0) == 0);
+
+  // Draws take the skinned vertices as attributes: a VertexInput pipeline
+  // (32-byte vertices, three attributes), and each draw binds the skinned
+  // buffer at its own first vertex, one instance per draw.
+  {
+    world.frame(0, 64, 64);  // a frame with nothing new, so every command is this frame's
+    const auto& cmds = world.commands();
+    const uint32_t* words = cmds.data();
+    bool inPass = false, bound = false;
+    uint32_t draws = 0;
+    for (uint32_t i = 0; i < cmds.size(); i += words[i] >> 16) {
+      const uint32_t op = words[i] & 0xffffu;
+      if (op == Op::BeginPass) inPass = true, bound = false;
+      if (op == Op::EndPass) inPass = false;
+      if (inPass && op == Op::SetVertexBuffer) bound = words[i + 1] == 0 && words[i + 3] % 32 == 0;
+      if (inPass && op == Op::DrawIndexed) {
+        CHECK(bound && words[i + 2] == 1 && words[i + 4] == 0);
+        ++draws, bound = false;
+      }
+    }
+    CHECK(draws == 1);
+  }
+  {
+    vrmjs::World fresh(VRM_WORLD_NO_COMPUTE);
+    const uint32_t a = fresh.createAvatar(2, parents, trs);
+    CHECK(fresh.addPrimitive(a, plain) == 1);
+    fresh.frame(0, 64, 64);
+    const auto& cmds = fresh.commands();
+    const uint32_t* words = cmds.data();
+    uint32_t inputPipelines = 0, otherRenderPipelines = 0;
+    for (uint32_t i = 0; i < cmds.size(); i += words[i] >> 16) {
+      if ((words[i] & 0xffffu) != Op::CreatePipeline) continue;
+      const uint32_t flags = words[i + 6];
+      if (flags & PipelineFlags::Feedback) continue;
+      if ((flags & PipelineFlags::VertexInput) && words[i + 8] == 32 && words[i + 10] == 3) ++inputPipelines;
+      else ++otherRenderPipelines;
+    }
+    CHECK(inputPipelines >= 1 && otherRenderPipelines == 0);
+  }
+
+  world.destroyAvatar(avatar);
+  world.frame(0, 64, 64);
+  c = walk(world.commands().data(), static_cast<uint32_t>(world.commands().size()));
+  CHECK(c.wellFormed && c.byOp[Op::BeginFeedbackPass] == 0);
 }
 
 int main() {

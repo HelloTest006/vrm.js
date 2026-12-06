@@ -33,6 +33,7 @@ const VERTEX_FORMATS: Record<number, GPUVertexFormat> = {
   [VertexFormat.Unorm8x4]: 'unorm8x4',
   [VertexFormat.Uint16x4]: 'uint16x4',
   [VertexFormat.Unorm16x4]: 'unorm16x4',
+  [VertexFormat.Uint32]: 'uint32',
 };
 
 const TOPOLOGIES: Record<number, GPUPrimitiveTopology> = {
@@ -188,7 +189,7 @@ export class WebGPUBackend implements GpuBackend {
   }
 
   static isSupported(): boolean {
-    return typeof navigator !== 'undefined' && 'gpu' in navigator;
+    return typeof navigator !== 'undefined' && !!navigator.gpu;
   }
 
   static async create(
@@ -347,7 +348,7 @@ export class WebGPUBackend implements GpuBackend {
           }
           const pipeline = device.createRenderPipeline({
             layout,
-            vertex: { module, entryPoint: shadow ? 'vsShadow' : 'vs', buffers, constants },
+            vertex: { module, entryPoint: (shadow ? 'vsShadow' : 'vs') + (flags & PipelineFlags.VertexInput ? 'Input' : ''), buffers, constants },
             fragment,
             primitive: {
               topology: lookup(TOPOLOGIES, u32[p + 3]!, 'topology'),
@@ -579,6 +580,14 @@ export class WebGPUBackend implements GpuBackend {
     });
   }
   #inFlight = 0;
+
+  compiled(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  finish(): Promise<void> {
+    return this.device.queue.onSubmittedWorkDone();
+  }
 
   destroy(): void {
     for (const buffer of this.#buffers.values()) buffer.destroy();

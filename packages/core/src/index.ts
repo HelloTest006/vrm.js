@@ -17,6 +17,7 @@ interface CoreExports {
   vrm_alloc(size: number): number;
   vrm_free(ptr: number): void;
   vrm_world_create(): number;
+  vrm_world_create_with(flags: number): number;
   vrm_world_destroy(world: number): void;
   vrm_world_set_camera(world: number, params: number): void;
   vrm_world_set_clear_color(world: number, r: number, g: number, b: number, a: number): void;
@@ -73,6 +74,7 @@ interface CoreExports {
   vrm_avatar_remove_action(world: number, avatar: number, action: number): void;
   vrm_avatar_actions(world: number, avatar: number): number;
   vrm_world_frame(world: number, dt: number, width: number, height: number): void;
+  vrm_world_flush(world: number): void;
   vrm_world_commands(world: number): number;
   vrm_world_command_words(world: number): number;
 }
@@ -173,8 +175,13 @@ export class Core {
     return new Core(exports);
   }
 
-  createWorld(): World {
-    const handle = this.#exports.vrm_world_create();
+  /**
+   * `compute: false` makes a world for backends without compute shaders
+   * (WebGL2): the joint palette and morphs are computed on the CPU and
+   * vertices are skinned in feedback passes.
+   */
+  createWorld(options: { compute?: boolean } = {}): World {
+    const handle = this.#exports.vrm_world_create_with(options.compute === false ? 1 : 0);
     if (handle === 0) throw new Error('VRM.js: out of memory creating world');
     return new World(this, this.#exports, handle);
   }
@@ -1191,6 +1198,15 @@ export class World {
   }
 
   /** Steps the world by `dt` seconds and rebuilds its command stream. */
+  /**
+   * Builds a command stream with only the resource creation pending since
+   * the last frame or flush, without stepping or drawing. Execute it like a
+   * frame's (`commandPtr`, `commandWords`).
+   */
+  flush(): void {
+    this.#exports.vrm_world_flush(this.#live());
+  }
+
   frame(dt: number, width: number, height: number): void {
     this.#exports.vrm_world_frame(this.#live(), dt, width, height);
   }

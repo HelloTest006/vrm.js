@@ -102,6 +102,8 @@ export interface AnimationSpec {
 
 export interface CompareOptions {
   model: string;
+  /** Which VRM.js backend renders our side. Default: WebGPU. */
+  backend?: 'webgpu' | 'webgl2';
   lookAt?: LookAtSpec;
   animation?: AnimationSpec;
   /** Draw the first-person view (meshes annotated for it, head removed from 'auto' meshes). */
@@ -168,7 +170,7 @@ declare global {
   interface Window {
     __compare?: (options: CompareOptions) => Promise<CompareResult>;
     __springTrace?: (options: CompareOptions) => Promise<Array<{ frame: number; maxDeg: number; node: string }>>;
-    __shaderCheck?: (model: string) => Promise<ShaderCheck>;
+    __shaderCheck?: (model: string, backend?: 'webgpu' | 'webgl2') => Promise<ShaderCheck>;
   }
 }
 
@@ -205,7 +207,7 @@ function coverage(pixels: Uint8ClampedArray): Uint8Array {
 
 async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): Promise<{ pixels: Uint8ClampedArray; warnings: readonly string[] }> {
   sizeCanvas(canvas, options.width, options.height);
-  const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
+  const engine = await Engine.create(canvas, { maxPixelRatio: 1, backend: options.backend ?? 'webgpu' });
   engine.background = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, 1];
   engine.camera = { ...options.camera, near: NEAR, far: FAR };
   const lit = options.lighting;
@@ -215,7 +217,6 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
   }
   if (options.shadow) engine.shadow = { enabled: true, ...options.shadow };
   const vrm = await VRM.load(options.model, { engine, unlit: !lit, exactSamplers: true });
-  const device = (engine.backend as unknown as { device: GPUDevice }).device;
   if (options.lookAt) {
     if (!vrm.lookAt) throw new Error('model has no lookAt');
     vrm.lookAt.target = options.lookAt.target ?? null;
@@ -240,15 +241,15 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
   };
   // The first frame uploads resources.
   engine.renderFrame(0);
-  await device.queue.onSubmittedWorkDone();
+  await engine.backend.finish();
   if (options.springs) {
     vrm.springs.reset();
     for (let f = 0; f < options.springs.frames; f++) {
       apply(poseAt(options, f));
       engine.renderFrame(options.springs.dt);
-      if (f % 30 === 29) await device.queue.onSubmittedWorkDone();
+      if (f % 30 === 29) await engine.backend.finish();
     }
-    await device.queue.onSubmittedWorkDone();
+    await engine.backend.finish();
   } else if (options.pose) {
     apply(options.pose);
   }
@@ -256,6 +257,7 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
   // and clears the WebGPU canvas. dt = 0 leaves the springs where they are.
   engine.renderFrame(0);
   const pixels = pixelsOf(canvas);
+  if (engine.backend.kind !== (options.backend ?? 'webgpu')) throw new Error(`wrong backend: ${engine.backend.kind}`);
   return { pixels, warnings: vrm.warnings };
 }
 
@@ -611,19 +613,18 @@ export interface ShaderCheck {
  * shader again. Also compiles a broken shader, whose error must reach the
  * console (the caller checks for it).
  */
-async function shaderCheck(model: string): Promise<ShaderCheck> {
+async function shaderCheck(model: string, backend: 'webgpu' | 'webgl2' = 'webgpu'): Promise<ShaderCheck> {
   const canvas = document.querySelector<HTMLCanvasElement>('#ours')!;
   sizeCanvas(canvas, 320, 480);
-  const engine = await Engine.create(canvas, { maxPixelRatio: 1 });
+  const engine = await Engine.create(canvas, { maxPixelRatio: 1, backend });
   engine.background = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, 1];
   engine.camera = { position: [0, 0.85, 3.4], target: [0, 0.8, 0], fov: 30, near: NEAR, far: FAR };
   engine.light = { direction: [-0.8, -0.3, 0.2], color: [1, 1, 1], intensity: Math.PI };
   const vrm = await VRM.load(model, { engine });
-  const device = (engine.backend as unknown as { device: GPUDevice }).device;
   const render = async (): Promise<Uint8ClampedArray> => {
     engine.renderFrame(0);
     const pixels = pixelsOf(canvas);
-    await device.queue.onSubmittedWorkDone();
+    await engine.backend.finish();
     return pixels;
   };
   await render();

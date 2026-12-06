@@ -22,5 +22,15 @@ export interface GpuBackend {
    */
   execute(memory: ArrayBuffer, byteOffset: number, wordCount: number): void;
 
+  /**
+   * Resolves when the shaders of every pipeline created so far are compiled,
+   * so that drawing with them will not stall. It waits without blocking the
+   * page. (Backends that cannot tell resolve at once and compile on first use.)
+   */
+  compiled(): Promise<void>;
+
+  /** Resolves when the GPU has finished everything executed so far. */
+  finish(): Promise<void>;
+
   destroy(): void;
 }

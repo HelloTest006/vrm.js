@@ -13,6 +13,8 @@ const headed = process.argv.includes('--headed');
 // --only <substring>: run just the views whose name contains it.
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
 // --model <substring>: run just the models whose file name contains it.
+// --backend webgl2 renders VRM.js with the WebGL2 backend (default: WebGPU).
+const backend = process.argv.includes('--backend') ? process.argv[process.argv.indexOf('--backend') + 1] : 'webgpu';
 const onlyModel = process.argv.includes('--model') ? process.argv[process.argv.indexOf('--model') + 1] : null;
 const outDir = join(root, 'build/golden');
 
@@ -138,7 +140,7 @@ const server = await createServer({ root: join(root, 'bench'), logLevel: 'error'
 await server.listen();
 const { port } = server.httpServer.address();
 const { browser, channel } = await launchBrowser({ headed });
-console.log(`browser: ${channel} ${browser.version()}${headed ? '' : ' (headless)'}\n`);
+console.log(`browser: ${channel} ${browser.version()}${headed ? '' : ' (headless)'}, VRM.js backend: ${backend}\n`);
 
 let failed = false;
 try {
@@ -152,7 +154,7 @@ try {
       const errors = watchErrors(page);
       await page.goto(`http://localhost:${port}/compare.html`);
       await page.waitForFunction(() => typeof window.__compare === 'function');
-      const result = await page.evaluate((options) => window.__compare(options), { model: `/models/${model}`, ...setup });
+      const result = await page.evaluate((options) => window.__compare(options), { model: `/models/${model}`, backend, ...setup });
       await page.close();
 
       const file = join(outDir, `${model.replace(/\.vrm$/, '')}-${view}.png`);
@@ -191,7 +193,7 @@ try {
     const errors = watchErrors(page);
     await page.goto(`http://localhost:${port}/compare.html`);
     await page.waitForFunction(() => typeof window.__shaderCheck === 'function');
-    const r = await page.evaluate((m) => window.__shaderCheck(m), `/models/${model}`);
+    const r = await page.evaluate(([m, b]) => window.__shaderCheck(m, b), [`/models/${model}`, backend]);
     await page.close();
     // The broken hook shows up twice: our compile report, and the device's
     // uncaptured validation error.

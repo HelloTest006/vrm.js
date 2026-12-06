@@ -471,6 +471,7 @@ export class VRMConstraints {
 
 /** Which meshes an avatar draws, by their VRM first-person annotations. */
 export type VRMView = 'all' | 'firstPerson' | 'thirdPerson';
+
 const VIEW: Record<VRMView, View> = { all: View.All, firstPerson: View.FirstPerson, thirdPerson: View.ThirdPerson };
 
 export class VRM {
@@ -623,6 +624,8 @@ export class VRM {
     const bytes = await readSource(source, signal);
     const model = loadModel(bytes);
     const uploaded = await upload(engine.world, engine.backend, model, options.unlit === true, options.exactSamplers === true, signal);
+    // Shaders compile while the load is still pending, not during the first frame.
+    await engine.prepare();
     return new VRM(engine, model, uploaded);
   }
 

@@ -252,9 +252,8 @@ struct VertexOut {
   @location(5) @interpolate(flat) receiveShadow: u32,
 };
 
-@vertex
-fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> VertexOut {
-  let v = vertexHook(fetchVertex(drawIndex, vertexIndex));
+fn vertexStage(fetched: VertexData, drawIndex: u32) -> VertexOut {
+  let v = vertexHook(fetched);
   let materialIndex = v.material;
 
   var out: VertexOut;
@@ -288,6 +287,23 @@ fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawInde
   return out;
 }
 
+@vertex
+fn vs(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> VertexOut {
+  return vertexStage(fetchVertex(drawIndex, vertexIndex), drawIndex);
+}
+
+// Pipelines with VertexInput (backends without storage-buffer vertex
+// pulling): the skinned vertex arrives as attributes, in the same layout.
+fn inputVertex(a: vec4f, b: vec3f, material: u32) -> VertexData {
+  return VertexData(a.xyz, octDecode(vec2f(a.w, b.x)), b.yz, material);
+}
+
+@vertex
+fn vsInput(@location(0) a: vec4f, @location(1) b: vec3f, @location(2) material: u32,
+           @builtin(instance_index) drawIndex: u32) -> VertexOut {
+  return vertexStage(inputVertex(a, b, material), drawIndex);
+}
+
 // ---------------------------------------------------------------------------
 // Shadow map
 
@@ -297,15 +313,23 @@ struct ShadowOut {
   @location(1) @interpolate(flat) material: u32,
 };
 
-@vertex
-fn vsShadow(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> ShadowOut {
-  let v = vertexHook(fetchVertex(drawIndex, vertexIndex));
-  let materialIndex = v.material;
+fn shadowStage(fetched: VertexData) -> ShadowOut {
+  let v = vertexHook(fetched);
   var out: ShadowOut;
   out.position = frame.lightViewProj * vec4f(v.position, 1.0);
   out.uv = v.uv;
-  out.material = materialIndex;
+  out.material = v.material;
   return out;
+}
+
+@vertex
+fn vsShadow(@builtin(vertex_index) vertexIndex: u32, @builtin(instance_index) drawIndex: u32) -> ShadowOut {
+  return shadowStage(fetchVertex(drawIndex, vertexIndex));
+}
+
+@vertex
+fn vsShadowInput(@location(0) a: vec4f, @location(1) b: vec3f, @location(2) material: u32) -> ShadowOut {
+  return shadowStage(inputVertex(a, b, material));
 }
 
 // Masked casters only (MeshDepthMaterial: the base texture's alpha against

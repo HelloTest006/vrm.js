@@ -97,7 +97,7 @@ struct ArenaBuffer {
 // creation commands; frame() prepends them to that frame's command stream.
 class World {
  public:
-  World();
+  explicit World(uint32_t flags = 0);
   ~World();
   World(const World&) = delete;
   World& operator=(const World&) = delete;
@@ -167,9 +167,20 @@ class World {
   void setProfiling(bool enabled) { profiling_ = enabled; }
   void setAvatarSpringLod(uint32_t avatar, int32_t level);
   uint32_t avatarSpringLod(uint32_t avatar) const;
+  // Tests: the joint data uploaded last frame (12 floats per palette slot),
+  // and a primitive's CPU morph sums and flag (worlds without compute).
+  const float* jointPalette() const { return jointWorlds_.data(); }
+  const float* morphSums(uint32_t avatar, uint32_t primitive) const {
+    const Primitive& p = avatars_[avatar - 1]->primitives[primitive];
+    return accumData_.empty() ? nullptr : &accumData_[size_t(p.accum.start) * 6];
+  }
+  uint32_t morphFlag(uint32_t avatar, uint32_t primitive) const {
+    return morphFlags_[avatars_[avatar - 1]->primitives[primitive].morphSlot];
+  }
   const float* springTail(uint32_t avatar, uint32_t joint) const { return avatars_[avatar - 1]->springs->tail(joint); }
 
   void frame(float dt, uint32_t width, uint32_t height);
+  void flush();
 
   const CommandStream& commands() const { return cmds_; }
 
@@ -268,6 +279,8 @@ class World {
     // CPU copies of both index lists, for building merged lists.
     std::vector<uint32_t> indexData;
     std::vector<uint32_t> firstPersonData;
+    // Worlds without compute: the morph entries, summed on the CPU.
+    std::vector<MorphEntry> entryData;
     // Bounds: per skin-local joint the reach of its vertices in bind space
     // (-1: moves none), or for unskinned meshes the reach from the origin.
     std::vector<float> jointRadius;
@@ -418,6 +431,10 @@ class World {
   bool ensureCapacity(ArenaBuffer& buffer, uint32_t& capacityBytes, uint32_t bytes);
   void releasePrimitive(Primitive& prim);
   void releaseMesh(uint32_t mesh);
+  void emitVertexInputPipeline(uint32_t id, uint32_t shader, uint32_t layout, uint32_t cull, uint32_t flags,
+                               uint32_t variant);
+  void createComputePipelines();
+  void createFeedbackPipeline();
   void writeInverseBinds(uint32_t slot, const math::Mat4* matrices, uint32_t count);
   void releaseBindGroup(uint32_t gpuId);
   void packTextures();
@@ -480,6 +497,19 @@ class World {
   uint32_t palettePipelineLayout_ = 0;
   uint32_t palettePipeline_ = 0;
   uint32_t paletteBindGroup_ = 0;
+  // Worlds without compute (VRM_WORLD_NO_COMPUTE): the palette and morph sums
+  // come from the CPU, and a feedback pass per avatar skins its vertex block.
+  bool compute_ = true;
+  uint32_t feedbackShader_ = 0;
+  uint32_t feedbackLayout_ = 0;
+  uint32_t feedbackPipeline_ = 0;
+  uint32_t feedbackBindGroup_ = 0;
+  std::vector<float> accumData_;  // 6 floats per accumulator slot
+  struct FeedbackRun {
+    uint32_t output, count;       // the avatar's vertex block
+    uint32_t firstChunk, chunks;  // one chunk per primitive, in output order
+  };
+  std::vector<FeedbackRun> feedbackRuns_;
   bool bindGroupsDirty_ = true;
   std::vector<std::pair<uint64_t, uint32_t>> pipelines_;  // (key, GPU id); a handful per world
   uint32_t whiteTexture_ = 0;  // a one-layer array holding one white texel

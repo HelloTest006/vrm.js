@@ -135,9 +135,10 @@ std::string composeShader(const char* hooks, uint32_t length) {
 // ---------------------------------------------------------------------------
 // Setup
 
-World::World() {
-  sourceBuffer_.usage = BufferUsage::Storage | BufferUsage::CopySrc;
-  skinnedBuffer_.usage = BufferUsage::Storage;
+World::World(uint32_t flags) : compute_((flags & VRM_WORLD_NO_COMPUTE) == 0) {
+  // Without compute, source vertices are the feedback pass's vertex attributes.
+  sourceBuffer_.usage = compute_ ? BufferUsage::Storage | BufferUsage::CopySrc : BufferUsage::Vertex | BufferUsage::CopySrc;
+  skinnedBuffer_.usage = compute_ ? BufferUsage::Storage : BufferUsage::Storage | BufferUsage::Vertex;
   indexBuffer_.usage = BufferUsage::Index | BufferUsage::CopySrc;
   accumBuffer_.usage = BufferUsage::Storage;
   entryBuffer_.usage = BufferUsage::Storage | BufferUsage::CopySrc;
@@ -183,9 +184,6 @@ void World::createSharedResources() {
   shaders_.push_back({newId()});
   setup_.emit(Op::CreateShader, shaders_[0].gpuId, CommandStream::ptr(shaders::material_wgsl),
               sizeof shaders::material_wgsl - 1);
-  skinShader_ = newId();
-  setup_.emit(Op::CreateShader, skinShader_, CommandStream::ptr(shaders::skinning_wgsl),
-              sizeof shaders::skinning_wgsl - 1);
 
   frameLayout_ = newId();
   setup_.emit(Op::CreateBindGroupLayout, frameLayout_, 4,
@@ -228,6 +226,44 @@ void World::createSharedResources() {
   shadow_.fit = 1;
   ensureShadowMap();
 
+  if (compute_) createComputePipelines();
+  else createFeedbackPipeline();
+
+  frameUniform_ = newId();
+  setup_.emit(Op::CreateBuffer, frameUniform_, BufferUsage::Uniform, kFrameUniformBytes, 0);
+  paramsUniform_ = newId();
+  setup_.emit(Op::CreateBuffer, paramsUniform_, BufferUsage::Uniform, kParamsBytes, 0);
+
+  // Arenas and per-frame buffers start small and grow on demand.
+  growArena(sourceVertices_, {&sourceBuffer_}, 4096);
+  growArena(outputVertices_, {&skinnedBuffer_}, 4096);
+  growArena(indices_, {&indexBuffer_}, 16384);
+  growArena(accum_, {&accumBuffer_}, 1024);
+  growArena(entries_, {&entryBuffer_}, 1024);
+  growArena(paletteSlots_, {&paletteBuffer_, &jointWorldBuffer_, &inverseBindBuffer_}, 256);
+  ensureCapacity(drawBuffer_, drawCapacity_, 64 * sizeof(GpuDraw));
+  ensureCapacity(materialBuffer_, materialCapacity_, 16 * sizeof(GpuMaterial));
+  ensureCapacity(activeBuffer_, activeCapacity_, 64 * sizeof(GpuActiveTarget));
+  ensureCapacity(chunkBuffer_, chunkCapacity_, 64 * sizeof(GpuChunk));
+  ensureCapacity(morphFlagBuffer_, morphFlagCapacity_, 64 * 4);
+
+  {
+    const uint32_t white = newId();
+    setup_.emit(Op::CreateTexture, white, 0, CommandStream::ptr(&kWhitePixel), 1, 1, TextureFormat::Rgba8UnormSrgb, 0);
+    whiteTexture_ = newId();
+    setup_.emit(Op::CreateTextureArray, whiteTexture_, 1, 1, 1, TextureFormat::Rgba8UnormSrgb, 1);
+    setup_.emit(Op::CopyTextureToLayer, white, whiteTexture_, 0);
+    setup_.emit(Op::Destroy, ResourceKind::Texture, white);
+  }
+  defaultSampler_ = newId();
+  setup_.emit(Op::CreateSampler, defaultSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Linear,
+              AddressMode::Repeat, AddressMode::Repeat, CompareFunction::None);
+}
+
+void World::createComputePipelines() {
+  skinShader_ = newId();
+  setup_.emit(Op::CreateShader, skinShader_, CommandStream::ptr(shaders::skinning_wgsl),
+              sizeof shaders::skinning_wgsl - 1);
   computeLayout_ = newId();
   setup_.emit(Op::CreateBindGroupLayout, computeLayout_, 9,
               0, ShaderStage::Compute, BindingType::UniformBuffer,
@@ -263,36 +299,32 @@ void World::createSharedResources() {
   palettePipeline_ = newId();
   setup_.emit(Op::CreateComputePipeline, palettePipeline_, paletteShader_, palettePipelineLayout_,
               CommandStream::ptr(kPaletteEntry), sizeof kPaletteEntry - 1);
+}
 
-  frameUniform_ = newId();
-  setup_.emit(Op::CreateBuffer, frameUniform_, BufferUsage::Uniform, kFrameUniformBytes, 0);
-  paramsUniform_ = newId();
-  setup_.emit(Op::CreateBuffer, paramsUniform_, BufferUsage::Uniform, kParamsBytes, 0);
-
-  // Arenas and per-frame buffers start small and grow on demand.
-  growArena(sourceVertices_, {&sourceBuffer_}, 4096);
-  growArena(outputVertices_, {&skinnedBuffer_}, 4096);
-  growArena(indices_, {&indexBuffer_}, 16384);
-  growArena(accum_, {&accumBuffer_}, 1024);
-  growArena(entries_, {&entryBuffer_}, 1024);
-  growArena(paletteSlots_, {&paletteBuffer_, &jointWorldBuffer_, &inverseBindBuffer_}, 256);
-  ensureCapacity(drawBuffer_, drawCapacity_, 64 * sizeof(GpuDraw));
-  ensureCapacity(materialBuffer_, materialCapacity_, 16 * sizeof(GpuMaterial));
-  ensureCapacity(activeBuffer_, activeCapacity_, 64 * sizeof(GpuActiveTarget));
-  ensureCapacity(chunkBuffer_, chunkCapacity_, 64 * sizeof(GpuChunk));
-  ensureCapacity(morphFlagBuffer_, morphFlagCapacity_, 64 * 4);
-
-  {
-    const uint32_t white = newId();
-    setup_.emit(Op::CreateTexture, white, 0, CommandStream::ptr(&kWhitePixel), 1, 1, TextureFormat::Rgba8UnormSrgb, 0);
-    whiteTexture_ = newId();
-    setup_.emit(Op::CreateTextureArray, whiteTexture_, 1, 1, 1, TextureFormat::Rgba8UnormSrgb, 1);
-    setup_.emit(Op::CopyTextureToLayer, white, whiteTexture_, 0);
-    setup_.emit(Op::Destroy, ResourceKind::Texture, white);
-  }
-  defaultSampler_ = newId();
-  setup_.emit(Op::CreateSampler, defaultSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Linear,
-              AddressMode::Repeat, AddressMode::Repeat, CompareFunction::None);
+// Without compute shaders: one vertex shader skins a primitive instance per
+// draw, its outputs captured into the skinned buffer (skin_feedback.wgsl).
+// Source vertices are the attributes; the palette, morph sums, chunk records
+// and morph flags are storage buffers.
+void World::createFeedbackPipeline() {
+  feedbackShader_ = newId();
+  setup_.emit(Op::CreateShader, feedbackShader_, CommandStream::ptr(shaders::skin_feedback_wgsl),
+              sizeof shaders::skin_feedback_wgsl - 1);
+  feedbackLayout_ = newId();
+  setup_.emit(Op::CreateBindGroupLayout, feedbackLayout_, 4,
+              0, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer,
+              1, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer,
+              2, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer,
+              3, ShaderStage::Vertex, BindingType::ReadOnlyStorageBuffer);
+  const uint32_t layout = newId();
+  setup_.emit(Op::CreatePipelineLayout, layout, 1, feedbackLayout_);
+  feedbackPipeline_ = newId();
+  static_assert(sizeof(SourceVertex) == 48);
+  setup_.emit(Op::CreatePipeline, feedbackPipeline_, feedbackShader_, layout, Topology::PointList, CullMode::None,
+              PipelineFlags::Feedback, 0u, uint32_t(sizeof(SourceVertex)), 0u, 4u,
+              0u, 0u, VertexFormat::Float32x4, 0u,
+              0u, 1u, VertexFormat::Float32x4, 16u,
+              0u, 2u, VertexFormat::Uint16x4, 32u,
+              0u, 3u, VertexFormat::Unorm16x4, 40u);
 }
 
 void World::growArena(RangeAllocator& arena, std::vector<ArenaBuffer*> buffers, uint32_t capacity) {
@@ -340,6 +372,24 @@ void World::recreateBindGroups() {
   if (frameBindGroup_) cmds_.emit(Op::Destroy, ResourceKind::BindGroup, frameBindGroup_);
   if (computeBindGroup_) cmds_.emit(Op::Destroy, ResourceKind::BindGroup, computeBindGroup_);
   if (paletteBindGroup_) cmds_.emit(Op::Destroy, ResourceKind::BindGroup, paletteBindGroup_);
+  if (feedbackBindGroup_) cmds_.emit(Op::Destroy, ResourceKind::BindGroup, feedbackBindGroup_);
+  frameBindGroup_ = newId();
+  cmds_.emit(Op::CreateBindGroup, frameBindGroup_, frameLayout_, 4,
+             0, BindingKind::Buffer, frameUniform_, 0, kFrameUniformBytes,
+             1, BindingKind::Buffer, drawBuffer_.id, 0, drawCapacity_,
+             2, BindingKind::Buffer, materialBuffer_.id, 0, materialCapacity_,
+             3, BindingKind::Buffer, skinnedBuffer_.id, 0, outputVertices_.capacity() * skinnedBuffer_.elementBytes);
+  if (!compute_) {
+    feedbackBindGroup_ = newId();
+    cmds_.emit(Op::CreateBindGroup, feedbackBindGroup_, feedbackLayout_, 4,
+               0, BindingKind::Buffer, paletteBuffer_.id, 0, paletteSlots_.capacity() * paletteBuffer_.elementBytes,
+               1, BindingKind::Buffer, accumBuffer_.id, 0, accum_.capacity() * accumBuffer_.elementBytes,
+               2, BindingKind::Buffer, chunkBuffer_.id, 0, chunkCapacity_,
+               3, BindingKind::Buffer, morphFlagBuffer_.id, 0, morphFlagCapacity_);
+    computeBindGroup_ = paletteBindGroup_ = 0;
+    bindGroupsDirty_ = false;
+    return;
+  }
   const uint32_t paletteSlots = paletteSlots_.capacity();
   paletteBindGroup_ = newId();
   cmds_.emit(Op::CreateBindGroup, paletteBindGroup_, paletteLayout_, 4,
@@ -347,12 +397,6 @@ void World::recreateBindGroups() {
              1, BindingKind::Buffer, paletteBuffer_.id, 0, paletteSlots * paletteBuffer_.elementBytes,
              2, BindingKind::Buffer, jointWorldBuffer_.id, 0, paletteSlots * jointWorldBuffer_.elementBytes,
              3, BindingKind::Buffer, inverseBindBuffer_.id, 0, paletteSlots * inverseBindBuffer_.elementBytes);
-  frameBindGroup_ = newId();
-  cmds_.emit(Op::CreateBindGroup, frameBindGroup_, frameLayout_, 4,
-             0, BindingKind::Buffer, frameUniform_, 0, kFrameUniformBytes,
-             1, BindingKind::Buffer, drawBuffer_.id, 0, drawCapacity_,
-             2, BindingKind::Buffer, materialBuffer_.id, 0, materialCapacity_,
-             3, BindingKind::Buffer, skinnedBuffer_.id, 0, outputVertices_.capacity() * skinnedBuffer_.elementBytes);
   computeBindGroup_ = newId();
   cmds_.emit(Op::CreateBindGroup, computeBindGroup_, computeLayout_, 9,
              0, BindingKind::Buffer, paramsUniform_, 0, kParamsBytes,
@@ -380,12 +424,27 @@ uint32_t World::pipelineFor(uint32_t shader, bool doubleSided, bool blend, bool 
   // The outline is the back faces of the pushed-out mesh (three-vrm: BackSide).
   const uint32_t cull = outline ? CullMode::Front : doubleSided ? CullMode::None : CullMode::Back;
 
-  // No vertex buffers: the shader pulls skinned vertices from storage.
   const uint32_t id = newId();
-  out().emit(Op::CreatePipeline, id, shaders_[shader].gpuId, renderPipelineLayout_, Topology::TriangleList, cull,
-             flags, outline ? kOutlineVariant : 0u, 0u, 0u, 0u);
+  if (compute_) {
+    // No vertex buffers: the shader pulls skinned vertices from storage.
+    out().emit(Op::CreatePipeline, id, shaders_[shader].gpuId, renderPipelineLayout_, Topology::TriangleList, cull,
+               flags, outline ? kOutlineVariant : 0u, 0u, 0u, 0u);
+  } else {
+    emitVertexInputPipeline(id, shaders_[shader].gpuId, renderPipelineLayout_, cull, flags, outline ? kOutlineVariant : 0u);
+  }
   pipelines_.emplace_back(key, id);
   return id;
+}
+
+// Without compute, draws read the skinned vertex (see skinning.wgsl for the
+// layout) as attributes of vertex buffer 0, the feedback passes' output.
+void World::emitVertexInputPipeline(uint32_t id, uint32_t shader, uint32_t layout, uint32_t cull, uint32_t flags,
+                                    uint32_t variant) {
+  out().emit(Op::CreatePipeline, id, shader, layout, Topology::TriangleList, cull,
+             flags | PipelineFlags::VertexInput, variant, skinnedBuffer_.elementBytes, 0u, 3u,
+             0u, 0u, VertexFormat::Float32x4, 0u,
+             0u, 1u, VertexFormat::Float32x3, 16u,
+             0u, 2u, VertexFormat::Uint32, 28u);
 }
 
 uint32_t World::shadowPipelineFor(uint32_t shader, uint32_t cull, bool alphaTest) {
@@ -396,8 +455,12 @@ uint32_t World::shadowPipelineFor(uint32_t shader, uint32_t cull, bool alphaTest
   uint32_t flags = PipelineFlags::DepthTest | PipelineFlags::DepthWrite | PipelineFlags::ShadowCaster;
   if (alphaTest) flags |= PipelineFlags::ShadowAlphaTest;
   const uint32_t id = newId();
-  out().emit(Op::CreatePipeline, id, shaders_[shader].gpuId, shadowPipelineLayout_, Topology::TriangleList, cull,
-             flags, 0u, 0u, 0u, 0u);
+  if (compute_) {
+    out().emit(Op::CreatePipeline, id, shaders_[shader].gpuId, shadowPipelineLayout_, Topology::TriangleList, cull,
+               flags, 0u, 0u, 0u, 0u);
+  } else {
+    emitVertexInputPipeline(id, shaders_[shader].gpuId, shadowPipelineLayout_, cull, flags, 0u);
+  }
   pipelines_.emplace_back(key, id);
   return id;
 }
@@ -1056,6 +1119,7 @@ uint32_t World::addSkin(uint32_t handle, uint32_t jointCount, const uint32_t* jo
 
 // Inverse bind matrices as three rows each (they are affine).
 void World::writeInverseBinds(uint32_t slot, const math::Mat4* matrices, uint32_t count) {
+  if (!compute_) return;  // the CPU builds the palette (updatePalette)
   auto* rows = static_cast<float*>(stage(count * 48));
   if (!rows) return;
   for (uint32_t j = 0; j < count; ++j) {
@@ -1293,7 +1357,9 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
     o.emit(Op::WriteBuffer, sourceBuffer_.id, mesh.source.start * sourceBuffer_.elementBytes,
            CommandStream::ptr(source), n * sourceBuffer_.elementBytes);
     o.emit(Op::WriteBuffer, indexBuffer_.id, mesh.indices.start * 4, CommandStream::ptr(indices), indexCount * 4);
-    if (entryCount) {
+    if (entryCount && !compute_) {
+      mesh.entryData.assign(entries.begin(), entries.end());  // summed on the CPU (collectMorphs)
+    } else if (entryCount) {
       auto* staged = static_cast<MorphEntry*>(stage(entryCount * sizeof(MorphEntry)));
       if (!staged) return fail();
       std::memcpy(staged, entries.data(), entryCount * sizeof(MorphEntry));
@@ -2112,6 +2178,28 @@ VRMJS_STAGE void World::updatePalette(Avatar& a) {
   auto store = [this](const math::Mat4& world, uint32_t slot) {
     math::storeAffineColumns(world, &jointWorlds_[size_t(slot) * 12]);
   };
+  if (!compute_) {
+    // No palette kernel: the CPU multiplies in the inverse binds and stores
+    // the products' top three rows, which the feedback pass reads.
+    auto storeRows = [this](const math::Mat4& world, const math::Mat4& inverseBind, uint32_t slot) {
+      math::Mat4 m;
+      math::mulAffine(world.m, inverseBind.m, m.m);
+      float* rows = &jointWorlds_[size_t(slot) * 12];
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) rows[r * 4 + c] = m.m[c * 4 + r];
+      }
+    };
+    for (const Skin& skin : a.skins) {
+      for (size_t j = 0; j < skin.jointNodes.size(); ++j) {
+        storeRows(a.worldMatrices[skin.jointNodes[j]], skin.inverseBind[j], skin.palette.start + static_cast<uint32_t>(j));
+      }
+    }
+    const math::Mat4 identity = math::Mat4::identity();
+    for (const Primitive& prim : a.primitives) {
+      if (prim.palette.count) storeRows(a.worldMatrices[prim.node], identity, prim.palette.start);
+    }
+    return;
+  }
   for (const Skin& skin : a.skins) {
     for (size_t j = 0; j < skin.jointNodes.size(); ++j) {
       store(a.worldMatrices[skin.jointNodes[j]], skin.palette.start + static_cast<uint32_t>(j));
@@ -2126,8 +2214,34 @@ VRMJS_STAGE void World::collectMorphs(Avatar& a) {
   for (Primitive& prim : a.primitives) {
     if (prim.morphGroup == kNone) continue;
     const std::vector<float>& weights = a.morphGroups[prim.morphGroup].final;
-    const std::vector<TargetRange>& targets = meshOf(prim).targets;
+    const Mesh& mesh = meshOf(prim);
+    const std::vector<TargetRange>& targets = mesh.targets;
     bool morphed = false;
+    if (!compute_) {
+      // No morph kernel: sum the active targets into the accumulator here.
+      if (accumData_.size() < size_t(accum_.capacity()) * 6) accumData_.resize(size_t(accum_.capacity()) * 6);
+      float* acc = &accumData_[size_t(prim.accum.start) * 6];
+      math::forEachNonZero(weights.data(), targets.size(), kWeightEpsilon, [&](size_t t) {
+        if (targets[t].entryCount == 0) return;
+        if (!morphed) std::memset(acc, 0, size_t(prim.accum.count) * 6 * sizeof(float));
+        const float w = weights[t];
+        const MorphEntry* e = &mesh.entryData[targets[t].entryStart - mesh.entries.start];
+        for (uint32_t i = 0; i < targets[t].entryCount; ++i, ++e) {
+          float* d = acc + size_t(e->vertex) * 6;
+          for (int c = 0; c < 3; ++c) d[c] += e->position[c] * w, d[3 + c] += e->normal[c] * w;
+        }
+        morphed = true;
+      });
+      // Only this frame's sums are uploaded; an unmorphed primitive's flag
+      // tells the shader to skip its stale sums.
+      if (morphed) accumToClear_.push_back(prim.accum);
+      prim.morphedLastFrame = morphed;
+      if (morphFlags_[prim.morphSlot] != uint32_t(morphed)) {
+        morphFlags_[prim.morphSlot] = morphed;
+        morphFlagsDirty_ = true;
+      }
+      continue;
+    }
     math::forEachNonZero(weights.data(), targets.size(), kWeightEpsilon, [&](size_t t) {
       if (targets[t].entryCount == 0) return;
       activeTargets_.push_back({targets[t].entryStart, targets[t].entryCount, entryTotal_, weights[t], prim.accum.start});
@@ -2349,7 +2463,33 @@ VRMJS_STAGE void World::buildDrawList() {
 // The skin kernel's work list: every primitive instance in 64-vertex chunks.
 VRMJS_STAGE void World::buildChunks() {
   chunks_.clear();
+  feedbackRuns_.clear();
+  // Without compute: one chunk per primitive instance, in each avatar's
+  // output order, so a feedback pass over the avatar's block writes them
+  // back to back.
   for (const auto& a : avatars_) {
+    if (compute_) break;
+    if (!a || !a->vertexBlock.count) continue;
+    FeedbackRun run{a->vertexBlock.start, a->vertexBlock.count, static_cast<uint32_t>(chunks_.size()), 0};
+    for (uint32_t i : a->layoutOrder) {
+      const Primitive& prim = a->primitives[i];
+      const Mesh& mesh = meshOf(prim);
+      const uint32_t paletteBase = prim.skin ? a->skins[prim.skin - 1].palette.start : prim.palette.start;
+      chunks_.push_back({mesh.source.start, prim.vertices.start, mesh.vertexCount, paletteBase,
+                         prim.accum.count ? prim.accum.start : kNoMorph, prim.material,
+                         prim.accum.count ? prim.morphSlot : 0u});
+    }
+    run.chunks = static_cast<uint32_t>(chunks_.size()) - run.firstChunk;
+    // Avatars whose blocks are neighbours share a pass.
+    if (!feedbackRuns_.empty() && feedbackRuns_.back().output + feedbackRuns_.back().count == run.output) {
+      feedbackRuns_.back().count += run.count;
+      feedbackRuns_.back().chunks += run.chunks;
+    } else {
+      feedbackRuns_.push_back(run);
+    }
+  }
+  for (const auto& a : avatars_) {
+    if (!compute_) break;
     if (!a) continue;
     for (const Primitive& prim : a->primitives) {
       if (!prim.vertices.count) continue;  // not laid out (out of vertex memory)
@@ -2370,6 +2510,13 @@ VRMJS_STAGE void World::buildChunks() {
                static_cast<uint32_t>(chunks_.size() * sizeof(GpuChunk)));
   }
   chunksDirty_ = false;
+}
+
+void World::flush() {
+  releaseStaging();
+  cmds_.clear();
+  cmds_.append(setup_);
+  setup_.clear();
 }
 
 void World::frame(float dt, uint32_t width, uint32_t height) {
@@ -2470,8 +2617,9 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   cmds_.emit(Op::WriteBuffer, frameUniform_, 0, CommandStream::ptr(&frameUniformData_), kFrameUniformBytes);
   cmds_.emit(Op::WriteBuffer, paramsUniform_, 0, CommandStream::ptr(params_), kParamsBytes);
   if (!jointWorlds_.empty()) {
-    cmds_.emit(Op::WriteBuffer, jointWorldBuffer_.id, 0, CommandStream::ptr(jointWorlds_.data()),
-               static_cast<uint32_t>(jointWorlds_.size() * sizeof(float)));
+    // Without compute, jointWorlds_ holds the finished palette.
+    cmds_.emit(Op::WriteBuffer, compute_ ? jointWorldBuffer_.id : paletteBuffer_.id, 0,
+               CommandStream::ptr(jointWorlds_.data()), static_cast<uint32_t>(jointWorlds_.size() * sizeof(float)));
   }
   if (drawsUploadPending_ && !gpuDraws_.empty()) {
     drawsUploadPending_ = false;
@@ -2483,7 +2631,7 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
                static_cast<uint32_t>(gpuMaterials_.size() * sizeof(GpuMaterial)));
     materialsDirty_ = false;
   }
-  if (!activeTargets_.empty()) {
+  if (compute_ && !activeTargets_.empty()) {
     cmds_.emit(Op::WriteBuffer, activeBuffer_.id, 0, CommandStream::ptr(activeTargets_.data()),
                static_cast<uint32_t>(activeTargets_.size() * sizeof(GpuActiveTarget)));
   }
@@ -2493,13 +2641,34 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   }
   morphFlagsDirty_ = false;
   for (const Range& range : accumToClear_) {
-    cmds_.emit(Op::ClearBuffer, accumBuffer_.id, range.start * accumBuffer_.elementBytes,
-               range.count * accumBuffer_.elementBytes);
+    if (compute_) {
+      cmds_.emit(Op::ClearBuffer, accumBuffer_.id, range.start * accumBuffer_.elementBytes,
+                 range.count * accumBuffer_.elementBytes);
+    } else {
+      cmds_.emit(Op::WriteBuffer, accumBuffer_.id, range.start * accumBuffer_.elementBytes,
+                 CommandStream::ptr(&accumData_[size_t(range.start) * 6]), range.count * accumBuffer_.elementBytes);
+    }
+  }
+
+  // Without compute: feedback passes skin the avatars' vertex blocks, one
+  // draw per primitive instance (the instance index picks its chunk record).
+  if (!compute_) {
+    for (const FeedbackRun& run : feedbackRuns_) {
+      cmds_.emit(Op::BeginFeedbackPass, skinnedBuffer_.id, run.output * skinnedBuffer_.elementBytes,
+                 run.count * skinnedBuffer_.elementBytes);
+      cmds_.emit(Op::SetPipeline, feedbackPipeline_);
+      cmds_.emit(Op::SetBindGroup, 0u, feedbackBindGroup_);
+      cmds_.emit(Op::SetVertexBuffer, 0u, sourceBuffer_.id, 0u);
+      for (uint32_t c = run.firstChunk; c < run.firstChunk + run.chunks; ++c) {
+        cmds_.emit(Op::Draw, chunks_[c].count, 1u, chunks_[c].source, c);
+      }
+      cmds_.emit(Op::EndFeedbackPass);
+    }
   }
 
   // GPU vertex processing: joint palette, morphs, then skin every instance's
   // vertices once.
-  if (chunkCount > 0) {
+  if (chunkCount > 0 && compute_) {
     // Profiling: each dispatch in its own pass, so pass timestamps time it.
     auto split = [&] {
       if (!profiling_) return;
@@ -2551,7 +2720,11 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
       // Instance k of the draw reads draw record i + k (its material and
       // vertex range).
       const Range& indices = *drawList_[i].indices;
-      const uint32_t run = instanceRun(i, false);
+      // Without compute each draw binds its own vertices, so none instance together.
+      const uint32_t run = compute_ ? instanceRun(i, false) : 1;
+      if (!compute_) {
+        cmds_.emit(Op::SetVertexBuffer, 0u, skinnedBuffer_.id, drawList_[i].vertexBase * skinnedBuffer_.elementBytes);
+      }
       cmds_.emit(Op::DrawIndexed, indices.count, run, indices.start, 0u, i);
       i += run;
       ++drawCalls_;
@@ -2601,7 +2774,8 @@ void World::renderShadowMap() {
       bindGroup = mat.bindGroup;
       cmds_.emit(Op::SetBindGroup, 1, bindGroup);
     }
-    const uint32_t run = instanceRun(i, true);
+    const uint32_t run = compute_ ? instanceRun(i, true) : 1;
+    if (!compute_) cmds_.emit(Op::SetVertexBuffer, 0u, skinnedBuffer_.id, d.vertexBase * skinnedBuffer_.elementBytes);
     cmds_.emit(Op::DrawIndexed, d.indices->count, run, d.indices->start, 0u, i);
     i += run;
   }

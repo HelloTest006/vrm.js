@@ -29,14 +29,13 @@ const log = document.querySelector<HTMLDivElement>('#log')!;
 
 async function runBench(options: BenchOptions): Promise<BenchResult> {
   const canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
-  const engine = await Engine.create(canvas, { maxPixelRatio: 1, gpuTiming: options.gpuTiming === true });
-  const device = (engine.backend as unknown as { device: GPUDevice }).device;
+  const engine = await Engine.create(canvas, { maxPixelRatio: 1, gpuTiming: options.gpuTiming === true, backend: options.backend ?? 'webgpu' });
   engine.background = [0.07, 0.08, 0.11, 1];
   if (options.shadows) engine.shadow = { enabled: true, mapSize: 1024 };
   if (options.springLod) engine.springLod = { enabled: true };
   if (options.merge === false) engine.merging = false;
   // GPU timing splits the compute dispatches so each gets its own time.
-  if (options.gpuTiming) engine.world.setProfiling(true);
+  if (options.gpuTiming && engine.backend.kind === 'webgpu') engine.world.setProfiling(true);
 
   const response = await fetch(options.model);
   if (!response.ok) throw new Error(`failed to fetch ${options.model}: ${response.status}`);
@@ -64,7 +63,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
   const firstFrameStart = performance.now();
   engine.renderFrame(0);
   const firstFrameCpuMs = performance.now() - firstFrameStart;
-  await device.queue.onSubmittedWorkDone();
+  await engine.backend.finish();
   const loadMs = performance.now() - loadStart;
   const firstFrameMs = performance.now() - firstFrameStart;
 
@@ -73,7 +72,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
 
   const yieldToBrowser = async (): Promise<void> => {
     // Keep the GPU queue from backing up, outside the timed region.
-    await device.queue.onSubmittedWorkDone();
+    await engine.backend.finish();
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
 
@@ -152,7 +151,7 @@ async function runBench(options: BenchOptions): Promise<BenchResult> {
   for (let f = 0; f < latencies.length; f++) {
     const t0 = performance.now();
     step(options.warmup + options.frames + f, null, null, null, 0);
-    await device.queue.onSubmittedWorkDone();
+    await engine.backend.finish();
     latencies[f] = performance.now() - t0;
     // Let the timestamp readback resolve (it maps asynchronously).
     await new Promise((resolve) => setTimeout(resolve, 0));

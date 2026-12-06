@@ -94,6 +94,7 @@ try {
         springLod,
         merge,
         gpuTiming,
+        backend: option('backend', 'webgpu'),
       });
       if (cdp) {
         const { profile } = await cdp.send('Profiler.stop');

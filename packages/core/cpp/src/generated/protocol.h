@@ -4,7 +4,7 @@
 
 namespace vrmjs::protocol {
 
-inline constexpr uint32_t kVersion = 6;
+inline constexpr uint32_t kVersion = 7;
 
 namespace Op {
 enum : uint32_t {
@@ -34,6 +34,8 @@ enum : uint32_t {
   CopyBuffer = 24,
   CreateTextureArray = 25,
   CopyTextureToLayer = 26,
+  BeginFeedbackPass = 27,
+  EndFeedbackPass = 28,
 };
 }
 
@@ -55,6 +57,7 @@ enum : uint32_t {
   Unorm8x4 = 4,
   Uint16x4 = 5,
   Unorm16x4 = 6,
+  Uint32 = 7,
 };
 }
 
@@ -63,6 +66,7 @@ enum : uint32_t {
   TriangleList = 1,
   TriangleStrip = 2,
   LineList = 3,
+  PointList = 4,
 };
 }
 
@@ -81,6 +85,8 @@ enum : uint32_t {
   AlphaBlend = 4,
   ShadowCaster = 8,
   ShadowAlphaTest = 16,
+  Feedback = 32,
+  VertexInput = 64,
 };
 }
 
