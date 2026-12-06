@@ -1,0 +1,98 @@
+# VRM.js
+
+A fast VRM avatar runtime for the browser. It loads VRM 1.0 and VRM 0.x models and renders them with its own WebGPU renderer (WebGL2 where WebGPU is missing), with the avatar logic — humanoid, expressions, look-at, constraints, spring bones, animation — running in a C++ core compiled to WebAssembly.
+
+It covers what [three-vrm](https://github.com/pixiv/three-vrm) does, renders the same image, and is built to stay fast with many avatars on screen.
+
+```ts
+import { Engine, VRM } from '@vrmjs/vrm';
+
+const engine = await Engine.create(document.querySelector('canvas')!);
+const vrm = await VRM.load('/models/avatar.vrm', { engine });
+
+vrm.expressions.set('happy', 1);
+vrm.humanoid?.setEuler('rightUpperArm', 0, 0, 1.2); // arm down
+engine.start();
+```
+
+## What it does
+
+- **VRM 1.0 and 0.x**: humanoid, expressions (with overrides and material binds), look-at (bone and expression), first-person views, node constraints, spring bones with colliders, MToon with outlines, `.vrma` animations with blending and cross-fades.
+- **Matches three-vrm**: every feature is compared pixel by pixel against three-vrm and three.js r187 on sample models (`pnpm golden`, 560 checks per backend).
+- **Two backends**: WebGPU, and WebGL2 as an automatic fallback. Same API, same image.
+- **Lighting**: a key light you can place (sun or lamp), up to three more lights, ambient and hemisphere light, exposure, soft shadows.
+- **PBR**: glTF metallic-roughness with multiple-scattering compensation, clearcoat, index of refraction and specular (`KHR_materials_clearcoat`, `_ior`, `_specular`), and environment lighting from a colour gradient or a panorama image.
+- **Accessories**: attach any `.glb` or `.vrm` to a bone of an avatar.
+- **Physics beyond the spec** (opt-in): frame-rate independent springs, whole-bone collision, swing-angle limits, gusty wind.
+- **Custom shaders**: replace stages of the material shader with WGSL hook functions; they work on both backends.
+- **Built for crowds**: copies of a model share textures and draw instanced; skinning and morphing run on the GPU; spring bones have level of detail.
+
+## Speed
+
+CPU time per frame for a fully animated scene (pose, expressions, spring bones, constraints, rendering), `VRM1_Constraint_Twist_Sample.vrm`, Chrome 158, Intel i3-1005G1 with integrated graphics:
+
+| Avatars | three-vrm 3.6.1 (three r187) | VRM.js (WebGPU) |
+| ------: | ---------------------------: | --------------: |
+|       1 |                      3.76 ms |         0.62 ms |
+|       4 |                      6.60 ms |         1.93 ms |
+|      16 |                     21.95 ms |         1.99 ms |
+
+With shadows on, 16 avatars take 31.3 ms in three-vrm and 1.9 ms in VRM.js. These are means over 600 frames from `bench/results/full-multi.json` and `full-shadows-multi.json`; reproduce them with `pnpm bench:multi`. They measure CPU work, not GPU time: on a slow GPU the frame rate is limited by the GPU in both libraries. The WebGL2 backend does skinning setup on the CPU and costs more (about 0.7 ms for one avatar, 12 ms for sixteen).
+
+## Documentation
+
+- [Getting started](docs/getting-started.md)
+- [API guide](docs/api.md): engine, avatars, lighting, PBR and environment, accessories, physics, animation, custom shaders
+- [Migrating from three-vrm](docs/migrating-from-three-vrm.md)
+- Examples in [`examples/`](examples): `pnpm dev`, then open the printed URL
+  - `basic`: the least code that shows an avatar
+  - `studio`: lights, environment, an accessory and wind
+  - `viewer`: every feature behind a control; drag and drop models, animations, accessories and panoramas
+
+## Status
+
+The packages are not published to npm yet; use them from this repository (see [Getting started](docs/getting-started.md)).
+
+Known limits:
+
+- A lamp (point light) as the key light still casts the shadow of a directional light aimed the same way.
+- Accessories are not hidden in the first-person view.
+- The textures of the clearcoat and specular extensions are not read, only their factors.
+- Environment maps are ordinary 8-bit images (no HDR), blurred with their mip chain rather than a prefiltered cube map: reflections on rough surfaces are approximate, and this part is not compared against three.js.
+- Spring bones do not link across chains (no cloth mesh).
+
+## Repository
+
+| Path              | What                                                                     |
+| ----------------- | ------------------------------------------------------------------------ |
+| `packages/core`   | The C++ core (WebAssembly) and its TypeScript bindings                   |
+| `packages/gpu`    | The WebGPU and WebGL2 backends, and the WGSL to GLSL translator          |
+| `packages/loader` | glTF / VRM parsing, VRM 0.x conversion                                   |
+| `packages/vrm`    | The public API: `Engine`, `VRM`, `VRMAnimation`                          |
+| `examples`        | Example pages                                                            |
+| `bench`           | Benchmarks and the image comparison against three-vrm                    |
+| `scripts`         | Build, test and benchmark drivers                                        |
+
+## Development
+
+```sh
+pnpm install
+pnpm bench:fetch     # download the sample models
+pnpm build:core      # build the WebAssembly core (needs the Emscripten SDK, see below)
+pnpm dev             # examples at the printed URL
+
+pnpm typecheck
+pnpm test            # unit tests
+pnpm test:native     # the core's own tests, built natively
+pnpm smoke           # the viewer in a headless browser (add --backend webgl2)
+pnpm golden          # image comparison against three-vrm (add --backend webgl2)
+```
+
+The core is built with the [Emscripten SDK](https://emscripten.org), found through the `EMSDK` environment variable or in `.toolchain/emsdk`:
+
+```sh
+git clone https://github.com/emscripten-core/emsdk .toolchain/emsdk
+.toolchain/emsdk/emsdk install latest && .toolchain/emsdk/emsdk activate latest
+```
+
+After editing a `.wgsl` file or `protocol/commands.json`, run `pnpm gen` before building.

@@ -9,6 +9,8 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: resolve(import.meta.dirname, 'index.html'),
+        basic: resolve(import.meta.dirname, 'basic/index.html'),
+        studio: resolve(import.meta.dirname, 'studio/index.html'),
         viewer: resolve(import.meta.dirname, 'viewer/index.html'),
       },
     },
