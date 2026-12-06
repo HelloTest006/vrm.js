@@ -45,6 +45,7 @@ With shadows on, 16 avatars take 31.3 ms in three-vrm and 1.9 ms in VRM.js. Thes
 - [API guide](docs/api.md): engine, avatars, lighting, PBR and environment, accessories, physics, animation, custom shaders
 - [Migrating from three-vrm](docs/migrating-from-three-vrm.md)
 - Examples in [`examples/`](examples): `pnpm dev`, then open the printed URL
+  - `app`: a simple viewer application (`pnpm viewer` opens it): open or drop a model, orbit, expressions, animations
   - `basic`: the least code that shows an avatar
   - `studio`: lights, environment, an accessory and wind
   - `viewer`: every feature behind a control; drag and drop models, animations, accessories and panoramas

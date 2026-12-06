@@ -10,6 +10,7 @@
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json",
     "dev": "vite examples",
+    "viewer": "vite examples --open /app/",
     "smoke": "node scripts/smoke-viewer.mjs",
     "golden": "node scripts/golden.mjs",
     "bench:fetch": "node scripts/fetch-models.mjs",

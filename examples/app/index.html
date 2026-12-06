@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VRM Viewer</title>
+    <link rel="icon" href="data:," />
+    <style>
+      :root { color-scheme: dark; }
+      html, body { margin: 0; height: 100%; background: #12141c; color: #e8eaf0; font: 14px/1.45 system-ui, sans-serif; overflow: hidden; }
+      #app { position: fixed; inset: 0; display: grid; grid-template-columns: 1fr 300px; }
+      [hidden] { display: none !important; }
+      #stage { position: relative; min-width: 0; }
+      canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+      canvas:active { cursor: grabbing; }
+      #empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; pointer-events: none; font-size: 18px; opacity: 0.8; }
+      #hud { position: absolute; left: 12px; bottom: 10px; opacity: 0.7; font-variant-numeric: tabular-nums; pointer-events: none; }
+      #drop { position: fixed; inset: 0; display: none; place-items: center; background: rgba(18, 20, 28, 0.85); font-size: 22px; z-index: 2; }
+      body.dragging #drop { display: grid; }
+      aside { background: #181b26; border-left: 1px solid #2a2e40; padding: 14px; overflow-y: auto; }
+      h1 { font-size: 16px; margin: 0 0 10px; }
+      h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.65; margin: 18px 0 6px; }
+      button, select { font: inherit; background: #262a3b; color: inherit; border: 1px solid #3a3f55; border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+      button:hover { background: #2f3449; }
+      .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+      label.check { display: flex; gap: 8px; align-items: center; padding: 2px 0; }
+      label.slider { display: grid; grid-template-columns: 96px 1fr; gap: 8px; align-items: center; padding: 2px 0; }
+      label.slider span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      input[type='range'] { width: 100%; }
+      #info { white-space: pre-wrap; overflow-wrap: anywhere; }
+      #message { white-space: pre-wrap; overflow-wrap: anywhere; color: #ffb4a8; }
+      #warnings { white-space: pre-wrap; overflow-wrap: anywhere; opacity: 0.75; font-size: 12px; }
+      .hint { opacity: 0.6; font-size: 12px; }
+      @media (max-width: 720px) { #app { grid-template-columns: 1fr; grid-template-rows: 60% 40%; } aside { border-left: 0; border-top: 1px solid #2a2e40; } }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div id="stage">
+        <canvas id="canvas"></canvas>
+        <div id="empty">Drop a .vrm file here<br />or use “Open model…”</div>
+        <div id="hud"></div>
+      </div>
+      <aside>
+        <h1>VRM Viewer</h1>
+        <div class="buttons">
+          <button id="open">Open model…</button>
+          <button id="openAnimation">Open animation…</button>
+          <button id="resetView">Reset view</button>
+        </div>
+        <input type="file" id="file" accept=".vrm,.glb" hidden />
+        <input type="file" id="animationFile" accept=".vrma" hidden />
+        <p class="hint">Drag to turn, right-drag or shift-drag to move, wheel to zoom. Drop .vrm / .glb models and .vrma animations anywhere.</p>
+        <div id="message"></div>
+
+        <h2>Model</h2>
+        <div id="info">none loaded</div>
+
+        <h2>Scene</h2>
+        <label class="check"><input type="checkbox" id="idle" checked /> Idle motion</label>
+        <label class="check"><input type="checkbox" id="look" checked /> Look at camera</label>
+        <label class="check"><input type="checkbox" id="shadows" checked /> Shadows</label>
+        <label class="check"><input type="checkbox" id="wind" /> Wind</label>
+        <label class="check"><input type="checkbox" id="physics" /> Enhanced hair and cloth physics</label>
+        <label class="slider"><span>Light angle</span><input type="range" id="lightAngle" min="-180" max="180" value="35" /></label>
+        <label class="slider"><span>Brightness</span><input type="range" id="brightness" min="20" max="200" value="100" /></label>
+
+        <h2>Animation</h2>
+        <div id="animationInfo" class="hint">none loaded</div>
+        <div class="buttons"><button id="stopAnimation" hidden>Stop animation</button></div>
+
+        <h2>Expressions</h2>
+        <div id="expressions" class="hint">none</div>
+
+        <h2 id="warningsTitle" hidden>Load warnings</h2>
+        <div id="warnings"></div>
+      </aside>
+    </div>
+    <div id="drop">Drop to load</div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
