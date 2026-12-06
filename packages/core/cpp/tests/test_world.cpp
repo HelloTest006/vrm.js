@@ -1722,6 +1722,31 @@ void testSpringPhysics() {
     const float gap = std::hypot(along * d[0] - 0.5f, along * d[1] + 0.4f);
     CHECK(tb[0] > 0.5f && gap > 0.29f && gap < 0.35f);
   }
+  // A joint inside a collider (a skirt hanging from inside the leg
+  // capsules): the bone starts inside it, so only its tail collides and
+  // whole-bone collision leaves it where plain VRM collision does.
+  {
+    vrm_spring_collider_desc sphere{};
+    sphere.node = 0;
+    sphere.shape = VRM_COLLIDER_SPHERE;
+    sphere.offset[0] = 0.1f, sphere.offset[1] = 0.9f;  // the joint is at (0, 1, 0)
+    sphere.radius = 0.3f;
+    SpringRig plain(0, 2, 0.6f, -1, &sphere), whole(0, 2, 0.6f, -1, &sphere);
+    whole.world.setSpringFlags(whole.avatar, VRM_SPRING_BONE_COLLISION);
+    plain.run(300), whole.run(300);
+    plain.tail(ta), whole.tail(tb);
+    CHECK(near(ta[0], tb[0], 1e-4f) && near(ta[1], tb[1], 1e-4f) && near(ta[2], tb[2], 1e-4f));
+    CHECK(near(tb[0], 1, 1e-2f) && near(tb[1], 1, 1e-2f));  // still at rest
+  }
+  // Relative wind: soft and stiff springs lean alike, about atan(strength).
+  {
+    SpringRig soft(0, 0.2f, 0.6f), stiff(0, 3.0f, 0.6f);
+    soft.world.setSpringWind(0, 0, 1), stiff.world.setSpringWind(0, 0, 1);
+    soft.run(900), stiff.run(900);
+    float sa[3], sb[3];
+    soft.tail(sa), stiff.tail(sb);
+    CHECK(sa[2] > 0.1f && near(sa[2], sb[2], 0.02f) && near(sa[0], sb[0], 0.02f) && near(sa[1], sb[1], 0.02f));
+  }
   // Gusts: a steady wind settles, a turbulent one keeps moving.
   {
     SpringRig steady(0, 0, 0.6f), gusty(0, 0, 0.6f);

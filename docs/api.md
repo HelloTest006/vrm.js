@@ -135,9 +135,11 @@ vrm.springs.physics = {
 Wind is set on the engine and acts on every avatar:
 
 ```ts
-engine.wind = [0.45, 0, 0.15];   // a force, in the units of gravity
+engine.wind = [0.45, 0, 0.15];   // direction, and strength as its length: 0.3 is a breeze, 1 a gale
 engine.windTurbulence = { strength: 0.8, frequency: 0.6, scale: 1.5 };  // gusts
 ```
+
+Wind acts in proportion to each spring's own stiffness, shared over its chain, so every model leans about as far whatever its spring settings: a wind of length 1 leans the tips of hair roughly 45 degrees. (`engine.world.setSpringForce` is the raw alternative: a plain acceleration like gravity, which carries soft or long springs away.)
 
 `engine.springMaxStep` splits long frames into sub-steps (for stability at low frame rates); see [Performance options](#performance-options) for spring level of detail.
 

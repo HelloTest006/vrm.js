@@ -59,6 +59,7 @@ interface CoreExports {
   vrm_avatar_reset_springs(world: number, avatar: number): void;
   vrm_avatar_set_springs_enabled(world: number, avatar: number, enabled: number): void;
   vrm_world_set_spring_force(world: number, x: number, y: number, z: number): void;
+  vrm_world_set_spring_wind(world: number, x: number, y: number, z: number): void;
   vrm_world_set_spring_max_step(world: number, maxStep: number): void;
   vrm_world_set_merging(world: number, enabled: number): void;
   vrm_world_set_profiling(world: number, enabled: number): void;
@@ -1148,7 +1149,12 @@ export class World {
     this.#exports.vrm_avatar_set_spring_flags(this.#live(), avatar, flags);
   }
 
-  /** A force on every spring joint, like gravity: wind. */
+  /** Wind on every spring joint, relative to what holds each bone: length 1 leans a chain's tip about 45 degrees on any model. */
+  setSpringWind(x: number, y: number, z: number): void {
+    this.#exports.vrm_world_set_spring_wind(this.#live(), x, y, z);
+  }
+
+  /** A raw acceleration on every spring joint, in the units of gravity. Soft or long springs are carried away by it; for wind use `setSpringWind`. */
   setSpringForce(x: number, y: number, z: number): void {
     this.#exports.vrm_world_set_spring_force(this.#live(), x, y, z);
   }

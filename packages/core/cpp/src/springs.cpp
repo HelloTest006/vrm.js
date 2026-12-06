@@ -87,10 +87,9 @@ void closestPoints(V3 p0, V3 p1, V3 q0, V3 q1, float& s, V3& onP, V3& onQ) {
   onQ = q0 + d2 * t;
 }
 
-// The wind at `p`. Without turbulence it is the plain force; with it, sums
+// The wind `f` at `p`. Without turbulence it is `f` itself; with it, sums
 // of travelling sine waves make gusts along the wind and a sideways sway.
-V3 windAt(const SpringWind& w, V3 p) {
-  const V3 f = load(w.force);
+V3 windAt(const SpringWind& w, V3 f, V3 p) {
   const float strength = length(f);
   if (!(w.turbulence > 0) || !(strength > 0)) return f;
   const float t = w.time * w.frequency * 6.2831853f;
@@ -167,6 +166,7 @@ uint32_t SpringSystem::addSpring(uint32_t jointCount, const uint32_t* jointNodes
     const V3 axis = normalize(load(j.childLocal));
     store(axis, j.boneAxis);
     j.active = length(axis) > 0;
+    j.windShare = 1.0f / static_cast<float>(simulated);
     for (uint32_t d = j.node; parents[d] >= 0; d = static_cast<uint32_t>(parents[d])) ++j.depth;
     joints_.push_back(j);
     SpringParams p = params[i];
@@ -287,7 +287,12 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const Sp
   }
   V3 next = current + inertia;
   if (j.center >= 0) next = transformPoint(nodes.world[j.center], next);
-  next = next + worldAxis * (s.stiffness * t) + load(s.gravityDir) * (s.gravityPower * t) + windAt(wind, worldPosition) * t;
+  // Wind pushes each joint in proportion to the forces that hold it (its
+  // stiffness and gravity), split over the chain: bones lean with the wind
+  // instead of being torn away where the model's springs are soft or long.
+  const float hold = std::max(s.stiffness + s.gravityPower, 0.02f) * j.windShare;
+  const V3 push = windAt(wind, load(wind.force), worldPosition) + windAt(wind, load(wind.wind), worldPosition) * hold;
+  next = next + worldAxis * (s.stiffness * t) + load(s.gravityDir) * (s.gravityPower * t) + push * t;
 
   // Keep the bone length.
   next = worldPosition + normalize(next - worldPosition) * boneLength;
@@ -331,6 +336,16 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const Sp
       const Mat4& m = colliderMatrices_[ci];
       const V3 head = position(m);
       const V3 end = c.shape == VRM_COLLIDER_CAPSULE ? transformPoint(m, load(c.tail) - load(c.offset)) : head;
+      // A joint that itself sits inside the collider (a skirt hanging from
+      // hips that the leg capsules reach into) has a bone that starts
+      // inside it: no swing can clear that, and trying flings the bone out
+      // sideways. Such bones collide with their tail only, as VRM specifies.
+      {
+        const V3 axis = end - head;
+        const float lengthSq = dot(axis, axis);
+        const float u = lengthSq > 1e-12f ? std::clamp(dot(worldPosition - head, axis) / lengthSq, 0.0f, 1.0f) : 0.0f;
+        if (length(worldPosition - (head + axis * u)) < c.radius + s.hitRadius) continue;
+      }
       float along;
       V3 onBone, onCollider;
       closestPoints(worldPosition, next, head, end, along, onBone, onCollider);

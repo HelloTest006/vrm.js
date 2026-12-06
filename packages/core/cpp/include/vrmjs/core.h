@@ -532,6 +532,10 @@ VRM_API void vrm_avatar_reset_springs(vrm_world* world, uint32_t avatar);
 VRM_API void vrm_avatar_set_springs_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled);
 // A force applied to every spring joint, like gravity (world units / s): wind.
 VRM_API void vrm_world_set_spring_force(vrm_world* world, float x, float y, float z);
+// Wind on every spring joint, relative to what holds each bone (its
+// stiffness and gravity, shared over its chain): a wind of length 1 across
+// a chain leans its tip about 45 degrees on any model. Turbulence applies.
+VRM_API void vrm_world_set_spring_wind(vrm_world* world, float x, float y, float z);
 // Gusts: the spring force varies in space and time by up to `strength` times
 // its size (0, the default, is a steady force), `frequency` times a second,
 // in cells of 1 / `scale` metres.

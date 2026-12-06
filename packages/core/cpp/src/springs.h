@@ -59,7 +59,11 @@ struct SpringNodes {
 // The external force on every joint. With `turbulence` > 0 it varies around
 // `force` in space and time (gusts), by up to that fraction of its strength.
 struct SpringWind {
-  float force[3] = {0, 0, 0};
+  float force[3] = {0, 0, 0};  // an acceleration on every joint, in the units of gravity
+  // Wind, relative to what holds each bone in place: a wind of length 1
+  // across a chain leans its tip about 45 degrees, however stiff the model's
+  // author made it and however many joints the chain has.
+  float wind[3] = {0, 0, 0};
   float turbulence = 0;
   float frequency = 1;  // gusts per second
   float scale = 1;      // gust cells per metre
@@ -117,6 +121,7 @@ class SpringSystem {
     bool active;                            // false for degenerate (zero-length) bones
     bool stale;                             // a joint above moves it: refresh its world first
     bool virtualTail;                       // no child node: the tail is childLocal in its own space
+    float windShare;                        // 1 / joints in the chain: each takes its share of the wind's lean
     math::Mat4 initialLocal;
     math::Quat initialLocalRotation;
     float childLocal[3];

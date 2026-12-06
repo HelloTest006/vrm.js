@@ -168,6 +168,9 @@ class World {
   uint32_t addAction(uint32_t avatar, uint32_t clip, const uint32_t* expressionMap, uint32_t expressionMapCount);
   void removeAction(uint32_t avatar, uint32_t action);
   float* actions(uint32_t avatar);
+  void setSpringWind(float x, float y, float z) {
+    springWind_.wind[0] = x, springWind_.wind[1] = y, springWind_.wind[2] = z;
+  }
   void setSpringForce(float x, float y, float z) {
     springWind_.force[0] = x, springWind_.force[1] = y, springWind_.force[2] = z;
   }

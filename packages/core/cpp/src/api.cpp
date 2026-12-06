@@ -188,6 +188,10 @@ void vrm_avatar_set_springs_enabled(vrm_world* world, uint32_t avatar, uint32_t 
   world->impl.setSpringsEnabled(avatar, enabled != 0);
 }
 
+void vrm_world_set_spring_wind(vrm_world* world, float x, float y, float z) {
+  if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) world->impl.setSpringWind(x, y, z);
+}
+
 void vrm_world_set_spring_force(vrm_world* world, float x, float y, float z) {
   if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) world->impl.setSpringForce(x, y, z);
 }

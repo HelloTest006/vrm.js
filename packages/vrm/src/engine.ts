@@ -187,7 +187,12 @@ export class Engine {
   camera: Camera = { position: [0, 1.3, 2.5], target: [0, 1.0, 0], fov: 30, near: 0.05, far: 100 };
   /** Clear colour, sRGB 0-1 RGBA. */
   background: [number, number, number, number] = [0.07, 0.08, 0.11, 1];
-  /** A force on every spring joint, in the same units as gravity: wind. */
+  /**
+   * Wind on hair and clothes: the direction it blows in, and its length is
+   * its strength. 0.3 is a breeze, 1 a gale that leans the tips of hair about
+   * 45 degrees. It acts in proportion to each spring's own stiffness, so
+   * every model leans about as far, whatever its spring settings.
+   */
   wind: [number, number, number] = [0, 0, 0];
   /**
    * Makes `wind` gusty: its force on each spring joint varies in space and
@@ -271,7 +276,7 @@ export class Engine {
     this.world.setCamera({ position: c.position, target: c.target, fovY: (c.fov * Math.PI) / 180, near: c.near, far: c.far });
     const [r, g, b, a] = this.background;
     this.world.setClearColor(r, g, b, a);
-    this.world.setSpringForce(this.wind[0], this.wind[1], this.wind[2]);
+    this.world.setSpringWind(this.wind[0], this.wind[1], this.wind[2]);
     this.world.setSpringMaxStep(this.springMaxStep);
     const gusts = this.windTurbulence;
     this.world.setSpringTurbulence(gusts.strength, gusts.frequency, gusts.scale);
