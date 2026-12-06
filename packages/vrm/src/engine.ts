@@ -80,6 +80,16 @@ export interface HemisphereLight {
   intensity: number;
 }
 
+/** Gusty wind: see `engine.windTurbulence`. */
+export interface WindTurbulence {
+  /** How much the wind varies: 0 is steady, 1 swings between none and twice `engine.wind`. */
+  strength: number;
+  /** Gusts per second. */
+  frequency: number;
+  /** Gust cells per metre: higher makes neighbouring strands move less alike. */
+  scale: number;
+}
+
 function lightDesc(l: Light): LightDesc {
   const type = l.type ?? 'directional';
   const target = l.target ?? [0, 0, 0];
@@ -159,6 +169,12 @@ export class Engine {
   /** A force on every spring joint, in the same units as gravity: wind. */
   wind: [number, number, number] = [0, 0, 0];
   /**
+   * Makes `wind` gusty: its force on each spring joint varies in space and
+   * time, so hair and clothes flutter instead of leaning steadily. Off
+   * (strength 0) by default. Read every frame; mutate it freely.
+   */
+  windTurbulence: WindTurbulence = { strength: 0, frequency: 0.5, scale: 1 };
+  /**
    * Longest spring simulation step in seconds. Longer frames are split into
    * equal sub-steps, which keeps springs stable at low frame rates. 0 (the
    * default) steps once per frame, exactly like three-vrm.
@@ -232,6 +248,8 @@ export class Engine {
     this.world.setClearColor(r, g, b, a);
     this.world.setSpringForce(this.wind[0], this.wind[1], this.wind[2]);
     this.world.setSpringMaxStep(this.springMaxStep);
+    const gusts = this.windTurbulence;
+    this.world.setSpringTurbulence(gusts.strength, gusts.frequency, gusts.scale);
     if (this.merging !== this.#merging) {
       this.#merging = this.merging;
       this.world.setMerging(this.merging);

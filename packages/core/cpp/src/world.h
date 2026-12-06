@@ -123,6 +123,10 @@ class World {
   void setExposure(float exposure) { exposure_ = exposure; }
   bool attachAvatar(uint32_t handle, uint32_t parent, uint32_t node, const float* matrix16);
   void detachAvatar(uint32_t handle);
+  void setSpringTurbulence(float strength, float frequency, float scale) {
+    springWind_.turbulence = strength, springWind_.frequency = frequency, springWind_.scale = scale;
+  }
+  void setSpringFlags(uint32_t handle, uint32_t flags);
   bool setShadow(const vrm_shadow_desc& desc);
   const float* shadowMatrix() const { return shadowActive_ ? frameUniformData_.lightViewProj : nullptr; }
   void setAvatarShadow(uint32_t avatar, bool cast, bool receive);
@@ -161,7 +165,9 @@ class World {
   uint32_t addAction(uint32_t avatar, uint32_t clip, const uint32_t* expressionMap, uint32_t expressionMapCount);
   void removeAction(uint32_t avatar, uint32_t action);
   float* actions(uint32_t avatar);
-  void setSpringForce(float x, float y, float z) { springForce_[0] = x, springForce_[1] = y, springForce_[2] = z; }
+  void setSpringForce(float x, float y, float z) {
+    springWind_.force[0] = x, springWind_.force[1] = y, springWind_.force[2] = z;
+  }
   void setSpringMaxStep(float step) { springMaxStep_ = std::isfinite(step) && step > 0 ? step : 0; }
   bool setSpringLod(const vrm_spring_lod_desc& desc);
   // Primitive merging (on by default): an avatar's opaque primitives that
@@ -612,7 +618,7 @@ class World {
 
   float camera_[9] = {0.0f, 1.0f, 3.0f, 0.0f, 1.0f, 0.0f, 0.5236f, 0.1f, 100.0f};
   float clear_[4] = {0.07f, 0.08f, 0.11f, 1.0f};
-  float springForce_[3] = {0, 0, 0};
+  SpringWind springWind_;
   float springMaxStep_ = 0;
   vrm_spring_lod_desc springLod_ = {0, {0.25f, 0.1f, 0.03f}, 1};
   uint32_t frameIndex_ = 0;

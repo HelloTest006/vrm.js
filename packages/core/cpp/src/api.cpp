@@ -101,6 +101,16 @@ uint32_t vrm_avatar_attach(vrm_world* world, uint32_t avatar, uint32_t parent, u
 
 void vrm_avatar_detach(vrm_world* world, uint32_t avatar) { world->impl.detachAvatar(avatar); }
 
+void vrm_world_set_spring_turbulence(vrm_world* world, float strength, float frequency, float scale) {
+  if (std::isfinite(strength) && std::isfinite(frequency) && std::isfinite(scale)) {
+    world->impl.setSpringTurbulence(strength, frequency, scale);
+  }
+}
+
+void vrm_avatar_set_spring_flags(vrm_world* world, uint32_t avatar, uint32_t flags) {
+  world->impl.setSpringFlags(avatar, flags);
+}
+
 void vrm_world_set_ambient(vrm_world* world, const float* color3) {
   if (color3) world->impl.setAmbient(color3);
 }

@@ -1155,6 +1155,11 @@ void World::detachAvatar(uint32_t handle) {
   frameOrderDirty_ = true;
 }
 
+void World::setSpringFlags(uint32_t handle, uint32_t flags) {
+  Avatar* a = avatar(handle);
+  if (a && a->springs) a->springs->setFlags(flags & (VRM_SPRING_TIME_CORRECTED | VRM_SPRING_BONE_COLLISION));
+}
+
 bool World::setAvatarTransform(uint32_t handle, const float* matrix16) {
   Avatar* a = avatar(handle);
   if (!a || !matrix16) return false;
@@ -1844,7 +1849,8 @@ void World::setSpringsEnabled(uint32_t handle, bool enabled) {
 VRMJS_STAGE void World::updateSprings(Avatar& a, float dt, uint32_t frames) {
   const SpringNodes nodes{a.parents.data(), a.trs.data(), a.worldMatrices.data(), &a.transform, a.order.data(),
                           static_cast<uint32_t>(a.parents.size())};
-  a.springs->update(dt, springForce_, springMaxStep_, nodes, frames);
+  springWind_.time = time_;
+  a.springs->update(dt, springWind_, springMaxStep_, nodes, frames);
 }
 
 bool World::setSpringLod(const vrm_spring_lod_desc& desc) {

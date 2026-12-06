@@ -10,6 +10,7 @@ import {
   ColliderShape,
   SPRING_PARAM_FLOATS,
   SpringParam,
+  SpringFlags,
   ExpressionGroup,
   ExpressionOverride,
   HUMAN_BONE_COUNT,
@@ -244,6 +245,31 @@ export interface SpringSettings {
   gravityPower?: number;
   gravityDir?: readonly [number, number, number];
   hitRadius?: number;
+  /**
+   * The furthest a bone may swing from its rest direction, in degrees: keeps
+   * skirts from flipping up and hair from folding back through the head.
+   * 0 (the default, as in three-vrm) is no limit.
+   */
+  maxAngle?: number;
+}
+
+/**
+ * Spring physics beyond what VRM specifies and three-vrm does. Everything is
+ * off by default, so an avatar moves exactly as it does in three-vrm.
+ */
+export interface SpringPhysics {
+  /**
+   * The same motion at every frame rate. (VRM springs are tuned per frame:
+   * without this, hair is stiffer at 30 Hz and floppier at 144 Hz than at
+   * the 60 Hz it was authored for.)
+   */
+  frameRateIndependent: boolean;
+  /**
+   * Whole bones collide with the model's sphere and capsule colliders, not
+   * just their tips: long hair and skirts stop sinking into the body
+   * between joints.
+   */
+  boneCollision: boolean;
 }
 
 /**
@@ -263,6 +289,7 @@ export class VRMSpringBones {
   readonly #avatar: number;
   #enabled = true;
   #lodOverride: SpringLod | null = null;
+  #physics: SpringPhysics = { frameRateIndependent: false, boneCollision: false };
 
   /** @internal */
   constructor(world: World, avatar: number, names: string[], ranges: Array<[number, number]>, params: CoreView) {
@@ -280,7 +307,7 @@ export class VRMSpringBones {
 
   /**
    * Live joint parameters, SPRING_PARAM_FLOATS per joint (hitRadius,
-   * stiffness, gravityPower, dragForce, gravityDir xyz, padding), springs in
+   * stiffness, gravityPower, dragForce, gravityDir xyz, maxAngle in radians), springs in
    * file order. Writable; re-read after loading other models.
    */
   get params(): Float32Array {
@@ -299,8 +326,27 @@ export class VRMSpringBones {
         if (settings.gravityPower !== undefined) view[o + SpringParam.GravityPower] = settings.gravityPower;
         if (settings.dragForce !== undefined) view[o + SpringParam.DragForce] = settings.dragForce;
         if (settings.gravityDir) view.set(settings.gravityDir, o + SpringParam.GravityDir);
+        if (settings.maxAngle !== undefined) view[o + SpringParam.MaxAngle] = (Math.max(settings.maxAngle, 0) * Math.PI) / 180;
       }
     });
+  }
+
+  /**
+   * Physics beyond three-vrm's (see `SpringPhysics`). Assign the options to
+   * change: `vrm.springs.physics = { frameRateIndependent: true }`; the ones
+   * left out keep their value. Combine with `set({ maxAngle })`,
+   * `engine.wind` and `engine.windTurbulence`.
+   */
+  get physics(): Readonly<SpringPhysics> {
+    return this.#physics;
+  }
+
+  set physics(value: Partial<SpringPhysics>) {
+    this.#physics = { ...this.#physics, ...value };
+    this.#world.setSpringFlags(
+      this.#avatar,
+      (this.#physics.frameRateIndependent ? SpringFlags.TimeCorrected : 0) | (this.#physics.boneCollision ? SpringFlags.BoneCollision : 0),
+    );
   }
 
   /** Settles every joint against the next frame's pose. Call after teleporting the avatar. */

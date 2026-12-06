@@ -205,6 +205,20 @@ try {
       removed: window.accessories.length === 0 && vrm.attachments.length === 0 && compare(sun, await image()).count,
     };
 
+    // Enhanced physics with gusty wind, at uneven frame rates: springs stay finite and move.
+    set('#physics', true);
+    set('#wind', true);
+    const physicsOn = vrm.springs.physics.frameRateIndependent && vrm.springs.physics.boneCollision;
+    const restTransforms = vrm.nodeTransforms.slice();
+    for (let i = 0; i < 180; i++) engine.renderFrame(i % 3 === 0 ? 1 / 30 : 1 / 144);
+    let finite = true, swing = 0;
+    vrm.nodeTransforms.forEach((v, i) => {
+      if (!Number.isFinite(v)) finite = false;
+      swing = Math.max(swing, Math.abs(v - restTransforms[i]));
+    });
+    set('#physics', false);
+    set('#wind', false);
+    const physics = { on: physicsOn, finite, swing, joints: vrm.springs.jointCount };
     return {
       width: canvas.width,
       height: canvas.height,
@@ -220,6 +234,7 @@ try {
       secondCopyTextures,
       lights,
       accessory,
+      physics,
       frameMedianMs: samples[150],
       frameP95Ms: samples[284],
       commandWords: engine.world.commandWords,
@@ -260,6 +275,10 @@ try {
       'accessory: the hat attaches to the head, moves with the avatar and comes off',
       report.accessory?.attachedTo && report.accessory.pixels > 200 && report.accessory.movedPixels > 200 &&
         report.accessory.shift > 20 && report.accessory.removed === 0,
+    ],
+    [
+      'enhanced physics with gusty wind stays finite and moves the springs',
+      report.physics?.on && report.physics.finite && (report.physics.joints === 0 || report.physics.swing > 0.01),
     ],
   ];
   for (const [name, ok] of checks) {

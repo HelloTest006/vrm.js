@@ -35,6 +35,7 @@ const lightColor = document.querySelector<HTMLInputElement>('#lightColor')!;
 const skyLevel = document.querySelector<HTMLInputElement>('#sky')!;
 const fillLight = document.querySelector<HTMLInputElement>('#fill')!;
 const exposure = document.querySelector<HTMLInputElement>('#exposure')!;
+const physics = document.querySelector<HTMLInputElement>('#physics')!;
 const hat = document.querySelector<HTMLInputElement>('#hat')!;
 const bonePicker = document.querySelector<HTMLSelectElement>('#bone')!;
 const clearAccessories = document.querySelector<HTMLButtonElement>('#clearAccessories')!;
@@ -132,8 +133,8 @@ let clock = 0;
 
 function idle(dt: number): void {
   // Gusty wind from the avatar's left, in gravity units.
-  const gust = wind.checked ? 0.6 + 0.4 * Math.sin(clock * 1.7) * Math.sin(clock * 0.6) : 0;
-  window.engine!.wind = [gust, 0, gust * 0.3];
+  window.engine!.wind = wind.checked ? [0.45, 0, 0.15] : [0, 0, 0];
+  window.engine!.windTurbulence = { strength: 0.8, frequency: 0.6, scale: 1.5 };
   const vrm = loaded;
   if (!vrm?.humanoid) return;
   const h = vrm.humanoid;
@@ -230,6 +231,14 @@ function removeAccessories(demoOnly: boolean): void {
   window.accessories = accessories.map((a) => a.model);
 }
 
+/** Springs as three-vrm simulates them, or with VRM.js's extras. */
+function applyPhysics(): void {
+  if (!loaded) return;
+  const on = physics.checked;
+  loaded.springs.physics = { frameRateIndependent: on, boneCollision: on };
+  loaded.springs.set({ maxAngle: on ? 100 : 0 });
+}
+
 async function load(engine: Engine, source: VRMSource): Promise<VRM> {
   status.textContent = 'loading…';
   const started = performance.now();
@@ -237,6 +246,7 @@ async function load(engine: Engine, source: VRMSource): Promise<VRM> {
   loaded?.dispose();
   loaded = vrm;
   attachAccessories();
+  applyPhysics();
   action = null;
   vrm.view = viewPicker.value as VRM['view'];
   updateAction(engine);
@@ -259,6 +269,7 @@ try {
   window.engine = engine;
   applyLights(engine);
   for (const control of lightControls) control.addEventListener('input', () => applyLights(engine));
+  physics.addEventListener('change', applyPhysics);
   hat.addEventListener('change', () => {
     // On top of the head, tipped back a little.
     if (hat.checked) addAccessory(engine, partyHat(), { bone: 'head', position: [0, 0.2, -0.02], rotation: [-0.1, 0, 0, 0.995] }, true).catch(showError);

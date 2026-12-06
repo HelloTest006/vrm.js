@@ -1662,6 +1662,85 @@ void testNoCompute() {
   CHECK(c.wellFormed && c.byOp[Op::BeginFeedbackPass] == 0);
 }
 
+// Physics beyond three-vrm's: all opt-in.
+void testSpringPhysics() {
+  float ta[3], tb[3];
+  // Time correction changes nothing at 60 Hz...
+  {
+    SpringRig a(1, 0.5f, 0.4f), b(1, 0.5f, 0.4f);
+    b.world.setSpringFlags(b.avatar, VRM_SPRING_TIME_CORRECTED);
+    a.run(40), b.run(40);
+    a.tail(ta), b.tail(tb);
+    CHECK(distance3(ta, tb) < 1e-4f);
+  }
+  // ...and gives the same swing at 30 Hz and 120 Hz, where plain springs differ.
+  {
+    float apart[2];
+    for (int corrected = 0; corrected < 2; ++corrected) {
+      SpringRig slow(1, 0, 0.1f), fast(1, 0, 0.1f);
+      if (corrected) {
+        slow.world.setSpringFlags(slow.avatar, VRM_SPRING_TIME_CORRECTED);
+        fast.world.setSpringFlags(fast.avatar, VRM_SPRING_TIME_CORRECTED);
+      }
+      slow.run(1, 0), fast.run(1, 0);
+      slow.run(12, 1.0f / 30.0f), fast.run(48, 1.0f / 120.0f);
+      slow.tail(ta), fast.tail(tb);
+      apart[corrected] = distance3(ta, tb);
+    }
+    std::printf("spring frame-rate dependence (30 Hz vs 120 Hz after 0.4 s): %.3f m plain, %.3f m time-corrected\n", apart[0], apart[1]);
+    CHECK(apart[1] < 0.05f && apart[0] > 4 * apart[1]);
+  }
+  // Angle limit: under gravity the bone hangs straight down (90 degrees from
+  // rest); limited to 30 degrees it stops there.
+  {
+    SpringRig rig(3, 0, 1.0f);
+    rig.run(300);
+    rig.tail(ta);
+    CHECK(near(ta[0], 0, 1e-2f) && near(ta[1], 0, 1e-2f));
+    SpringRig limited(3, 0, 1.0f);
+    limited.world.springParams(limited.avatar)[7] = 3.14159265f / 6;
+    limited.run(300);
+    limited.tail(ta);
+    CHECK(near(ta[0], 0.8660254f, 1e-3f) && near(ta[1], 0.5f, 1e-3f));
+  }
+  // Bone collision: a sphere under the middle of the bone, out of the
+  // tail's reach. The tail alone swings past it; the whole bone rests on it.
+  {
+    vrm_spring_collider_desc sphere{};
+    sphere.node = 0;
+    sphere.shape = VRM_COLLIDER_SPHERE;
+    sphere.offset[0] = 0.5f, sphere.offset[1] = 0.6f;
+    sphere.radius = 0.3f;
+    SpringRig plain(3, 0, 1.0f, -1, &sphere), whole(3, 0, 1.0f, -1, &sphere);
+    whole.world.setSpringFlags(whole.avatar, VRM_SPRING_BONE_COLLISION);
+    plain.run(300), whole.run(300);
+    plain.tail(ta), whole.tail(tb);
+    CHECK(near(ta[0], 0, 1e-2f));
+    // Distance from the sphere's centre to the bone (joint at (0, 1, 0)).
+    const float d[2] = {tb[0], tb[1] - 1};
+    const float along = std::clamp(0.5f * d[0] - 0.4f * d[1], 0.0f, 1.0f);
+    const float gap = std::hypot(along * d[0] - 0.5f, along * d[1] + 0.4f);
+    CHECK(tb[0] > 0.5f && gap > 0.29f && gap < 0.35f);
+  }
+  // Gusts: a steady wind settles, a turbulent one keeps moving.
+  {
+    SpringRig steady(0, 0, 0.6f), gusty(0, 0, 0.6f);
+    steady.world.setSpringForce(0, 0, 3), gusty.world.setSpringForce(0, 0, 3);
+    gusty.world.setSpringTurbulence(1, 1, 1);
+    steady.run(600), gusty.run(600);
+    float sa[3], sb[3];
+    steady.tail(sa), gusty.tail(sb);
+    float steadyMoved = 0, gustyMoved = 0;
+    for (int i = 0; i < 60; ++i) {
+      steady.run(1), gusty.run(1);
+      steady.tail(ta), gusty.tail(tb);
+      steadyMoved = std::max(steadyMoved, distance3(ta, sa));
+      gustyMoved = std::max(gustyMoved, distance3(tb, sb));
+    }
+    CHECK(steadyMoved < 1e-3f && gustyMoved > 0.05f);
+  }
+}
+
 // Accessories: an avatar attached to a node of another follows it.
 void testAttachment() {
   vrmjs::World world;
@@ -1755,6 +1834,7 @@ int main() {
   testFirstPerson();
   testShadows();
   testSpringLod();
+  testSpringPhysics();
   testAttachment();
   testLights();
   if (failures == 0) std::printf("test_world: all checks passed\n");

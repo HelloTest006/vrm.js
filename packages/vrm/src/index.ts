@@ -6,6 +6,7 @@ export {
   type DirectionalLight,
   type AmbientLight,
   type HemisphereLight,
+  type WindTurbulence,
   type Shadow,
 } from './engine.ts';
 export {
@@ -19,6 +20,7 @@ export {
   type VRMView,
   type Shader,
   type SpringSettings,
+  type SpringPhysics,
   type AttachOptions,
   type VRMSource,
   type VRMLoadOptions,

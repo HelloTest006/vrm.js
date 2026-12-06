@@ -64,6 +64,50 @@ float collide(const SpringCollider& c, const Mat4& m, V3 p, float radius, V3& di
   return distance;
 }
 
+// Closest points of segments p0-p1 and q0-q1 (Ericson, Real-Time Collision
+// Detection 5.1.9). `s` is the parameter along p.
+void closestPoints(V3 p0, V3 p1, V3 q0, V3 q1, float& s, V3& onP, V3& onQ) {
+  const V3 d1 = p1 - p0, d2 = q1 - q0, r = p0 - q0;
+  const float a = dot(d1, d1), e = dot(d2, d2), f = dot(d2, r);
+  float t = 0;
+  s = 0;
+  if (a > 1e-12f && e > 1e-12f) {
+    const float b = dot(d1, d2), c = dot(d1, r);
+    const float denom = a * e - b * b;
+    if (denom > 1e-12f) s = std::clamp((b * f - c * e) / denom, 0.0f, 1.0f);
+    t = (b * s + f) / e;
+    if (t < 0) t = 0, s = std::clamp(-c / a, 0.0f, 1.0f);
+    else if (t > 1) t = 1, s = std::clamp((b - c) / a, 0.0f, 1.0f);
+  } else if (a > 1e-12f) {
+    s = std::clamp(-dot(d1, r) / a, 0.0f, 1.0f);
+  } else if (e > 1e-12f) {
+    t = std::clamp(f / e, 0.0f, 1.0f);
+  }
+  onP = p0 + d1 * s;
+  onQ = q0 + d2 * t;
+}
+
+// The wind at `p`. Without turbulence it is the plain force; with it, sums
+// of travelling sine waves make gusts along the wind and a sideways sway.
+V3 windAt(const SpringWind& w, V3 p) {
+  const V3 f = load(w.force);
+  const float strength = length(f);
+  if (!(w.turbulence > 0) || !(strength > 0)) return f;
+  const float t = w.time * w.frequency * 6.2831853f;
+  const V3 q = p * w.scale;
+  const float gust = 0.5f * std::sin(q.x + 1.7f * q.z + t) + 0.3f * std::sin(2.3f * q.y - 0.9f * q.x + 1.618f * t + 1.3f) +
+                     0.2f * std::sin(3.1f * q.z + 1.3f * q.y + 2.71f * t + 4.1f);
+  const float sway = std::sin(1.9f * q.x - 1.1f * q.z + 0.83f * t + 2.0f);
+  V3 side = math::cross(f, V3{0, 1, 0});
+  const float sideLength = length(side);
+  side = sideLength > 1e-6f * strength ? side * (strength / sideLength) : V3{strength, 0, 0};
+  return f * (1.0f + w.turbulence * gust) + side * (0.5f * w.turbulence * sway);
+}
+
+// three-vrm's step is tuned per frame at this rate; time correction keeps
+// its motion at every other rate.
+constexpr float kReferenceStep = 1.0f / 60.0f;
+
 }  // namespace
 
 uint32_t SpringSystem::addCollider(const SpringCollider& collider) {
@@ -126,7 +170,7 @@ uint32_t SpringSystem::addSpring(uint32_t jointCount, const uint32_t* jointNodes
     for (uint32_t d = j.node; parents[d] >= 0; d = static_cast<uint32_t>(parents[d])) ++j.depth;
     joints_.push_back(j);
     SpringParams p = params[i];
-    p.pad = 0;
+    p.maxAngle = 0;
     params_.push_back(p);
   }
   prepared_ = false;
@@ -195,7 +239,7 @@ void SpringSystem::resetJoint(Joint& j, const SpringNodes& nodes) {
 }
 
 
-void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const float force[3],
+void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const SpringWind& wind,
                              const SpringNodes& nodes, float frames) {
   refreshChain(j, nodes);
   const int32_t parent = nodes.parents[j.node];
@@ -225,14 +269,46 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const fl
   // give the same velocity change per second. frames == 1 is three-vrm.
   const float keep = 1.0f - s.dragForce;
   const bool exact = frames == 1.0f;
-  const V3 inertia = (current - load(j.prevTail)) * (exact ? keep : std::pow(std::max(keep, 0.0f), frames));
+  V3 inertia;
+  float t;
+  if (flags_ & VRM_SPRING_TIME_CORRECTED) {
+    // The same motion at any step length: the displacement carried over is
+    // rescaled from the previous step's length to this one's (time-corrected
+    // Verlet), drag is applied per reference frame of time, and forces,
+    // being accelerations, grow with the step squared. A step of exactly
+    // the reference length is three-vrm's.
+    const float ratio = dt / kReferenceStep;
+    const float carry = previousStep_ > 0 ? dt / previousStep_ : 1.0f;
+    inertia = (current - load(j.prevTail)) * (carry * std::pow(std::max(keep, 0.0f), ratio));
+    t = dt * ratio;
+  } else {
+    inertia = (current - load(j.prevTail)) * (exact ? keep : std::pow(std::max(keep, 0.0f), frames));
+    t = exact ? dt : dt * frames;
+  }
   V3 next = current + inertia;
   if (j.center >= 0) next = transformPoint(nodes.world[j.center], next);
-  const float t = exact ? dt : dt * frames;
-  next = next + worldAxis * (s.stiffness * t) + load(s.gravityDir) * (s.gravityPower * t) + load(force) * t;
+  next = next + worldAxis * (s.stiffness * t) + load(s.gravityDir) * (s.gravityPower * t) + windAt(wind, worldPosition) * t;
 
   // Keep the bone length.
   next = worldPosition + normalize(next - worldPosition) * boneLength;
+
+  // Angle limit: the bone stays inside a cone around its rest direction.
+  if (s.maxAngle > 0 && s.maxAngle < 3.1415927f) {
+    const V3 dir = normalize(next - worldPosition);
+    const float c = dot(dir, worldAxis);
+    const float limit = std::cos(s.maxAngle);
+    if (c < limit) {
+      V3 side = dir - worldAxis * c;
+      const float sideLength = length(side);
+      if (sideLength > 1e-6f) {
+        side = side * (1.0f / sideLength);
+      } else {
+        // Pointing straight back: any side will do.
+        side = normalize(math::cross(worldAxis, std::fabs(worldAxis.y) < 0.9f ? V3{0, 1, 0} : V3{1, 0, 0}));
+      }
+      next = worldPosition + (worldAxis * limit + side * std::sin(s.maxAngle)) * boneLength;
+    }
+  }
 
   for (uint32_t i = 0; i < j.colliderCount; ++i) {
     const uint32_t c = colliderRefs_[j.colliderStart + i];
@@ -240,6 +316,30 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const fl
     const float distance = collide(colliders_[c], colliderMatrices_[c], next, s.hitRadius, dir);
     if (distance < 0) {
       next = next + dir * -distance;
+      next = worldPosition + normalize(next - worldPosition) * boneLength;
+    }
+  }
+  if (flags_ & VRM_SPRING_BONE_COLLISION) {
+    // The bone as a capsule (joint to tail, the tail's radius) against
+    // spheres and capsules: where it is too close, the tail swings out far
+    // enough to clear the nearest point. Close to the joint the lever is
+    // short, so the correction is capped (and finishes over a few frames).
+    for (uint32_t i = 0; i < j.colliderCount; ++i) {
+      const uint32_t ci = colliderRefs_[j.colliderStart + i];
+      const SpringCollider& c = colliders_[ci];
+      if (c.inside || c.shape == VRM_COLLIDER_PLANE) continue;
+      const Mat4& m = colliderMatrices_[ci];
+      const V3 head = position(m);
+      const V3 end = c.shape == VRM_COLLIDER_CAPSULE ? transformPoint(m, load(c.tail) - load(c.offset)) : head;
+      float along;
+      V3 onBone, onCollider;
+      closestPoints(worldPosition, next, head, end, along, onBone, onCollider);
+      if (along < 0.05f || along >= 1.0f) continue;  // at the joint (cannot move), or the tail (done above)
+      const V3 away = onBone - onCollider;
+      const float distance = length(away);
+      const float depth = c.radius + s.hitRadius - distance;
+      if (depth <= 0 || distance < 1e-6f) continue;
+      next = next + away * (depth / (distance * std::max(along, 0.25f)));
       next = worldPosition + normalize(next - worldPosition) * boneLength;
     }
   }
@@ -255,7 +355,7 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const fl
   refreshWorld(j.node, nodes);
 }
 
-void SpringSystem::update(float dt, const float force[3], float maxStep, const SpringNodes& nodes, uint32_t frames) {
+void SpringSystem::update(float dt, const SpringWind& wind, float maxStep, const SpringNodes& nodes, uint32_t frames) {
   if (joints_.empty()) return;
   const bool reset = needsReset_;
   if (!reset && !(dt > 0)) return;
@@ -278,8 +378,15 @@ void SpringSystem::update(float dt, const float force[3], float maxStep, const S
       if (!j.virtualTail) store(position(nodes.world[j.child]), j.lastChildWorld);
     }
     needsReset_ = false;
+    previousStep_ = 0;
   }
   if (dt > 0) {
+    // Time-corrected springs never take a step longer than the reference
+    // one: a 30 Hz frame is two 60 Hz steps, exactly what 60 Hz simulates.
+    // (Not for level-of-detail steps, which cover several frames to save work.)
+    if ((flags_ & VRM_SPRING_TIME_CORRECTED) && frames == 1 && !(maxStep > 0 && maxStep < kReferenceStep)) {
+      maxStep = kReferenceStep;
+    }
     const uint32_t steps =
         maxStep > 0 ? std::max(1u, static_cast<uint32_t>(std::ceil(dt / maxStep - 1e-4f))) : 1u;
     const float step = dt / static_cast<float>(steps);
@@ -287,8 +394,9 @@ void SpringSystem::update(float dt, const float force[3], float maxStep, const S
     for (uint32_t s = 0; s < steps; ++s) {
       for (uint32_t index : sorted_) {
         Joint& j = joints_[index];
-        if (j.active) stepJoint(j, params_[index], step, force, nodes, stepFrames);
+        if (j.active) stepJoint(j, params_[index], step, wind, nodes, stepFrames);
       }
+      previousStep_ = step;
     }
   }
   for (uint32_t node : downstream_) refreshWorld(node, nodes);

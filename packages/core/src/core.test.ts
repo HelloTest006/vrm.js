@@ -314,6 +314,33 @@ describe('core wasm', () => {
     world.destroy();
   });
 
+  it('takes lights, attachments and spring physics options', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    world.setLights([
+      { type: 'directional', direction: [0, -1, 0], color: [1, 1, 1] },
+      { type: 'point', direction: [0, 0, 0], position: [1, 2, 3], color: [5, 4, 3], distance: 8 },
+    ]);
+    expect(() => world.setLights([])).toThrow(/1 to 4 lights/);
+    expect(() => world.setLights([{ type: 'directional', direction: [0, 0, 0], color: [1, 1, 1] }])).toThrow(/lights/);
+    world.setHemisphere([0.5, 0.6, 1], [0.3, 0.2, 0.1]);
+    world.setExposure(1.5);
+    world.setSpringTurbulence(0.5, 1, 2);
+
+    const body = world.createAvatar(new Int32Array([-1, 0]), new Float32Array([...IDENTITY_TRS, ...IDENTITY_TRS]));
+    const hat = world.createAvatar(new Int32Array([-1]), new Float32Array(IDENTITY_TRS));
+    const offset = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0.1, 0, 1];
+    world.attachAvatar(hat, body, 1, offset);
+    expect(() => world.attachAvatar(hat, body, 2, offset)).toThrow(/attachment/);
+    expect(() => world.attachAvatar(body, hat, 0, offset)).toThrow(/attachment/);
+    world.setSpringFlags(body, 3);
+    world.frame(1 / 60, 10, 10);
+    world.detachAvatar(hat);
+    world.destroyAvatar(body);
+    world.frame(1 / 60, 10, 10);
+    world.destroy();
+  });
+
   it('runs constraints, look-at and animation clips through zero-copy views', async () => {
     const core = await Core.create({ wasm });
     const world = core.createWorld();

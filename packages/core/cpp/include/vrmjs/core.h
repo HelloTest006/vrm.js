@@ -69,8 +69,21 @@ enum {
 };
 
 // Floats per spring joint in the parameter view (vrm_avatar_spring_params):
-// hitRadius, stiffness, gravityPower, dragForce, gravityDir xyz, padding.
+// hitRadius, stiffness, gravityPower, dragForce, gravityDir xyz, maxAngle
+// (radians the bone may turn from its rest direction; 0, the default, is no
+// limit).
 #define VRM_SPRING_PARAM_FLOATS 8
+
+// Spring physics beyond three-vrm's (vrm_avatar_set_spring_flags). All off
+// by default: the default motion is three-vrm's, step for step.
+enum {
+  // The same motion at any frame rate (three-vrm's is tuned per frame, so it
+  // changes with the frame rate); identical to three-vrm at 60 Hz.
+  VRM_SPRING_TIME_CORRECTED = 1,
+  // Whole bones collide with sphere and capsule colliders, not only their
+  // tails: long hair and skirts do not sink into the body between joints.
+  VRM_SPRING_BONE_COLLISION = 2,
+};
 
 enum {
   VRM_LIGHT_DIRECTIONAL = 0,  // three.js DirectionalLight
@@ -493,6 +506,12 @@ VRM_API void vrm_avatar_reset_springs(vrm_world* world, uint32_t avatar);
 VRM_API void vrm_avatar_set_springs_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled);
 // A force applied to every spring joint, like gravity (world units / s): wind.
 VRM_API void vrm_world_set_spring_force(vrm_world* world, float x, float y, float z);
+// Gusts: the spring force varies in space and time by up to `strength` times
+// its size (0, the default, is a steady force), `frequency` times a second,
+// in cells of 1 / `scale` metres.
+VRM_API void vrm_world_set_spring_turbulence(vrm_world* world, float strength, float frequency, float scale);
+// VRM_SPRING_* bits for the avatar's springs.
+VRM_API void vrm_avatar_set_spring_flags(vrm_world* world, uint32_t avatar, uint32_t flags);
 // When > 0, frames longer than `maxStep` seconds are simulated in equal
 // sub-steps no longer than it. 0 (the default) steps once per frame, as
 // three-vrm does.

@@ -7,6 +7,16 @@
 // against the current pose), explicit reset for teleports, zero-copy joint
 // parameters for runtime tuning, an external force (wind) and optional
 // sub-stepping.
+//
+// Opt-in physics beyond three-vrm (all off by default, so the default motion
+// stays identical to three-vrm's):
+// - VRM_SPRING_TIME_CORRECTED: the same motion at any frame rate (three-vrm's
+//   drag and inertia are per frame, so its springs are stiffer at 30 Hz and
+//   floppier at 144 Hz than at 60 Hz).
+// - VRM_SPRING_BONE_COLLISION: the whole bone collides, not only its tail,
+//   so hair and skirts do not sink into the body between joints.
+// - A per-joint angle limit (SpringParams::maxAngle) from the rest direction.
+// - Gusty wind: SpringWind's turbulence varies the force in space and time.
 #pragma once
 
 #include <cstdint>
@@ -23,7 +33,7 @@ struct SpringParams {
   float gravityPower;
   float dragForce;
   float gravityDir[3];
-  float pad;
+  float maxAngle;  // radians from the rest direction; 0: no limit
 };
 static_assert(sizeof(SpringParams) == 32);
 
@@ -44,6 +54,16 @@ struct SpringNodes {
   const math::Mat4* root;   // parent of root nodes (the avatar transform)
   const uint32_t* order;    // parents before children
   uint32_t count;
+};
+
+// The external force on every joint. With `turbulence` > 0 it varies around
+// `force` in space and time (gusts), by up to that fraction of its strength.
+struct SpringWind {
+  float force[3] = {0, 0, 0};
+  float turbulence = 0;
+  float frequency = 1;  // gusts per second
+  float scale = 1;      // gust cells per metre
+  float time = 0;
 };
 
 class SpringSystem {
@@ -74,7 +94,11 @@ class SpringSystem {
   // `frames` > 1 when the step covers several skipped frames (level of
   // detail): drag and forces are scaled so motion per second stays close to
   // the per-frame simulation's.
-  void update(float dt, const float force[3], float maxStep, const SpringNodes& nodes, uint32_t frames = 1);
+  void update(float dt, const SpringWind& wind, float maxStep, const SpringNodes& nodes, uint32_t frames = 1);
+
+  // VRM_SPRING_* bits.
+  void setFlags(uint32_t flags) { flags_ = flags; }
+  uint32_t flags() const { return flags_; }
 
   SpringParams* params() { return params_.empty() ? nullptr : params_.data(); }
   uint32_t jointCount() const { return static_cast<uint32_t>(joints_.size()); }
@@ -104,7 +128,7 @@ class SpringSystem {
 
   void prepare(const SpringNodes& nodes);
   void resetJoint(Joint& joint, const SpringNodes& nodes);
-  void stepJoint(Joint& joint, const SpringParams& params, float dt, const float force[3], const SpringNodes& nodes,
+  void stepJoint(Joint& joint, const SpringParams& params, float dt, const SpringWind& wind, const SpringNodes& nodes,
                  float frames);
   void refreshChain(const Joint& joint, const SpringNodes& nodes);
   void refreshWorld(uint32_t node, const SpringNodes& nodes);
@@ -121,6 +145,8 @@ class SpringSystem {
   uint32_t springCount_ = 0;
   bool prepared_ = false;
   bool needsReset_ = true;
+  uint32_t flags_ = 0;
+  float previousStep_ = 0;  // seconds; 0 after a reset
 };
 
 }  // namespace vrmjs

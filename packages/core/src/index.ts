@@ -38,6 +38,8 @@ interface CoreExports {
   vrm_world_set_exposure(world: number, exposure: number): void;
   vrm_avatar_attach(world: number, avatar: number, parent: number, node: number, matrix: number): number;
   vrm_avatar_detach(world: number, avatar: number): void;
+  vrm_world_set_spring_turbulence(world: number, strength: number, frequency: number, scale: number): void;
+  vrm_avatar_set_spring_flags(world: number, avatar: number, flags: number): void;
   vrm_world_set_shadow(world: number, desc: number): number;
   vrm_world_shadow_matrix(world: number): number;
   vrm_avatar_set_shadow(world: number, avatar: number, cast: number, receive: number): void;
@@ -459,7 +461,9 @@ export type ColliderShape = (typeof ColliderShape)[keyof typeof ColliderShape];
 /** Floats per joint in the spring parameter view. */
 export const SPRING_PARAM_FLOATS = 8;
 /** Offsets within one joint's parameters. */
-export const SpringParam = { HitRadius: 0, Stiffness: 1, GravityPower: 2, DragForce: 3, GravityDir: 4 } as const;
+export const SpringParam = { HitRadius: 0, Stiffness: 1, GravityPower: 2, DragForce: 3, GravityDir: 4, MaxAngle: 7 } as const;
+/** Spring physics beyond three-vrm's (`World.setSpringFlags`); all off by default. */
+export const SpringFlags = { TimeCorrected: 1, BoneCollision: 2 } as const;
 /** Most lights a world takes (`World.setLights`). */
 export const MAX_LIGHTS = 4;
 
@@ -1079,6 +1083,16 @@ export class World {
 
   setSpringsEnabled(avatar: number, enabled: boolean): void {
     this.#exports.vrm_avatar_set_springs_enabled(this.#live(), avatar, enabled ? 1 : 0);
+  }
+
+  /** Gusts: the spring force varies by up to `strength` times its size, `frequency` times a second, in cells of 1 / `scale` metres. */
+  setSpringTurbulence(strength: number, frequency: number, scale: number): void {
+    this.#exports.vrm_world_set_spring_turbulence(this.#live(), strength, frequency, scale);
+  }
+
+  /** `SpringFlags` bits for the avatar's springs. */
+  setSpringFlags(avatar: number, flags: number): void {
+    this.#exports.vrm_avatar_set_spring_flags(this.#live(), avatar, flags);
   }
 
   /** A force on every spring joint, like gravity: wind. */
