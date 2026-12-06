@@ -89,6 +89,8 @@ pnpm smoke           # the viewer in a headless browser (add --backend webgl2)
 pnpm golden          # image comparison against three-vrm (add --backend webgl2)
 ```
 
+To skip building the core, download `vrmjs_core.wasm` from the [latest release](https://github.com/HelloTest006/vrm.js/releases/latest) into `packages/core/dist/`.
+
 The core is built with the [Emscripten SDK](https://emscripten.org), found through the `EMSDK` environment variable or in `.toolchain/emsdk`:
 
 ```sh
@@ -97,3 +99,7 @@ git clone https://github.com/emscripten-core/emsdk .toolchain/emsdk
 ```
 
 After editing a `.wgsl` file or `protocol/commands.json`, run `pnpm gen` before building.
+
+## License
+
+[MIT](LICENSE)

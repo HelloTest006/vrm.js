@@ -10,10 +10,11 @@
 The packages are not on npm yet. Until they are, work inside this repository (it is a pnpm workspace) or add it to yours:
 
 ```sh
-git clone <this repository> vrm.js
+git clone https://github.com/HelloTest006/vrm.js
 cd vrm.js
 pnpm install
-pnpm build:core      # builds packages/core/dist/vrmjs_core.wasm (needs the Emscripten SDK, see the README)
+pnpm build:core      # builds packages/core/dist/vrmjs_core.wasm (needs the Emscripten SDK, see the README);
+                     # or download vrmjs_core.wasm from the latest GitHub release into packages/core/dist/
 pnpm bench:fetch     # optional: sample models into bench/public/models
 pnpm dev             # serves the examples
 ```
