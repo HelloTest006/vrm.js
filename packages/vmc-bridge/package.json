@@ -3,13 +3,23 @@
   "version": "0.1.0",
   "description": "Passes VMC protocol packets (UDP) on to web pages (WebSocket), for VRM.js",
   "license": "MIT",
-  "private": true,
   "type": "module",
   "bin": {
-    "vmc-bridge": "./bridge.mjs"
+    "vmc-bridge": "bridge.mjs"
   },
   "files": [
-    "bridge.mjs"
+    "bridge.mjs",
+    "bridge.c"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "vmc",
+    "vrm",
+    "osc",
+    "websocket",
+    "vtuber"
   ],
   "engines": {
     "node": ">=18"
