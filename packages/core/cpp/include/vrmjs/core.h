@@ -446,6 +446,16 @@ VRM_API void vrm_avatar_destroy(vrm_world* world, uint32_t avatar);
 // Places the whole avatar in the world (column-major 4x4). It must be affine
 // (bottom row 0 0 0 1), as any translation, rotation and scale is.
 VRM_API void vrm_avatar_set_transform(vrm_world* world, uint32_t avatar, const float* matrix16);
+// Attaches an avatar to a node of another (an accessory on a bone): from now
+// on its transform is the node's world matrix times `matrix16` (column-major,
+// affine), following the parent's final pose of each frame, spring bones
+// included. The attached avatar keeps its own nodes, springs and materials.
+// Returns 0 on invalid input (unknown avatar or node, or a cycle).
+VRM_API uint32_t vrm_avatar_attach(vrm_world* world, uint32_t avatar, uint32_t parent, uint32_t node,
+                                  const float* matrix16);
+// Detaches it again; it stays where it was last. Destroying a parent
+// detaches what is attached to it.
+VRM_API void vrm_avatar_detach(vrm_world* world, uint32_t avatar);
 // The avatar's local node transforms, 10 floats per node (see vrm_avatar_create).
 VRM_API float* vrm_avatar_node_trs(vrm_world* world, uint32_t avatar);
 // `inverseBind` holds 16 floats per joint, or is null for identity matrices.

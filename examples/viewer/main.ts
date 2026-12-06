@@ -1,4 +1,5 @@
-import { Engine, VRM, VRMAnimation, type Light, type VRMAnimationAction, type VRMSource } from '@vrmjs/vrm';
+import { Engine, VRM, VRMAnimation, type AttachOptions, type Light, type VRMAnimationAction, type VRMSource } from '@vrmjs/vrm';
+import { partyHat } from './accessory.ts';
 
 declare global {
   interface Window {
@@ -8,6 +9,8 @@ declare global {
     viewerError?: string;
     /** Loads a model; resolves once it is in the world. */
     loadModel?: (source: VRMSource) => Promise<VRM>;
+    /** Accessories on the current model. */
+    accessories?: readonly VRM[];
   }
 }
 
@@ -32,6 +35,9 @@ const lightColor = document.querySelector<HTMLInputElement>('#lightColor')!;
 const skyLevel = document.querySelector<HTMLInputElement>('#sky')!;
 const fillLight = document.querySelector<HTMLInputElement>('#fill')!;
 const exposure = document.querySelector<HTMLInputElement>('#exposure')!;
+const hat = document.querySelector<HTMLInputElement>('#hat')!;
+const bonePicker = document.querySelector<HTMLSelectElement>('#bone')!;
+const clearAccessories = document.querySelector<HTMLButtonElement>('#clearAccessories')!;
 const lightControls = [lightType, lightAngle, lightHeight, lightDistance, lightIntensity, lightColor, ambientLevel, skyLevel, fillLight, exposure, shadows];
 
 /** '#rrggbb' (sRGB) to linear RGB, which is what lights take. */
@@ -193,12 +199,44 @@ function updateAction(engine: Engine): void {
 // ---- Loading ----
 let loaded: VRM | null = null;
 
+// ---- Accessories: models attached to a bone of the avatar ----
+const accessories: Array<{ model: VRM; options: AttachOptions; demo: boolean }> = [];
+
+async function addAccessory(engine: Engine, source: VRMSource, options: AttachOptions, demo = false): Promise<void> {
+  const model = await VRM.load(source, { engine });
+  accessories.push({ model, options, demo });
+  attachAccessories();
+}
+
+/** Puts every accessory on the current model (again, after another model was loaded). */
+function attachAccessories(): void {
+  if (!loaded) return;
+  for (const { model, options } of accessories) {
+    try {
+      loaded.attach(model, options);
+    } catch (error) {
+      console.warn(String(error));  // e.g. a model without that bone
+    }
+  }
+  window.accessories = accessories.map((a) => a.model);
+}
+
+function removeAccessories(demoOnly: boolean): void {
+  for (let i = accessories.length - 1; i >= 0; i--) {
+    if (demoOnly && !accessories[i]!.demo) continue;
+    accessories[i]!.model.dispose();
+    accessories.splice(i, 1);
+  }
+  window.accessories = accessories.map((a) => a.model);
+}
+
 async function load(engine: Engine, source: VRMSource): Promise<VRM> {
   status.textContent = 'loading…';
   const started = performance.now();
   const vrm = await VRM.load(source, { engine });
   loaded?.dispose();
   loaded = vrm;
+  attachAccessories();
   action = null;
   vrm.view = viewPicker.value as VRM['view'];
   updateAction(engine);
@@ -221,6 +259,15 @@ try {
   window.engine = engine;
   applyLights(engine);
   for (const control of lightControls) control.addEventListener('input', () => applyLights(engine));
+  hat.addEventListener('change', () => {
+    // On top of the head, tipped back a little.
+    if (hat.checked) addAccessory(engine, partyHat(), { bone: 'head', position: [0, 0.2, -0.02], rotation: [-0.1, 0, 0, 0.995] }, true).catch(showError);
+    else removeAccessories(true);
+  });
+  clearAccessories.addEventListener('click', () => {
+    removeAccessories(false);
+    hat.checked = false;
+  });
   engine.onFrame = idle;
   applyOrbit(engine);
   installOrbitControls(engine);
@@ -248,6 +295,9 @@ try {
     if (file?.name.toLowerCase().endsWith('.vrma')) {
       playAnimation.checked = true;
       setAnimation(engine, file).catch(showError);
+    } else if (file?.name.toLowerCase().endsWith('.glb')) {
+      // A plain glTF model is an accessory: it goes on the chosen bone.
+      addAccessory(engine, file, { bone: bonePicker.value as NonNullable<AttachOptions['bone']> }).catch(showError);
     } else if (file) {
       load(engine, file).catch(showError);
     }

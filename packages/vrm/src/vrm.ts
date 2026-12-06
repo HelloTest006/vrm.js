@@ -472,6 +472,70 @@ export class VRMConstraints {
 /** Which meshes an avatar draws, by their VRM first-person annotations. */
 export type VRMView = 'all' | 'firstPerson' | 'thirdPerson';
 
+/** Where an accessory sits on the avatar it is attached to (see `VRM.attach`). */
+export interface AttachOptions {
+  /** The humanoid bone to follow, such as 'head' or 'rightHand'. */
+  bone?: HumanBoneName;
+  /** Or any node of the avatar, by index or name (for avatars without a humanoid, or non-humanoid bones). */
+  node?: number | string;
+  /** Offset from the bone in metres. Default none: the accessory's origin sits on the bone. */
+  position?: readonly [number, number, number];
+  /** Extra rotation of the accessory: a quaternion (x, y, z, w). Default none. */
+  rotation?: readonly [number, number, number, number];
+  /** Size relative to the avatar: one number, or one per axis. Default 1. */
+  scale?: number | readonly [number, number, number];
+  /**
+   * The axes `position` and `rotation` are given in. 'avatar' (the default):
+   * the avatar's own axes in its rest pose (x to its left, y up, z forward,
+   * in metres), so `position: [0, 0.2, 0]` is 20 cm above the bone on every
+   * model and the accessory stands upright as it was modelled. 'bone': the
+   * bone node's local axes, which differ from model to model.
+   */
+  space?: 'avatar' | 'bone';
+}
+
+/** a x b for column-major affine 4x4 matrices. */
+function multiplyAffine(a: readonly number[], b: readonly number[]): number[] {
+  const out = new Array<number>(16).fill(0);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 3; r++) {
+      out[c * 4 + r] = a[r]! * b[c * 4]! + a[4 + r]! * b[c * 4 + 1]! + a[8 + r]! * b[c * 4 + 2]! + (c === 3 ? a[12 + r]! : 0);
+    }
+  }
+  out[15] = 1;
+  return out;
+}
+
+/** The inverse of a column-major affine 4x4 matrix, or null when it has none. */
+function invertAffine(m: readonly number[]): number[] | null {
+  const [a, b, c, d, e, f, g, h, i] = [m[0]!, m[1]!, m[2]!, m[4]!, m[5]!, m[6]!, m[8]!, m[9]!, m[10]!];
+  const det = a * (e * i - f * h) - d * (b * i - c * h) + g * (b * f - c * e);
+  if (!(Math.abs(det) > 1e-20)) return null;
+  const s = 1 / det;
+  const r = [
+    (e * i - f * h) * s, (c * h - b * i) * s, (b * f - c * e) * s,
+    (f * g - d * i) * s, (a * i - c * g) * s, (c * d - a * f) * s,
+    (d * h - e * g) * s, (b * g - a * h) * s, (a * e - b * d) * s,
+  ];
+  const [x, y, z] = [m[12]!, m[13]!, m[14]!];
+  return [
+    r[0]!, r[1]!, r[2]!, 0, r[3]!, r[4]!, r[5]!, 0, r[6]!, r[7]!, r[8]!, 0,
+    -(r[0]! * x + r[3]! * y + r[6]! * z), -(r[1]! * x + r[4]! * y + r[7]! * z), -(r[2]! * x + r[5]! * y + r[8]! * z), 1,
+  ];
+}
+
+/** A column-major 4x4 matrix from a translation, a quaternion and a scale. */
+function composeMatrix(p: readonly number[], q: readonly number[], s: readonly number[]): number[] {
+  const length = Math.hypot(q[0]!, q[1]!, q[2]!, q[3]!) || 1;
+  const [x, y, z, w] = [q[0]! / length, q[1]! / length, q[2]! / length, q[3]! / length];
+  const [sx, sy, sz] = [s[0]!, s[1]!, s[2]!];
+  return [
+    (1 - 2 * (y * y + z * z)) * sx, 2 * (x * y + z * w) * sx, 2 * (x * z - y * w) * sx, 0,
+    2 * (x * y - z * w) * sy, (1 - 2 * (x * x + z * z)) * sy, 2 * (y * z + x * w) * sy, 0,
+    2 * (x * z + y * w) * sz, 2 * (y * z - x * w) * sz, (1 - 2 * (x * x + y * y)) * sz, 0,
+    p[0]!, p[1]!, p[2]!, 1,
+  ];
+}
 const VIEW: Record<VRMView, View> = { all: View.All, firstPerson: View.FirstPerson, thirdPerson: View.ThirdPerson };
 
 export class VRM {
@@ -508,6 +572,11 @@ export class VRM {
   #castShadow = true;
   #receiveShadow = true;
   #disposed = false;
+  #attachedTo: VRM | null = null;
+  readonly #attachments = new Set<VRM>();
+  /** The rest pose: each node's parent and local transform (10 floats) as loaded. */
+  readonly #restParents: readonly number[];
+  readonly #restTrs: ReadonlyArray<ArrayLike<number>>;
 
   private constructor(engine: Engine, model: ModelData, uploaded: Uploaded) {
     this.engine = engine;
@@ -518,6 +587,8 @@ export class VRM {
     this.metaV0 = model.vrm?.metaV0 ?? null;
     this.specVersion = model.vrm?.specVersion ?? null;
     this.nodeNames = model.nodes.map((n) => n.name);
+    this.#restParents = model.nodes.map((n) => n.parent);
+    this.#restTrs = model.nodes.map((n) => Array.from(n.trs));
     this.warnings = model.warnings;
     const { world } = engine;
     const memory = engine.core.memory;
@@ -595,6 +666,90 @@ export class VRM {
   }
 
   /**
+   * Attaches an accessory to this avatar: a hat on the head, glasses, a
+   * sword in the hand, wings on the chest. The accessory is any model loaded
+   * with `VRM.load` into the same engine (a plain .glb is fine); from now on
+   * it follows the given bone through animation, look-at and spring bones,
+   * placed by the offset in `options`. Its own spring bones, materials,
+   * expressions and shadows keep working, and it can carry accessories of
+   * its own.
+   *
+   *   const hat = await VRM.load('hat.glb', { engine });
+   *   avatar.attach(hat, { bone: 'head', position: [0, 0.12, 0] });
+   *
+   * Attaching again moves it. An accessory hangs on one avatar at a time.
+   */
+  attach(accessory: VRM, options: AttachOptions): void {
+    if (accessory.engine !== this.engine) throw new Error('VRM.js: the accessory was loaded into another engine');
+    if (this.#disposed || accessory.#disposed) throw new Error('VRM.js: attach on a disposed model');
+    let node: number;
+    if (options.bone !== undefined) {
+      const bone = this.humanoid?.getBoneNode(options.bone);
+      if (bone === undefined) throw new Error(`VRM.js: this avatar has no "${options.bone}" bone`);
+      node = bone;
+    } else if (typeof options.node === 'string') {
+      node = this.nodeNames.indexOf(options.node);
+      if (node < 0) throw new Error(`VRM.js: no node named "${options.node}"`);
+    } else if (options.node !== undefined) {
+      node = options.node;
+    } else {
+      throw new Error('VRM.js: attach needs a bone or a node');
+    }
+    if (!Number.isInteger(node) || node < 0 || node >= this.nodeNames.length) throw new Error(`VRM.js: no node ${node}`);
+    const scale = options.scale ?? 1;
+    let matrix = composeMatrix(options.position ?? [0, 0, 0], options.rotation ?? [0, 0, 0, 1], typeof scale === 'number' ? [scale, scale, scale] : scale);
+    if ((options.space ?? 'avatar') === 'avatar') {
+      // In the rest pose the accessory should sit at the bone's place with
+      // the avatar's axes: undo the bone's own rest orientation and scale.
+      const rest = this.#restMatrix(node);
+      const inverse = invertAffine(rest);
+      if (inverse) {
+        const atBone = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, rest[12]!, rest[13]!, rest[14]!, 1];
+        matrix = multiplyAffine(inverse, multiplyAffine(atBone, matrix));
+      }
+    }
+    try {
+      this.engine.world.attachAvatar(accessory.handle, this.handle, node, matrix);
+    } catch {
+      throw new Error('VRM.js: cannot attach (an unknown node, or the avatar is itself attached to this accessory)');
+    }
+    const previous = accessory.#attachedTo;
+    if (previous) previous.#attachments.delete(accessory);
+    accessory.#attachedTo = this;
+    this.#attachments.add(accessory);
+    // Its springs settle in the new place instead of whipping across the scene.
+    accessory.springs.reset();
+  }
+
+  /** A node's matrix in the avatar's space, in the rest pose. */
+  #restMatrix(node: number): number[] {
+    let matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    for (let n = node; n >= 0; n = this.#restParents[n]!) {
+      const t = this.#restTrs[n]!;
+      matrix = multiplyAffine(composeMatrix([t[0]!, t[1]!, t[2]!], [t[3]!, t[4]!, t[5]!, t[6]!], [t[7]!, t[8]!, t[9]!]), matrix);
+    }
+    return matrix;
+  }
+
+  /** Takes an accessory off. It stays in the world where it was; move it with `setTransform` or `dispose` it. */
+  detach(accessory: VRM): void {
+    if (accessory.#attachedTo !== this) return;
+    if (!accessory.#disposed) this.engine.world.detachAvatar(accessory.handle);
+    accessory.#attachedTo = null;
+    this.#attachments.delete(accessory);
+  }
+
+  /** The accessories attached to this avatar. */
+  get attachments(): readonly VRM[] {
+    return [...this.#attachments];
+  }
+
+  /** The avatar this model is attached to, or null. */
+  get attachedTo(): VRM | null {
+    return this.#attachedTo;
+  }
+
+  /**
    * Plays an animation (see `VRMAnimation.load`) on this avatar. Actions blend
    * over the pose, expression weights and look-at the application sets, so
    * the humanoid and expression APIs keep working underneath.
@@ -654,6 +809,10 @@ export class VRM {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    // Accessories outlive the avatar (dispose them yourself); they stay where they were.
+    this.#attachedTo?.detach(this);
+    for (const accessory of this.#attachments) accessory.#attachedTo = null;
+    this.#attachments.clear();
     const { world } = this.engine;
     const r = this.#resources;
     world.destroyAvatar(r.avatar);
@@ -663,7 +822,7 @@ export class VRM {
     for (const key of r.textures) cache.release(key);
   }
 
-  /** Places the avatar in the world with a column-major 4x4 matrix. */
+  /** Places the avatar in the world with a column-major 4x4 matrix. (An attached accessory follows its bone instead.) */
   setTransform(matrix: ArrayLike<number>): void {
     if (matrix.length !== 16) throw new Error('VRM.js: setTransform needs 16 numbers');
     this.engine.world.setAvatarTransform(this.handle, matrix);

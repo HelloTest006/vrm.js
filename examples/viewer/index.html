@@ -52,9 +52,22 @@
         <label>exposure <input type="range" id="exposure" min="20" max="200" value="100" aria-label="Exposure" /></label>
         <label><input type="checkbox" id="shadows" checked /> shadows</label>
       </div>
+      <div class="row">
+        <label><input type="checkbox" id="hat" /> party hat</label>
+        <label>drop a .glb onto
+          <select id="bone" aria-label="Bone for dropped accessories">
+            <option value="head">head</option>
+            <option value="chest">chest</option>
+            <option value="hips">hips</option>
+            <option value="leftHand">left hand</option>
+            <option value="rightHand">right hand</option>
+          </select>
+        </label>
+        <button id="clearAccessories" type="button">remove accessories</button>
+      </div>
       <div id="status">loading…</div>
     </div>
-    <div id="drop">Drop a .vrm or .vrma file</div>
+    <div id="drop">Drop a .vrm, a .vrma animation, or a .glb accessory</div>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

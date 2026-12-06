@@ -19,6 +19,7 @@ export {
   type VRMView,
   type Shader,
   type SpringSettings,
+  type AttachOptions,
   type VRMSource,
   type VRMLoadOptions,
 } from './vrm.ts';

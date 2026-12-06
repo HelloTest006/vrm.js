@@ -36,6 +36,8 @@ interface CoreExports {
   vrm_world_set_lights(world: number, count: number, lights: number): number;
   vrm_world_set_hemisphere(world: number, sky: number, ground: number): void;
   vrm_world_set_exposure(world: number, exposure: number): void;
+  vrm_avatar_attach(world: number, avatar: number, parent: number, node: number, matrix: number): number;
+  vrm_avatar_detach(world: number, avatar: number): void;
   vrm_world_set_shadow(world: number, desc: number): number;
   vrm_world_shadow_matrix(world: number): number;
   vrm_avatar_set_shadow(world: number, avatar: number, cast: number, receive: number): void;
@@ -831,6 +833,22 @@ export class World {
     const f = new Float32Array(this.core.memory.buffer, this.#params, 16);
     for (let i = 0; i < 16; i++) f[i] = matrix[i]!;
     this.#exports.vrm_avatar_set_transform(this.#live(), avatar, this.#params);
+  }
+
+  /**
+   * Attaches an avatar to a node of another: its transform becomes the
+   * node's world matrix times `matrix` (column-major 4x4), every frame,
+   * after the parent's animation and spring bones.
+   */
+  attachAvatar(avatar: number, parent: number, node: number, matrix: ArrayLike<number>): void {
+    const f = new Float32Array(this.core.memory.buffer, this.#params, 16);
+    for (let i = 0; i < 16; i++) f[i] = matrix[i]!;
+    this.#check(this.#exports.vrm_avatar_attach(this.#live(), avatar, parent, node, this.#params), 'attachment');
+  }
+
+  /** Detaches an attached avatar; it stays where it was last. */
+  detachAvatar(avatar: number): void {
+    this.#exports.vrm_avatar_detach(this.#live(), avatar);
   }
 
   addSkin(avatar: number, jointNodes: Uint32Array, inverseBind: Float32Array | null): number {

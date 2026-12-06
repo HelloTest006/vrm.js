@@ -1061,10 +1061,12 @@ uint32_t World::createAvatar(uint32_t nodeCount, const int32_t* parents, const f
     freeAvatars_.pop_back();
     created->lodPhase = handle;
     avatars_[handle - 1] = std::move(created);
+    frameOrderDirty_ = true;
     return handle;
   }
   created->lodPhase = static_cast<uint32_t>(avatars_.size() + 1);
   avatars_.push_back(std::move(created));
+  frameOrderDirty_ = true;
   return static_cast<uint32_t>(avatars_.size());
 }
 
@@ -1119,8 +1121,38 @@ void World::destroyAvatar(uint32_t handle) {
   for (Primitive& prim : a->primitives) releasePrimitive(prim);
   outputVertices_.release(a->vertexBlock);
   for (Skin& skin : a->skins) paletteSlots_.release(skin.palette);
+  // What hangs on it stays where it is.
+  for (const auto& other : avatars_) {
+    if (other && other->parent == handle) other->parent = 0;
+  }
   avatars_[handle - 1].reset();
   freeAvatars_.push_back(handle);
+  frameOrderDirty_ = true;
+}
+
+bool World::attachAvatar(uint32_t handle, uint32_t parent, uint32_t node, const float* matrix16) {
+  Avatar* a = avatar(handle);
+  const Avatar* p = avatar(parent);
+  if (!a || !p || node >= p->parents.size()) return false;
+  for (int i = 0; i < 16; ++i) {
+    if (!std::isfinite(matrix16[i])) return false;
+  }
+  // No cycles: the parent must not hang (however indirectly) on this avatar.
+  for (uint32_t up = parent; up != 0; up = avatars_[up - 1]->parent) {
+    if (up == handle) return false;
+  }
+  a->parent = parent;
+  a->parentNode = node;
+  std::memcpy(a->attachLocal.m, matrix16, sizeof(math::Mat4));
+  frameOrderDirty_ = true;
+  return true;
+}
+
+void World::detachAvatar(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  if (!a || a->parent == 0) return;
+  a->parent = 0;
+  frameOrderDirty_ = true;
 }
 
 bool World::setAvatarTransform(uint32_t handle, const float* matrix16) {
@@ -2627,8 +2659,27 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   activeTargets_.clear();
   accumToClear_.clear();
   entryTotal_ = 0;
-  for (const auto& a : avatars_) {
-    if (!a) continue;
+  if (frameOrderDirty_) {
+    // Free avatars first, then whatever hangs on something already listed.
+    frameOrder_.clear();
+    std::vector<uint8_t> listed(avatars_.size(), 0);
+    for (bool added = true; added;) {
+      added = false;
+      for (uint32_t i = 0; i < avatars_.size(); ++i) {
+        const Avatar* a = avatars_[i].get();
+        if (!a || listed[i] || (a->parent != 0 && !listed[a->parent - 1])) continue;
+        listed[i] = 1, added = true;
+        frameOrder_.push_back(i);
+      }
+    }
+    frameOrderDirty_ = false;
+  }
+  for (const uint32_t slot : frameOrder_) {
+    Avatar* a = avatars_[slot].get();
+    if (a->parent != 0) {
+      const Avatar& parent = *avatars_[a->parent - 1];
+      math::mulAffine(parent.worldMatrices[a->parentNode].m, a->attachLocal.m, a->transform.m);
+    }
     const float* pose = animate(*a, dt);
     if (a->humanoid && a->humanoid->enabled) applyHumanoid(*a, pose);
     if (a->lookAt && a->lookAt->enabled) applyLookAt(*a);

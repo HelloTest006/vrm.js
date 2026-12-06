@@ -95,6 +95,12 @@ void vrm_world_set_exposure(vrm_world* world, float exposure) {
   if (std::isfinite(exposure) && exposure >= 0) world->impl.setExposure(exposure);
 }
 
+uint32_t vrm_avatar_attach(vrm_world* world, uint32_t avatar, uint32_t parent, uint32_t node, const float* matrix16) {
+  return matrix16 && world->impl.attachAvatar(avatar, parent, node, matrix16) ? 1 : 0;
+}
+
+void vrm_avatar_detach(vrm_world* world, uint32_t avatar) { world->impl.detachAvatar(avatar); }
+
 void vrm_world_set_ambient(vrm_world* world, const float* color3) {
   if (color3) world->impl.setAmbient(color3);
 }

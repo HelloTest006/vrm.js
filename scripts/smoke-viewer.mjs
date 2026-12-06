@@ -183,6 +183,28 @@ try {
       restored: compare(sun, await image()).count,
     };
 
+    // Accessories: the party hat goes on the head and moves with the avatar.
+    set('#hat', true);
+    const hatDeadline = performance.now() + 10_000;
+    while (!window.accessories?.length && performance.now() < hatDeadline) await new Promise((r) => setTimeout(r, 50));
+    const hat = window.accessories?.[0];
+    const withHat = await image();
+    vrm.setPosition(0.3, 0, 0);
+    const movedWithHat = await image();
+    const attachedTo = hat?.attachedTo === vrm && vrm.attachments.length === 1;
+    set('#hat', false);
+    const movedWithout = await image();
+    vrm.setPosition(0, 0, 0);
+    const hatAtRest = compare(sun, withHat);
+    const hatMoved = compare(movedWithout, movedWithHat);
+    const accessory = {
+      attachedTo,
+      pixels: hatAtRest.count,
+      movedPixels: hatMoved.count,
+      shift: hatMoved.x - hatAtRest.x,
+      removed: window.accessories.length === 0 && vrm.attachments.length === 0 && compare(sun, await image()).count,
+    };
+
     return {
       width: canvas.width,
       height: canvas.height,
@@ -197,6 +219,7 @@ try {
       mergeDiffPixels,
       secondCopyTextures,
       lights,
+      accessory,
       frameMedianMs: samples[150],
       frameP95Ms: samples[284],
       commandWords: engine.world.commandWords,
@@ -232,6 +255,11 @@ try {
     [
       'lights: a lamp, moving it and fill + sky light each change the image; the sun restores it',
       report.lights?.lamp > total * 0.005 && report.lights?.moved > total * 0.005 && report.lights?.filled > total * 0.005 && report.lights?.restored === 0,
+    ],
+    [
+      'accessory: the hat attaches to the head, moves with the avatar and comes off',
+      report.accessory?.attachedTo && report.accessory.pixels > 200 && report.accessory.movedPixels > 200 &&
+        report.accessory.shift > 20 && report.accessory.removed === 0,
     ],
   ];
   for (const [name, ok] of checks) {

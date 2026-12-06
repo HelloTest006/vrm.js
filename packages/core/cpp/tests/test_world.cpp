@@ -1662,6 +1662,57 @@ void testNoCompute() {
   CHECK(c.wellFormed && c.byOp[Op::BeginFeedbackPass] == 0);
 }
 
+// Accessories: an avatar attached to a node of another follows it.
+void testAttachment() {
+  vrmjs::World world;
+  const int32_t one[1] = {-1};
+  const float rest1[10] = {0, 0, 0, 0, 0, 0, 1, 1, 1, 1};
+  // The accessory is created first, so it has to be updated out of handle order.
+  const uint32_t hat = world.createAvatar(1, one, rest1);
+  const int32_t parents[2] = {-1, 0};
+  const float trs[20] = {
+      0, 0, 0, 0, 0, 0, 1, 1, 1, 1,  //
+      0, 1, 0, 0, 0, 0, 1, 1, 1, 1,  //
+  };
+  const uint32_t body = world.createAvatar(2, parents, trs);
+  float offset[16] = {};
+  offset[0] = offset[5] = offset[10] = offset[15] = 1;
+  offset[13] = 0.5f;
+  CHECK(!world.attachAvatar(hat, body, 2, offset));   // no such node
+  CHECK(!world.attachAvatar(hat, hat, 0, offset));    // itself
+  CHECK(!world.attachAvatar(hat, 99, 0, offset));
+  CHECK(world.attachAvatar(hat, body, 1, offset));
+  CHECK(!world.attachAvatar(body, hat, 0, offset));   // a cycle
+
+  world.frame(0, 64, 64);
+  CHECK(near(world.nodeWorld(hat, 0).m[13], 1.5f));
+  // It follows the avatar's transform and the node's pose within the same frame.
+  float moved[16] = {};
+  moved[0] = moved[5] = moved[10] = moved[15] = 1;
+  moved[12] = 3;
+  world.setAvatarTransform(body, moved);
+  world.nodeTrs(body)[10 + 2] = 2;
+  world.frame(1.0f / 60, 64, 64);
+  const float* m = world.nodeWorld(hat, 0).m;
+  CHECK(near(m[12], 3) && near(m[13], 1.5f) && near(m[14], 2));
+
+  // A third avatar on the accessory follows both.
+  const uint32_t feather = world.createAvatar(1, one, rest1);
+  CHECK(world.attachAvatar(feather, hat, 0, offset));
+  world.frame(1.0f / 60, 64, 64);
+  CHECK(near(world.nodeWorld(feather, 0).m[13], 2.0f) && near(world.nodeWorld(feather, 0).m[12], 3));
+
+  // Detached, it stays where it was.
+  world.detachAvatar(feather);
+  world.setAvatarTransform(body, offset);
+  world.frame(1.0f / 60, 64, 64);
+  CHECK(near(world.nodeWorld(feather, 0).m[12], 3) && near(world.nodeWorld(hat, 0).m[12], 0));
+  // So does what hung on a destroyed avatar.
+  world.destroyAvatar(body);
+  world.frame(1.0f / 60, 64, 64);
+  CHECK(near(world.nodeWorld(hat, 0).m[13], 2.0f) && near(world.nodeWorld(hat, 0).m[14], 2));
+}
+
 void testLights() {
   vrmjs::World world;
   vrm_light_desc lights[5] = {};
@@ -1704,6 +1755,7 @@ int main() {
   testFirstPerson();
   testShadows();
   testSpringLod();
+  testAttachment();
   testLights();
   if (failures == 0) std::printf("test_world: all checks passed\n");
   return failures == 0 ? 0 : 1;

@@ -121,6 +121,8 @@ class World {
   bool setLights(uint32_t count, const vrm_light_desc* lights);
   void setHemisphere(const float* sky, const float* ground);
   void setExposure(float exposure) { exposure_ = exposure; }
+  bool attachAvatar(uint32_t handle, uint32_t parent, uint32_t node, const float* matrix16);
+  void detachAvatar(uint32_t handle);
   bool setShadow(const vrm_shadow_desc& desc);
   const float* shadowMatrix() const { return shadowActive_ ? frameUniformData_.lightViewProj : nullptr; }
   void setAvatarShadow(uint32_t avatar, bool cast, bool receive);
@@ -394,6 +396,11 @@ class World {
     // measured once in the first pose seen, in that node's units. -1: stale.
     float lodRadius = -1;
     math::Mat4 transform = math::Mat4::identity();
+    // Attached to a node of another avatar (0: free): `transform` is then
+    // that node's world matrix times `attachLocal`, set every frame.
+    uint32_t parent = 0;
+    uint32_t parentNode = 0;
+    math::Mat4 attachLocal = math::Mat4::identity();
     // Output vertices of all primitives, one block ordered by merge group:
     // `layoutOrder` lists primitive indices in block order, group g being
     // layoutOrder[groupStarts[g] .. groupStarts[g + 1]).
@@ -620,6 +627,9 @@ class World {
   float sky_[3] = {0, 0, 0};
   float ground_[3] = {0, 0, 0};
   float exposure_ = 1;
+  // Avatar slots in update order: attached avatars after what they hang on.
+  std::vector<uint32_t> frameOrder_;
+  bool frameOrderDirty_ = true;
   float time_ = 0.0f;
 };
 
