@@ -13,6 +13,7 @@ Everything here is exported from `@vrmjs/vrm`. The source carries a doc comment 
 - [Shadows](#shadows)
 - [PBR materials and environment lighting](#pbr-materials-and-environment-lighting)
 - [Scenes and scenery](#scenes-and-scenery)
+- [OBS](#obs)
 - [Accessories](#accessories)
 - [Materials and custom shaders](#materials-and-custom-shaders)
 - [First-person views](#first-person-views)
@@ -387,6 +388,54 @@ Limits for now:
 - `save({ embed: 'all' })` leaves a `.gltf` that was loaded from a URL as a URL, since its other files are not known; `.glb` models are embedded.
 - Animations in scenery files do not play.
 - All models in an engine share vertex buffers of at most 128 MB each, which is roughly two to four million vertices in total; a model that does not fit is refused.
+
+## OBS
+
+OBS shows web pages as **browser sources**, so a VRM.js page is an avatar in OBS with nothing to install: the page draws on a see-through background and OBS puts it over the game, the camera, or whatever is underneath. Turning on OBS's virtual camera then makes the avatar a webcam for other programs.
+
+### The stage
+
+`examples/stage` is a ready-made page for this. Serve the examples (`pnpm stage`, or the built `examples` folder on any web host), then in OBS:
+
+1. Add a **Browser** source with the address `http://localhost:5173/stage/`, at the size of your canvas.
+2. Add the control panel as a dock: **Docks > Custom Browser Docks**, address `http://localhost:5173/stage/control.html`.
+
+The panel chooses the avatar (an address, or a file), the shot (full body, bust, face, or a camera from a scene file), expressions, idle motion and blinking, an animation, a scene file with a room and lights, and the backdrop. Dragging in the picture moves the camera too: right-click the source and choose **Interact**. A shot can be tied to each OBS scene, so the camera moves when you switch scene. The stage remembers everything, files included, and comes back the same when OBS restarts.
+
+The stage's address takes `?model=`, `?scene=`, `?framing=`, `?backdrop=` and `?backend=webgl2` (try that one if the picture stays empty: OBS's built-in browser is older than a desktop browser's).
+
+The panel reaches the stage directly when both are pages of the same browser, which a dock and a source in OBS should be. To use the panel from an ordinary browser window instead, send the messages through OBS: turn on **Tools > WebSocket Server Settings** in OBS and add `?ws=4455&password=…` to both addresses. Files cannot travel that way, only addresses.
+
+### In your own page
+
+Two small classes do the work, and both are no-ops or plain message passing outside OBS:
+
+```ts
+import { Engine, OBS, Remote } from '@vrmjs/vrm';
+
+const engine = await Engine.create(canvas);
+const obs = OBS.attach(engine);   // see-through background; stops drawing while OBS hides the source
+obs.onScene = (name) => scene.useCamera(name === 'Just chatting' ? 'closeup' : 'wide', 0.8);
+obs.onStatus = ({ streaming }) => console.log(streaming ? 'on air' : 'off air');
+```
+
+`obs.available` says whether the page is in OBS; `obs.scene`, `obs.visible`, `obs.active`, `obs.streaming` and `obs.recording` are what OBS last reported. Without OBS, a see-through page needs only `engine.background = [0, 0, 0, 0]` and no background on the page itself.
+
+`Remote` is the line between a page that draws and a page that controls:
+
+```ts
+// the panel                                     // the stage
+const remote = await Remote.open();              const remote = await Remote.open();
+remote.send('expression', { happy: 1 });         remote.on('expression', (w) => vrm.expressions.set('happy', w.happy));
+
+// through OBS's WebSocket server as well, for pages in different browsers
+const far = await Remote.open({ obsWebSocket: { password: '…' } });
+await far.obs('SetCurrentProgramScene', { sceneName: 'Game' });   // and OBS itself can be driven
+```
+
+Messages are anything structured-cloneable; files and binary data only travel between pages of the same browser.
+
+Limits for now: there is no face or body tracking, so the avatar moves by idle motion, animations and what the panel sets; and the frame reaches OBS through its browser, not through Spout, NDI or a virtual camera of its own.
 
 ## Accessories
 

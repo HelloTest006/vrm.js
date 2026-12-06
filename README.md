@@ -24,6 +24,7 @@ engine.start();
 - **PBR**: glTF metallic-roughness with multiple-scattering compensation, clearcoat, index of refraction and specular (`KHR_materials_clearcoat`, `_ior`, `_specular`), and environment lighting from a colour gradient or a panorama image.
 - **Scenes**: rooms, props and backdrops around the avatar, prepared once instead of every frame and drawn only where in view, with the lights in their files, baked lighting, a sky or panorama backdrop, camera presets, and scenes saved whole as one file.
 - **Room models as they come**: `.glb` or `.gltf` with separate files, Draco and meshopt geometry, KTX2/Basis textures, second UV sets, vertex colours. The decoders are built in and load on demand; nothing to install.
+- **OBS**: a ready-made stage page for an OBS browser source, with a see-through background, a control panel that docks into OBS, and shots that follow OBS scenes. Nothing to install.
 - **Accessories**: attach any `.glb` or `.vrm` to a bone of an avatar.
 - **Physics beyond the spec** (opt-in): frame-rate independent springs, whole-bone collision, swing-angle limits, gusty wind.
 - **Custom shaders**: replace stages of the material shader with WGSL hook functions; they work on both backends.
@@ -44,10 +45,11 @@ With shadows on, 16 avatars take 31.3 ms in three-vrm and 1.9 ms in VRM.js. Thes
 ## Documentation
 
 - [Getting started](docs/getting-started.md)
-- [API guide](docs/api.md): engine, avatars, lighting, PBR and environment, scenes, accessories, physics, animation, custom shaders
+- [API guide](docs/api.md): engine, avatars, lighting, PBR and environment, scenes, OBS, accessories, physics, animation, custom shaders
 - [Migrating from three-vrm](docs/migrating-from-three-vrm.md)
 - Examples in [`examples/`](examples): `pnpm dev`, then open the printed URL
   - `app`: a simple viewer application (`pnpm viewer` opens it): open or drop a model, orbit, expressions, animations, a demo room and scenery
+  - `stage`: an avatar for OBS (`pnpm stage` opens its control panel): see [OBS](docs/api.md#obs)
   - `basic`: the least code that shows an avatar
   - `studio`: lights, environment, an accessory and wind
   - `viewer`: every feature behind a control; drag and drop models, animations, accessories and panoramas
@@ -90,6 +92,7 @@ pnpm test:native     # the core's own tests, built natively
 pnpm smoke           # the viewer in a headless browser (add --backend webgl2)
 pnpm smoke:scene     # scenery, backdrop and scene files, same
 pnpm smoke:rooms     # room models: compression, lights, lightmaps, fog, saving (downloads samples)
+pnpm smoke:stage     # the OBS stage and its control panel, with OBS stood in for
 pnpm golden          # image comparison against three-vrm (add --backend webgl2)
 ```
 

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>VRM.js stage control</title>
+    <style>
+      :root { color-scheme: dark; }
+      html, body { margin: 0; background: #181b26; color: #e8eaf0; font: 13px/1.45 system-ui, sans-serif; }
+      main { padding: 12px; max-width: 520px; }
+      [hidden] { display: none !important; }
+      h1 { font-size: 15px; margin: 0 0 8px; }
+      h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.65; margin: 16px 0 6px; }
+      button, select, input[type='text'], input[type='url'] { font: inherit; background: #262a3b; color: inherit; border: 1px solid #3a3f55; border-radius: 6px; padding: 5px 9px; }
+      button, select { cursor: pointer; }
+      button:hover { background: #2f3449; }
+      button.on { background: #3b4a8a; border-color: #6477d8; }
+      .buttons { display: flex; gap: 6px; flex-wrap: wrap; }
+      .row { display: flex; gap: 6px; margin: 4px 0; }
+      .row input { flex: 1; min-width: 0; }
+      label.check { display: flex; gap: 8px; align-items: center; padding: 2px 0; }
+      label.slider { display: grid; grid-template-columns: 96px 1fr; gap: 8px; align-items: center; padding: 2px 0; }
+      label.slider span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      input[type='range'] { width: 100%; }
+      #connection { padding: 8px 10px; border-radius: 6px; background: #262a3b; white-space: pre-wrap; }
+      #connection.ok { background: #1f3a2c; }
+      #message { white-space: pre-wrap; overflow-wrap: anywhere; color: #ffb4a8; min-height: 1em; }
+      .hint { opacity: 0.6; font-size: 12px; }
+      .name { opacity: 0.85; overflow-wrap: anywhere; }
+      code { background: #262a3b; padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; user-select: all; }
+      #pairs div { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 2px 0; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>VRM.js stage</h1>
+      <div id="connection">Looking for the stage…</div>
+      <div id="message"></div>
+
+      <h2>Avatar</h2>
+      <div class="name" id="modelName">none</div>
+      <div class="row"><input type="url" id="modelUrl" placeholder="https://… .vrm" /><button id="modelLoad">Load</button></div>
+      <div class="buttons"><button id="modelFile">Choose file…</button><button id="modelClear">Remove</button></div>
+
+      <h2>Shot</h2>
+      <div class="buttons" id="framing">
+        <button data-framing="full">Full body</button>
+        <button data-framing="bust">Bust</button>
+        <button data-framing="face">Face</button>
+      </div>
+      <div class="hint">Or drag in the picture itself: in OBS, right-click the source and choose Interact.</div>
+
+      <h2>Expressions</h2>
+      <div id="expressions" class="hint">none</div>
+
+      <h2>Behaviour</h2>
+      <label class="check"><input type="checkbox" data-state="idle" /> Idle motion</label>
+      <label class="check"><input type="checkbox" data-state="blink" /> Blink</label>
+      <label class="check"><input type="checkbox" data-state="lookAtCamera" /> Look at camera</label>
+      <div class="name" id="animationName">no animation</div>
+      <div class="buttons"><button id="animationFile">Animation file… (.vrma)</button><button id="animationClear">Stop</button></div>
+
+      <h2>Scene and light</h2>
+      <div class="name" id="sceneName">no scene</div>
+      <div class="row"><input type="url" id="sceneUrl" placeholder="https://… scene file" /><button id="sceneLoad">Load</button></div>
+      <div class="buttons"><button id="sceneFile">Choose file…</button><button id="sceneClear">Remove</button></div>
+      <label class="slider"><span>Backdrop</span>
+        <select data-state="backdrop">
+          <option value="transparent">see-through</option>
+          <option value="color">colour</option>
+          <option value="sky">sky</option>
+        </select>
+      </label>
+      <label class="slider" id="colorRow"><span>Colour</span><input type="color" id="color" /></label>
+      <label class="check"><input type="checkbox" data-state="shadows" /> Shadows</label>
+      <label class="slider"><span>Light angle</span><input type="range" data-state="lightAngle" min="-180" max="180" step="1" /></label>
+      <label class="slider"><span>Brightness</span><input type="range" data-state="brightness" min="0.2" max="2" step="0.05" /></label>
+
+      <h2>OBS scenes</h2>
+      <div class="hint" id="obsHint">When the stage runs in OBS, a shot can be tied to each OBS scene.</div>
+      <div class="buttons"><button id="pair" hidden></button></div>
+      <div id="pairs"></div>
+
+      <h2>Setting up</h2>
+      <div class="hint">
+        In OBS, add a <b>Browser</b> source with this address, at the size of your canvas:<br />
+        <code id="stageUrl"></code><br />
+        and add this page as a dock (Docks &gt; Custom Browser Docks):<br />
+        <code id="controlUrl"></code>
+      </div>
+      <input type="file" id="pickModel" accept=".vrm,.glb" hidden />
+      <input type="file" id="pickScene" accept=".vrmscene,.zip,.json" hidden />
+      <input type="file" id="pickAnimation" accept=".vrma" hidden />
+    </main>
+    <script type="module" src="./control.ts"></script>
+  </body>
+</html>

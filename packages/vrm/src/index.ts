@@ -36,3 +36,5 @@ export type { WasmSource } from '@vrmjs/core';
 export type { GpuBackend } from '@vrmjs/gpu';
 export { LoaderError, HUMAN_BONES, EXPRESSION_PRESETS, type HumanBoneName, type ExpressionPreset, type VrmMeta, type ModelLight } from '@vrmjs/loader';
 export { SpringLod, type ShadowCamera, type SpringLodDesc } from '@vrmjs/core';
+export { OBS, type OBSOptions } from './obs.ts';
+export { Remote, type RemoteOptions, type RemoteTransport } from './remote.ts';
