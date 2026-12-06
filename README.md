@@ -24,7 +24,7 @@ engine.start();
 - **PBR**: glTF metallic-roughness with multiple-scattering compensation, clearcoat, index of refraction and specular (`KHR_materials_clearcoat`, `_ior`, `_specular`), and environment lighting from a colour gradient or a panorama image.
 - **Scenes**: rooms, props and backdrops around the avatar, prepared once instead of every frame and drawn only where in view, with the lights in their files, baked lighting, a sky or panorama backdrop, camera presets, and scenes saved whole as one file.
 - **Room models as they come**: `.glb` or `.gltf` with separate files, Draco and meshopt geometry, KTX2/Basis textures, second UV sets, vertex colours. The decoders are built in and load on demand; nothing to install.
-- **OBS**: a ready-made stage page for an OBS browser source, with a see-through background, a control panel that docks into OBS, and shots that follow OBS scenes. Nothing to install.
+- **OBS**: `Stage.create(canvas, { model })` is an avatar for an OBS browser source in one call: see-through background, idle motion, state that survives restarts, shots that follow OBS scenes, and a `StageControl` for panels that dock into OBS. Nothing to install.
 - **Accessories**: attach any `.glb` or `.vrm` to a bone of an avatar.
 - **Physics beyond the spec** (opt-in): frame-rate independent springs, whole-bone collision, swing-angle limits, gusty wind.
 - **Custom shaders**: replace stages of the material shader with WGSL hook functions; they work on both backends.

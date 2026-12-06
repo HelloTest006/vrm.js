@@ -38,3 +38,13 @@ export { LoaderError, HUMAN_BONES, EXPRESSION_PRESETS, type HumanBoneName, type 
 export { SpringLod, type ShadowCamera, type SpringLodDesc } from '@vrmjs/core';
 export { OBS, type OBSOptions } from './obs.ts';
 export { Remote, type RemoteOptions, type RemoteTransport } from './remote.ts';
+export {
+  Stage,
+  StageControl,
+  type StageOptions,
+  type StageControlOptions,
+  type StageState,
+  type StageStatus,
+  type StageFraming,
+  type StageFileSlot,
+} from './stage.ts';

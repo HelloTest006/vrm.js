@@ -393,22 +393,82 @@ Limits for now:
 
 OBS shows web pages as **browser sources**, so a VRM.js page is an avatar in OBS with nothing to install: the page draws on a see-through background and OBS puts it over the game, the camera, or whatever is underneath. Turning on OBS's virtual camera then makes the avatar a webcam for other programs.
 
-### The stage
+### A stage in a few lines
 
-`examples/stage` is a ready-made page for this. Serve the examples (`pnpm stage`, or the built `examples` folder on any web host), then in OBS:
+`Stage` is the whole thing in one call: an avatar on a see-through background that idles, blinks and looks at the camera, pauses while OBS hides it, and remembers how it was set up.
 
-1. Add a **Browser** source with the address `http://localhost:5173/stage/`, at the size of your canvas.
-2. Add the control panel as a dock: **Docks > Custom Browser Docks**, address `http://localhost:5173/stage/control.html`.
+```html
+<canvas id="canvas" style="width: 100vw; height: 100vh; display: block"></canvas>
+<script type="module">
+  import { Stage } from '@vrmjs/vrm';
+  await Stage.create(document.querySelector('#canvas'), { model: '/avatar.vrm' });
+</script>
+```
 
-The panel chooses the avatar (an address, or a file), the shot (full body, bust, face, or a camera from a scene file), expressions, idle motion and blinking, an animation, a scene file with a room and lights, and the backdrop. Dragging in the picture moves the camera too: right-click the source and choose **Interact**. A shot can be tied to each OBS scene, so the camera moves when you switch scene. The stage remembers everything, files included, and comes back the same when OBS restarts.
+Leave the page's own background unset so it stays see-through, then in OBS add a **Browser** source with the page's address, at the size of your canvas. Dragging in the picture moves the camera: right-click the source and choose **Interact**.
 
-The stage's address takes `?model=`, `?scene=`, `?framing=`, `?backdrop=` and `?backend=webgl2` (try that one if the picture stays empty: OBS's built-in browser is older than a desktop browser's).
+Everything a stage shows is its `state`, plain data you change with `set`:
 
-The panel reaches the stage directly when both are pages of the same browser, which a dock and a source in OBS should be. To use the panel from an ordinary browser window instead, send the messages through OBS: turn on **Tools > WebSocket Server Settings** in OBS and add `?ws=4455&password=…` to both addresses. Files cannot travel that way, only addresses.
+```ts
+const stage = await Stage.create(canvas, { model: '/avatar.vrm', framing: 'bust' });
 
-### In your own page
+await stage.set({ framing: 'face' });                       // 'full' | 'bust' | 'face' | 'preset:<scene camera>' | 'custom'
+await stage.set({ expressions: { happy: 1 }, blink: false });
+await stage.set({ scene: '/scenes/room.vrmscene' });        // a room, lights and cameras (see Scenes)
+await stage.set({ backdrop: 'color', color: [0, 0.7, 0.25] });
+await stage.set({ obsScenes: { 'Just chatting': 'face', Game: 'bust' } });   // the shot follows the OBS scene
+```
 
-Two small classes do the work, and both are no-ops or plain message passing outside OBS:
+| State | |
+| --- | --- |
+| `model`, `scene`, `animation` | What is loaded: a URL (or a file handed over with `setFile`). |
+| `framing`, `camera`, `glide` | The shot, the camera when the shot is `'custom'`, and how many seconds a change takes. |
+| `expressions`, `idle`, `blink`, `lookAtCamera` | What the avatar does when left alone. |
+| `backdrop`, `color` | `'transparent'` (the default), a `'color'`, or a `'sky'`. |
+| `shadows`, `lightAngle`, `brightness` | Lighting, when no scene file sets it. |
+| `obsScenes` | OBS scene name to framing. |
+| `custom` | Yours: any JSON, remembered and shared with panels like the rest. |
+
+The state is kept in local storage (and files in IndexedDB), so the stage comes back the same when OBS restarts; `persist: false` turns that off. The page's address can set it too, which is how one page serves several OBS sources: `?model=`, `?scene=`, `?framing=`, `?backdrop=`, `?channel=`, and `?backend=webgl2` (try that one if the picture stays empty: OBS's built-in browser is older than a desktop browser's).
+
+Underneath is an ordinary engine, there to build your own stage on:
+
+```ts
+stage.engine; stage.vrm; stage.scene; stage.obs;            // the usual objects
+
+stage.onFrame = (dt) => stage.vrm?.humanoid?.setEuler('head', 0, yawFromSomewhere, 0);   // after the idle pose: yours wins
+stage.onModel = (vrm) => vrm?.attach(hat, { bone: 'head' });
+stage.onChange = (state, changed) => { if (changed.includes('custom')) applyOutfit(state.custom.outfit); };
+stage.obs.onStatus = ({ streaming }) => stage.set({ expressions: { happy: streaming ? 1 : 0 } });
+```
+
+### A control panel
+
+You cannot comfortably click inside a browser source, so settings belong on a second page, which OBS shows as a dock (**Docks > Custom Browser Docks**). `StageControl` is its other end of the line: it finds the stage, mirrors its state and sends changes.
+
+```ts
+import { StageControl } from '@vrmjs/vrm';
+
+const control = await StageControl.connect();
+control.onUpdate = () => {
+  label.textContent = control.connected ? `${control.status.model?.name} · ${control.status.fps} fps` : 'no stage';
+};
+faceButton.onclick = () => control.set({ framing: 'face' });
+fileInput.onchange = () => control.setFile('model', fileInput.files[0]);   // the stage keeps the file
+
+control.send('wave');                       // orders of your own…
+stage.on('wave', () => stage.vrm?.play(waving));   // …handled on the stage
+```
+
+`control.status` is what the stage reports: its state, the avatar's name and expression names, the scene's camera presets, the frame rate, and how OBS sees it (scene, visible, streaming, recording).
+
+The panel reaches the stage directly when both are pages of the same browser, which a dock and a source in OBS should be. To use a panel from an ordinary browser window instead, send the messages through OBS: turn on **Tools > WebSocket Server Settings** in OBS and add `?ws=4455&password=…` to both addresses (or pass `obsWebSocket: { password }` to both `create` and `connect`). Files cannot travel that way, only addresses.
+
+`examples/stage` is a stage and a full panel built this way (`pnpm stage` opens them): avatar, shot, expression sliders, animation, scene file, backdrop and OBS scene pairing.
+
+### The parts
+
+`Stage` is built from two small classes that also work on their own, in a page that is not a stage:
 
 ```ts
 import { Engine, OBS, Remote } from '@vrmjs/vrm';

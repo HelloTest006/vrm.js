@@ -40,7 +40,7 @@ const fakeObs = () => {
 };
 const obsEvent = (page, name, detail) => page.evaluate(([n, d]) => window.dispatchEvent(new CustomEvent(n, { detail: d })), [name, detail]);
 const stageReady = (page, model = true) =>
-  page.waitForFunction((m) => window.stage && (!m || window.stage.vrm()) && !window.stage.status().busy, model, { timeout: 120_000 });
+  page.waitForFunction((m) => window.stage && (!m || window.stage.vrm) && !window.stage.status().busy, model, { timeout: 120_000 });
 /** Alpha of the drawn canvas: at a corner, and over the avatar. */
 const alpha = (page) =>
   page.evaluate(async () => {
@@ -110,8 +110,24 @@ try {
     slider.value = '0.8';
     slider.dispatchEvent(new Event('input', { bubbles: true }));
   });
-  await stage.waitForFunction(() => Math.abs(window.stage.vrm().expressions.get('happy') - 0.8) < 0.01, null, { timeout: 5000 }).catch(() => {});
-  check('an expression slider reaches the avatar', await stage.evaluate(() => Math.abs(window.stage.vrm().expressions.get('happy') - 0.8) < 0.01));
+  await stage.waitForFunction(() => Math.abs(window.stage.vrm.expressions.get('happy') - 0.8) < 0.01, null, { timeout: 5000 }).catch(() => {});
+  check('an expression slider reaches the avatar', await stage.evaluate(() => Math.abs(window.stage.vrm.expressions.get('happy') - 0.8) < 0.01));
+
+  // Orders and state of one's own, the way a custom stage would use them.
+  await stage.evaluate(() => {
+    window.got = {};
+    window.stage.on('wave', (data) => (window.got.wave = data));
+    window.stage.onChange = (state, changed) => (window.got.changed = changed, window.got.custom = state.custom);
+    let frames = 0;
+    window.stage.onFrame = () => (window.got.frames = ++frames);
+  });
+  await control.evaluate(() => {
+    window.control.send('wave', { hand: 'left' });
+    window.control.set({ custom: { outfit: 'red' } });
+  });
+  await stage.waitForFunction(() => window.got.wave && window.got.custom?.outfit === 'red' && window.got.frames > 0, null, { timeout: 15_000 }).catch(() => {});
+  const got = await stage.evaluate(() => window.got);
+  check('custom orders, custom state and a frame callback reach your code', got.wave?.hand === 'left' && got.custom?.outfit === 'red' && got.changed?.includes('custom') && got.frames > 0, JSON.stringify(got));
 
   // Shots follow OBS scenes.
   await control.click('#pair');
@@ -140,7 +156,7 @@ try {
 
   // A file from the panel: loaded, and still there after the stage restarts.
   await control.setInputFiles('#pickModel', join(root, 'bench/public/models/AliciaSolid_vrm-0.51.vrm'));
-  await stage.waitForFunction(() => window.stage.state.model === 'file:model' && window.stage.vrm()?.metaVersion === '0' && !window.stage.status().busy, null, { timeout: 120_000 });
+  await stage.waitForFunction(() => window.stage.state.model === 'file:model' && window.stage.vrm?.metaVersion === '0' && !window.stage.status().busy, null, { timeout: 120_000 });
   check('a file chosen in the panel loads on the stage', true);
   await stage.close();
   stage = await context.newPage();
@@ -149,7 +165,7 @@ try {
   await stage.goto(`${base}?backend=${backend}`);
   await stageReady(stage);
   const restored = await stage.evaluate(() => ({
-    version: window.stage.vrm()?.metaVersion,
+    version: window.stage.vrm?.metaVersion,
     framing: window.stage.state.framing,
     happy: window.stage.state.expressions.happy,
     pairs: window.stage.state.obsScenes,

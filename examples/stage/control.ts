@@ -1,8 +1,7 @@
 // The stage's control panel: an ordinary page, at home in an OBS dock. It
 // holds no state of its own; it shows what the stage reports and sends
-// changes to it.
-import { Remote, type RemoteTransport } from '@vrmjs/vrm';
-import { DEFAULT_STATE, remoteOptions, type FileMessage, type Framing, type StageState, type StageStatus } from './protocol.ts';
+// changes to it, all through `StageControl` from the library.
+import { StageControl, type StageFileSlot, type StageFraming as Framing, type StageState } from '@vrmjs/vrm';
 
 const $ = <T extends HTMLElement>(id: string): T => document.querySelector<T>(`#${id}`)!;
 const params = new URLSearchParams(location.search);
@@ -11,29 +10,22 @@ const message = $('message');
 const expressions = $('expressions');
 const pairButton = $<HTMLButtonElement>('pair');
 
-let remote: Remote;
-let status: StageStatus | null = null;
-let state: StageState = structuredClone(DEFAULT_STATE);
-let lastHeard = 0;
-/** The ways the stage has been heard: files only travel by 'broadcast'. */
-const heardVia = new Set<RemoteTransport>();
+let control: StageControl;
 /** A slider being dragged is not moved by the stage's reports. */
 let dragging: Element | null = null;
 
 function set(patch: Partial<StageState>): void {
-  Object.assign(state, patch);
-  remote.send('set', patch);
-  render();
+  control.set(patch);
 }
 
-function sendFile(slot: FileMessage['slot'], file: File | undefined): void {
+function sendFile(slot: StageFileSlot, file: File | undefined): void {
   if (!file) return;
   message.textContent = '';
-  if (status && !heardVia.has('broadcast')) {
-    message.textContent = 'This panel reaches the stage only through OBS, which cannot carry files. Give an address (URL) instead, or open this panel as a dock inside OBS.';
-    return;
+  try {
+    control.setFile(slot, file);
+  } catch (problem) {
+    message.textContent = (problem as Error).message;
   }
-  remote.send('file', { slot, name: file.name, blob: file } satisfies FileMessage);
 }
 
 const SHOTS: Record<string, string> = { full: 'Full body', bust: 'Bust', face: 'Face', custom: 'Custom' };
@@ -41,7 +33,8 @@ const framingLabel = (framing: Framing): string => (framing.startsWith('preset:'
 
 /** Rebuilds what depends on the stage's report. */
 function render(): void {
-  const alive = status !== null && performance.now() - lastHeard < 4000;
+  const { status, state } = control;
+  const alive = control.connected;
   connection.classList.toggle('ok', alive);
   if (!alive || !status) {
     connection.textContent = status ? 'The stage stopped answering (hidden in OBS, or closed).' : 'Looking for the stage…';
@@ -100,7 +93,7 @@ function render(): void {
       slider.max = '1';
       slider.step = '0.01';
       slider.dataset.expression = name;
-      slider.addEventListener('input', () => set({ expressions: { ...state.expressions, [name]: Number(slider.value) } }));
+      slider.addEventListener('input', () => set({ expressions: { ...control.state.expressions, [name]: Number(slider.value) } }));
       row.append(text, slider);
       expressions.append(row);
     }
@@ -124,7 +117,7 @@ function render(): void {
     remove.textContent = '×';
     remove.title = 'Remove';
     remove.addEventListener('click', () => {
-      const rest = { ...state.obsScenes };
+      const rest = { ...control.state.obsScenes };
       delete rest[name];
       set({ obsScenes: rest });
     });
@@ -134,20 +127,10 @@ function render(): void {
 }
 
 async function main(): Promise<void> {
-  remote = await Remote.open(remoteOptions(params));
-  remote.on('status', (report: StageStatus, _from, via) => {
-    heardVia.add(via);
-    lastHeard = performance.now();
-    status = report;
-    state = report.state;
-    render();
-  });
-  remote.send('hello');
-  // Keep asking until a stage answers (it may start after the panel), and notice when it goes quiet.
-  setInterval(() => {
-    if (performance.now() - lastHeard > 2000) remote.send('hello');
-    render();
-  }, 1000);
+  control = await StageControl.connect();
+  // For tests and devtools.
+  (window as { control?: StageControl }).control = control;
+  control.onUpdate = render;
 
   // The addresses to paste into OBS: this page's, with the same line settings.
   const query = ['channel', 'ws', 'password'].filter((key) => params.has(key)).map((key) => `${key}=${encodeURIComponent(params.get(key)!)}`).join('&');
@@ -178,7 +161,8 @@ async function main(): Promise<void> {
     if (framing) set({ framing });
   });
   pairButton.addEventListener('click', () => {
-    if (status?.obs.scene) set({ obsScenes: { ...state.obsScenes, [status.obs.scene]: state.framing } });
+    const scene = control.status?.obs.scene;
+    if (scene) set({ obsScenes: { ...control.state.obsScenes, [scene]: control.state.framing } });
   });
 
   const fileName = (url: string): string => decodeURIComponent(url.split(/[?#]/)[0]!.split('/').pop() ?? url);
@@ -191,7 +175,7 @@ async function main(): Promise<void> {
   };
   $('modelLoad').addEventListener('click', byUrl('model', $('modelUrl')));
   $('sceneLoad').addEventListener('click', byUrl('scene', $('sceneUrl')));
-  const picker = (slot: FileMessage['slot'], button: string, input: string): void => {
+  const picker = (slot: StageFileSlot, button: string, input: string): void => {
     const pick = $<HTMLInputElement>(input);
     $(button).addEventListener('click', () => pick.click());
     pick.addEventListener('change', () => {
