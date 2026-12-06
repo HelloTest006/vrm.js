@@ -91,6 +91,10 @@ void vrm_world_set_hemisphere(vrm_world* world, const float* sky3, const float* 
   if (sky3 && ground3) world->impl.setHemisphere(sky3, ground3);
 }
 
+uint32_t vrm_world_set_environment(vrm_world* world, const vrm_environment_desc* desc) {
+  return desc && world->impl.setEnvironment(*desc) ? 1 : 0;
+}
+
 void vrm_world_set_exposure(vrm_world* world, float exposure) {
   if (std::isfinite(exposure) && exposure >= 0) world->impl.setExposure(exposure);
 }

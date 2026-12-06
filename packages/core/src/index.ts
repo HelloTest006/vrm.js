@@ -36,6 +36,7 @@ interface CoreExports {
   vrm_world_set_lights(world: number, count: number, lights: number): number;
   vrm_world_set_hemisphere(world: number, sky: number, ground: number): void;
   vrm_world_set_exposure(world: number, exposure: number): void;
+  vrm_world_set_environment(world: number, desc: number): number;
   vrm_avatar_attach(world: number, avatar: number, parent: number, node: number, matrix: number): number;
   vrm_avatar_detach(world: number, avatar: number): void;
   vrm_world_set_spring_turbulence(world: number, strength: number, frequency: number, scale: number): void;
@@ -286,6 +287,25 @@ export interface MaterialDesc {
   roughness?: number;
   /** Standard shading: glTF occlusionTexture.strength. Default 1. */
   occlusionStrength?: number;
+  /** Standard shading: index of refraction (KHR_materials_ior). Default 1.5. */
+  ior?: number;
+  /** Standard shading: strength and tint of the specular reflection of non-metals (KHR_materials_specular). */
+  specular?: { factor?: number; color?: Rgb };
+  /** Standard shading: a clear lacquer layer on top (KHR_materials_clearcoat). */
+  clearcoat?: { factor: number; roughness?: number };
+}
+
+/** Light from all around; see `World.setEnvironment`. Colours are linear. */
+export interface EnvironmentDesc {
+  sky?: Rgb;
+  horizon?: Rgb;
+  ground?: Rgb;
+  /** 0 (the default) turns the environment off. */
+  intensity?: number;
+  /** An equirectangular image instead of the gradient: a texture handle added with mips, used by nothing else. */
+  texture?: number;
+  /** Radians about +Y. */
+  rotation?: number;
 }
 
 /** Material colours that can be set and that expressions can bind (VRM_COLOR_BIND_*). */
@@ -667,6 +687,12 @@ export class World {
         f(desc.metallic ?? 1),
         f(desc.roughness ?? 1),
         f(desc.occlusionStrength ?? 1),
+        f(desc.ior ?? 1.5),
+        u(desc.specular ? 1 : 0),
+        f(desc.specular?.factor ?? 1),
+        ...rgb(desc.specular?.color, [1, 1, 1]),
+        f(desc.clearcoat?.factor ?? 0),
+        f(desc.clearcoat?.roughness ?? 0),
       ]);
       return this.#check(this.#exports.vrm_world_add_material(this.#live(), ptr), 'material');
     } finally {
@@ -793,6 +819,33 @@ export class World {
     try {
       const s = this.#scratch;
       this.#exports.vrm_world_set_hemisphere(this.#live(), s.copy(new Float32Array(sky)), s.copy(new Float32Array(ground)));
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /**
+   * Image-based lighting: standard materials reflect it, blurred by their
+   * roughness; every lit material receives it as diffuse light. A gradient
+   * (sky, horizon, ground), or an equirectangular image when `texture` is
+   * given: a texture added with mips that no material uses, set before the
+   * next frame is rendered.
+   */
+  setEnvironment(desc: EnvironmentDesc): void {
+    try {
+      const sky = desc.sky ?? [1, 1, 1];
+      const ground = desc.ground ?? sky;
+      const horizon = desc.horizon ?? [(sky[0] + ground[0]) / 2, (sky[1] + ground[1]) / 2, (sky[2] + ground[2]) / 2];
+      const f = (v: number) => ['f', v] as const;
+      const ptr = this.#scratch.words([
+        ...sky.map(f),
+        ...horizon.map(f),
+        ...ground.map(f),
+        f(desc.intensity ?? 0),
+        ['u', desc.texture ?? 0],
+        f(desc.rotation ?? 0),
+      ]);
+      this.#check(this.#exports.vrm_world_set_environment(this.#live(), ptr), 'environment');
     } finally {
       this.#scratch.free();
     }

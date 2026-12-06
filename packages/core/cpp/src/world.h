@@ -46,12 +46,14 @@ struct GpuMaterial {
   float shading[4];       // toony, rim lift, normal scale, shading shift texture scale
   float misc[4];          // outline width, alpha cutoff, metallic, roughness
   float uvAnimation[4];   // scroll x, scroll y, rotation, GI equalization
+  float specular[4];      // specular colour rgb, specular factor
+  float coat[4];          // index of refraction, clearcoat, clearcoat roughness, 0
   uint32_t flags[4];      // alpha mode, shading model, outline mode, texture bits | kFlagDoubleSided
   float uv[VRM_TEXTURE_SLOTS * 2][4];
   float user[VRM_MATERIAL_USER_FLOATS];
   uint32_t layers[12];  // per texture slot: its layer in the bound texture array
 };
-static_assert(sizeof(GpuMaterial) == 560);
+static_assert(sizeof(GpuMaterial) == 592);
 
 struct GpuDraw {
   uint32_t material;
@@ -121,6 +123,7 @@ class World {
   bool setLights(uint32_t count, const vrm_light_desc* lights);
   void setHemisphere(const float* sky, const float* ground);
   void setExposure(float exposure) { exposure_ = exposure; }
+  bool setEnvironment(const vrm_environment_desc& desc);
   bool attachAvatar(uint32_t handle, uint32_t parent, uint32_t node, const float* matrix16);
   void detachAvatar(uint32_t handle);
   void setSpringTurbulence(float strength, float frequency, float scale) {
@@ -222,6 +225,7 @@ class World {
     uint32_t gpuId = 0;  // the standalone texture until packed, then 0
     uint32_t width = 0, height = 0, format = 0, mips = 1;
     uint32_t array = 0;  // 1-based index into textureArrays_, 0 while pending
+    bool standalone = false;  // the environment map: never packed into an array
     uint32_t layer = 0;
   };
   struct TextureArray {
@@ -612,6 +616,10 @@ class World {
     float lightPositions[VRM_MAX_LIGHTS][4];  // towards the light, 0 | position, 1
     float lightColors[VRM_MAX_LIGHTS][4];     // rgb; w: cutoff distance
     float lightParams[VRM_MAX_LIGHTS][4];     // decay
+    float envSky[4];      // environment gradient, colour x intensity
+    float envHorizon[4];
+    float envGround[4];
+    float envParams[4];   // intensity, the map's last mip level, rotation (turns), mode: 0 off, 1 gradient, 2 map
   };
   alignas(16) FrameUniform frameUniformData_ = {};
   alignas(16) uint32_t params_[4] = {};
@@ -633,6 +641,10 @@ class World {
   float sky_[3] = {0, 0, 0};
   float ground_[3] = {0, 0, 0};
   float exposure_ = 1;
+  vrm_environment_desc environment_ = {};
+  uint32_t whiteTexture2D_ = 0;  // stands in for the environment map
+  uint32_t envSampler_ = 0;
+  void bindShadowGroup();
   // Avatar slots in update order: attached avatars after what they hang on.
   std::vector<uint32_t> frameOrder_;
   bool frameOrderDirty_ = true;

@@ -183,6 +183,28 @@ try {
       restored: compare(sun, await image()).count,
     };
 
+    // Environment lighting: the gradient, then a panorama image (left half
+    // red, right half blue), then off again.
+    set('#environment', 100);
+    const gradient = await image();
+    const panorama = new OffscreenCanvas(256, 128);
+    const paint = panorama.getContext('2d');
+    paint.fillStyle = '#ff2000';
+    paint.fillRect(0, 0, 128, 128);
+    paint.fillStyle = '#0040ff';
+    paint.fillRect(128, 0, 128, 128);
+    await window.engine.setEnvironmentMap(await panorama.convertToBlob());
+    const mapped = await image();
+    await window.engine.setEnvironmentMap(null);
+    const gradientAgain = await image();
+    set('#environment', 0);
+    const environment = {
+      gradient: compare(sun, gradient).count,
+      mapped: compare(gradient, mapped).count,
+      unmapped: compare(gradient, gradientAgain).count,
+      restored: compare(sun, await image()).count,
+    };
+
     // Accessories: the party hat goes on the head and moves with the avatar.
     set('#hat', true);
     const hatDeadline = performance.now() + 10_000;
@@ -233,6 +255,7 @@ try {
       mergeDiffPixels,
       secondCopyTextures,
       lights,
+      environment,
       accessory,
       physics,
       frameMedianMs: samples[150],
@@ -270,6 +293,11 @@ try {
     [
       'lights: a lamp, moving it and fill + sky light each change the image; the sun restores it',
       report.lights?.lamp > total * 0.005 && report.lights?.moved > total * 0.005 && report.lights?.filled > total * 0.005 && report.lights?.restored === 0,
+    ],
+    [
+      'environment: the gradient and a panorama map each change the image; clearing them restores it',
+      report.environment?.gradient > total * 0.005 && report.environment?.mapped > total * 0.005 &&
+        report.environment?.unmapped === 0 && report.environment?.restored === 0,
     ],
     [
       'accessory: the hat attaches to the head, moves with the avatar and comes off',

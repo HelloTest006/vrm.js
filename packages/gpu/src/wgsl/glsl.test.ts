@@ -20,9 +20,12 @@ describe('WGSL to GLSL', () => {
     const main = translateWgsl(material, { vertex: 'vs', fragment: 'fs' });
     expect(main.uniformBlocks).toEqual([{ name: 'wg_ub_frame', group: 0, binding: 0 }]);
     expect(main.storageBuffers.map((b) => b.binding).sort()).toEqual([1, 2, 3]);
-    // Nine material textures and the shadow map, each paired with its sampler.
-    expect(main.textures).toHaveLength(10);
-    expect(main.textures.find((t) => t.group === 2)).toMatchObject({ binding: 0, sampler: { group: 2, binding: 1 } });
+    // Nine material textures, the shadow map and the environment map, each paired with its sampler.
+    expect(main.textures).toHaveLength(11);
+    expect(main.textures.filter((t) => t.group === 2)).toMatchObject([
+      { binding: 0, sampler: { group: 2, binding: 1 } },
+      { binding: 2, sampler: { group: 2, binding: 3 } },
+    ]);
     expect(main.usesBaseVertex && main.usesFirstInstance).toBe(true);
     expect(main.vertex).toContain('const uint VARIANT = 0u;');
     expect(translateWgsl(material, { vertex: 'vs', fragment: 'fs', constants: { VARIANT: 1 } }).vertex).toContain('const uint VARIANT = 1u;');

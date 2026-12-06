@@ -6,6 +6,7 @@ export {
   type DirectionalLight,
   type AmbientLight,
   type HemisphereLight,
+  type Environment,
   type WindTurbulence,
   type Shadow,
 } from './engine.ts';

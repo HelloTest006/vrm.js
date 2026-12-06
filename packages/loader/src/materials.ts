@@ -71,6 +71,12 @@ export interface ModelMaterial {
   metallicRoughnessTexture: TextureRef | null;
   /** Standard shading only: red darkens the ambient light, scaled by `strength`. */
   occlusionTexture: (TextureRef & { strength: number }) | null;
+  /** Standard shading only: index of refraction (KHR_materials_ior), 1.5 by default. */
+  ior: number;
+  /** Standard shading only: KHR_materials_specular factors (the colour is linear), or null. */
+  specular: { factor: number; color: Rgb } | null;
+  /** Standard shading only: KHR_materials_clearcoat factors, or null. */
+  clearcoat: { factor: number; roughness: number } | null;
   mtoon: MToonInfo | null;
 }
 
@@ -138,6 +144,18 @@ export function readMaterial(source: GltfMaterial, textureCount: number, warning
     ext.KHR_materials_emissive_strength?.emissiveStrength ?? ext.VRMC_materials_hdr_emissiveMultiplier?.emissiveMultiplier,
     1,
   );
+  // The physical extensions' factors are read; their textures are not.
+  const standard = shading === 'standard';
+  const specularExt = standard ? ext.KHR_materials_specular : undefined;
+  const clearcoatExt = standard ? ext.KHR_materials_clearcoat : undefined;
+  if (specularExt?.specularTexture || specularExt?.specularColorTexture) {
+    warnings.push(`material "${name}": KHR_materials_specular textures are not supported; using the factors only`);
+  }
+  if (clearcoatExt?.clearcoatTexture || clearcoatExt?.clearcoatRoughnessTexture || clearcoatExt?.clearcoatNormalTexture) {
+    warnings.push(`material "${name}": KHR_materials_clearcoat textures are not supported; using the factors only`);
+  }
+  const ior = standard ? num(ext.KHR_materials_ior?.ior, 1.5) : 1.5;
+  const clearcoatFactor = Math.min(Math.max(num(clearcoatExt?.clearcoatFactor, 0), 0), 1);
   const renderQueueOffset = mtoon ? (mtoon.transparentWithZWrite ? 0 : 19) + mtoon.renderQueueOffset : 0;
   return {
     name,
@@ -157,6 +175,15 @@ export function readMaterial(source: GltfMaterial, textureCount: number, warning
     roughness: num(pbr?.roughnessFactor, 1),
     metallicRoughnessTexture: shading === 'standard' ? texture(pbr?.metallicRoughnessTexture, 'metallicRoughnessTexture') : null,
     occlusionTexture: shading === 'standard' ? occlusion(source.occlusionTexture) : null,
+    // glTF allows an ior of 0 (meaning "infinite": pure Fresnel-less reflection); treated as the default.
+    ior: ior >= 1 ? ior : 1.5,
+    specular: specularExt
+      ? { factor: Math.min(Math.max(num(specularExt.specularFactor, 1), 0), 1), color: rgb(specularExt.specularColorFactor, [1, 1, 1]) }
+      : null,
+    clearcoat:
+      clearcoatExt && clearcoatFactor > 0
+        ? { factor: clearcoatFactor, roughness: Math.min(Math.max(num(clearcoatExt.clearcoatRoughnessFactor, 0), 0), 1) }
+        : null,
     mtoon,
   };
 }

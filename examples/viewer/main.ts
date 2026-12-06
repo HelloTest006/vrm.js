@@ -35,11 +35,12 @@ const lightColor = document.querySelector<HTMLInputElement>('#lightColor')!;
 const skyLevel = document.querySelector<HTMLInputElement>('#sky')!;
 const fillLight = document.querySelector<HTMLInputElement>('#fill')!;
 const exposure = document.querySelector<HTMLInputElement>('#exposure')!;
+const environmentLevel = document.querySelector<HTMLInputElement>('#environment')!;
 const physics = document.querySelector<HTMLInputElement>('#physics')!;
 const hat = document.querySelector<HTMLInputElement>('#hat')!;
 const bonePicker = document.querySelector<HTMLSelectElement>('#bone')!;
 const clearAccessories = document.querySelector<HTMLButtonElement>('#clearAccessories')!;
-const lightControls = [lightType, lightAngle, lightHeight, lightDistance, lightIntensity, lightColor, ambientLevel, skyLevel, fillLight, exposure, shadows];
+const lightControls = [lightType, lightAngle, lightHeight, lightDistance, lightIntensity, lightColor, ambientLevel, skyLevel, fillLight, environmentLevel, exposure, shadows];
 
 /** '#rrggbb' (sRGB) to linear RGB, which is what lights take. */
 function linearColor(hex: string): [number, number, number] {
@@ -76,6 +77,8 @@ function applyLights(engine: Engine): void {
   engine.lights = fillLight.checked ? [fill] : [];
   engine.ambient.intensity = (Number(ambientLevel.value) / 100) * Math.PI;
   engine.hemisphere = { skyColor: [0.6, 0.8, 1], groundColor: [0.45, 0.35, 0.25], intensity: (Number(skyLevel.value) / 100) * Math.PI };
+  // Light from all around: a sky-to-ground gradient, or the panorama image dropped onto the page.
+  engine.environment = { skyColor: [0.75, 0.88, 1], horizonColor: [1, 0.95, 0.88], groundColor: [0.3, 0.26, 0.22], intensity: Number(environmentLevel.value) / 100 };
   engine.exposure = Number(exposure.value) / 100;
   // Fitted to the avatar every frame; a soft two-texel filter.
   engine.shadow = { enabled: shadows.checked, mapSize: 2048, radius: 2 };
@@ -309,6 +312,15 @@ try {
     } else if (file?.name.toLowerCase().endsWith('.glb')) {
       // A plain glTF model is an accessory: it goes on the chosen bone.
       addAccessory(engine, file, { bone: bonePicker.value as NonNullable<AttachOptions['bone']> }).catch(showError);
+    } else if (file?.type.startsWith('image/')) {
+      // A panorama image becomes the environment map.
+      engine
+        .setEnvironmentMap(file)
+        .then(() => {
+          if (environmentLevel.value === '0') environmentLevel.value = '100';
+          applyLights(engine);
+        })
+        .catch(showError);
     } else if (file) {
       load(engine, file).catch(showError);
     }

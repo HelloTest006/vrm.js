@@ -20,6 +20,10 @@ ground: vec4f,
 lightPositions: array<vec4f, 4>,
 lightColors: array<vec4f, 4>,
 lightParams: array<vec4f, 4>,
+envSky: vec4f,
+envHorizon: vec4f,
+envGround: vec4f,
+envParams: vec4f,
 };
 struct Draw {
 material: u32,
@@ -37,6 +41,8 @@ outlineColor: vec4f,
 shading: vec4f,
 misc: vec4f,
 uvAnimation: vec4f,
+specular: vec4f,
+coat: vec4f,
 flags: vec4u,
 uv: array<vec4f, 18>,
 user: array<vec4f, 4>,
@@ -84,6 +90,8 @@ const SLOT_OCCLUSION: u32 = 2u;
 @group(1) @binding(17) var uvMaskSampler: sampler;
 @group(2) @binding(0) var shadowMap: texture_depth_2d;
 @group(2) @binding(1) var shadowSampler: sampler_comparison;
+@group(2) @binding(2) var envTexture: texture_2d<f32>;
+@group(2) @binding(3) var envSampler: sampler;
 struct VertexData {
 position: vec3f,
 normal: vec3f,
@@ -314,16 +322,73 @@ fn fresnelSchlick(f0: vec3f, f90: f32, dotVH: f32) -> vec3f {
 let fresnel = exp2((-5.55473 * dotVH - 6.98316) * dotVH);
 return f0 * (1.0 - fresnel) + f90 * fresnel;
 }
+fn hasEnvironment() -> bool {
+return frame.envParams.w != 0.0;
+}
+fn environmentRadiance(d: vec3f, roughness: f32) -> vec3f {
+if (frame.envParams.w > 1.5) {
+let u = atan2(d.z, d.x) / (2.0 * PI) + 0.5 + frame.envParams.z;
+let v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI;
+let last = frame.envParams.y;
+let alpha = roughness * roughness;
+let lod = clamp(last + log2(max(alpha, 1e-4) * 0.318), 0.0, max(last - 2.0, 0.0));
+return textureSampleLevel(envTexture, envSampler, vec2f(u, v), lod).rgb * frame.envParams.x;
+}
+let soft = mix(0.04, 1.0, roughness);
+let up = smoothstep(-soft, soft, d.y);
+let body = mix(frame.envGround.rgb, frame.envSky.rgb, up);
+let band = 1.0 - smoothstep(0.0, mix(0.2, 1.0, roughness), abs(d.y));
+return mix(body, frame.envHorizon.rgb, band * (1.0 - 0.5 * roughness));
+}
+fn environmentDiffuse(n: vec3f) -> vec3f {
+return environmentRadiance(n, 1.0);
+}
+fn dfgApprox(roughness: f32, dotNV: f32) -> vec2f {
+let c0 = vec4f(-1.0, -0.0275, -0.572, 0.022);
+let c1 = vec4f(1.0, 0.0425, 1.04, -0.04);
+let r = roughness * c0 + c1;
+let a004 = min(r.x * r.x, exp2(-9.28 * dotNV)) * r.x + r.y;
+return vec2f(-1.04, 1.04) * a004 + r.zw;
+}
+struct Scattering {
+single: vec3f,
+multi: vec3f,
+};
+fn multiscattering(fab: vec2f, f0: vec3f, f90: f32) -> Scattering {
+let fssEss = f0 * fab.x + f90 * fab.y;
+let ess = fab.x + fab.y;
+let ems = 1.0 - ess;
+let favg = f0 + (1.0 - f0) * 0.047619;
+let fms = fssEss * favg / (1.0 - ems * favg);
+return Scattering(fssEss, fms * ems);
+}
+fn ggx(alpha: f32, dotNL: f32, dotNV: f32, dotNH: f32) -> f32 {
+let a2 = alpha * alpha;
+let gv = dotNL * sqrt(a2 + (1.0 - a2) * dotNV * dotNV);
+let gl = dotNV * sqrt(a2 + (1.0 - a2) * dotNL * dotNL);
+let visibility = 0.5 / max(gv + gl, 1e-6);
+let denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
+return visibility * a2 / (PI * denom * denom);
+}
 fn shadeStandard(m: Material, base: vec3f, position: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32, shadow: f32,
-mr: vec3f, occlusion: f32) -> vec3f {
+mr: vec3f, occlusion: f32, coatNormal: vec3f, emissive: vec3f) -> vec3f {
 let hasMr = hasTexture(m, SLOT_METALLIC_ROUGHNESS);
 let metallic = m.misc.z * select(1.0, mr.b, hasMr);
 let roughness = clamp(max(m.misc.w * select(1.0, mr.g, hasMr), 0.045) + geometryRoughness, 0.045, 1.0);
 let diffuse = base * (1.0 - metallic);
-let f0 = mix(vec3f(0.04), base, metallic);
+let ior = m.coat.x;
+let dielectricF0 = min(vec3f(pow((ior - 1.0) / (ior + 1.0), 2.0)) * m.specular.rgb, vec3f(1.0)) * m.specular.w;
+let f0 = mix(dielectricF0, base, metallic);
+let f90 = mix(m.specular.w, 1.0, metallic);
 let dotNV = clamp(dot(n, v), 0.0, 1.0);
 let alpha = roughness * roughness;
-let a2 = alpha * alpha;
+let fab = dfgApprox(roughness, dotNV);
+let compensation = 1.0 + f0 * (1.0 / max(fab.x + fab.y, 1e-3) - 1.0);
+let coat = m.coat.y;
+let coatRoughness = min(max(m.coat.z, 0.045) + geometryRoughness, 1.0);
+let coatAlpha = coatRoughness * coatRoughness;
+let dotNVcoat = clamp(dot(coatNormal, v), 0.0, 1.0);
+var coatSpecular = vec3f(0.0);
 var direct = vec3f(0.0);
 for (var i = 0u; i < lightCount(); i++) {
 let light = lightAt(i, position);
@@ -332,17 +397,47 @@ let h = normalize(l + v);
 let dotNL = clamp(dot(n, l), 0.0, 1.0);
 let dotNH = clamp(dot(n, h), 0.0, 1.0);
 let dotVH = clamp(dot(v, h), 0.0, 1.0);
-let f = fresnelSchlick(f0, 1.0, dotVH);
-let gv = dotNL * sqrt(a2 + (1.0 - a2) * dotNV * dotNV);
-let gl = dotNV * sqrt(a2 + (1.0 - a2) * dotNL * dotNL);
-let visibility = 0.5 / max(gv + gl, 1e-6);
-let denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
-let distribution = a2 / (PI * denom * denom);
-let irradiance = dotNL * light.color * select(1.0, shadow, i == 0u);
-direct += irradiance * (f * (visibility * distribution) + diffuse / PI * (1.0 - f));
+let lightColor = light.color * select(1.0, shadow, i == 0u);
+let irradiance = dotNL * lightColor;
+let specular = fresnelSchlick(f0, f90, dotVH) * ggx(alpha, dotNL, dotNV, dotNH) * compensation;
+let reflected = fresnelSchlick(dielectricF0, f90, dotVH);
+direct += irradiance * (specular + diffuse / PI * (1.0 - reflected));
+if (coat > 0.0) {
+let dotNLcoat = clamp(dot(coatNormal, l), 0.0, 1.0);
+let dotNHcoat = clamp(dot(coatNormal, h), 0.0, 1.0);
+coatSpecular += dotNLcoat * lightColor * fresnelSchlick(vec3f(0.04), 1.0, dotVH)
+* ggx(coatAlpha, dotNLcoat, dotNVcoat, dotNHcoat);
+}
 }
 let ao = select(1.0, (occlusion - 1.0) * m.shading.w + 1.0, hasTexture(m, SLOT_OCCLUSION));
-return direct + ambientAt(n) * diffuse / PI * ao;
+let dielectric = multiscattering(fab, dielectricF0, f90);
+let dielectricTotal = dielectric.single + dielectric.multi;
+var indirect = ambientAt(n) * diffuse / PI * (1.0 - dielectricTotal);
+var indirectSpecular = vec3f(0.0);
+if (hasEnvironment()) {
+let metal = multiscattering(fab, base, f90);
+let single = mix(dielectric.single, metal.single, metallic);
+let multi = mix(dielectric.multi, metal.multi, metallic);
+let r2 = roughness * roughness;
+let reflection = normalize(mix(reflect(-v, n), n, r2 * r2));
+let irradiance = environmentDiffuse(n);
+indirect += diffuse * (1.0 - dielectricTotal) * irradiance;
+indirectSpecular = environmentRadiance(reflection, roughness) * single + multi * irradiance;
+if (coat > 0.0) {
+let coatFab = dfgApprox(coatRoughness, dotNVcoat);
+let coatR2 = coatRoughness * coatRoughness;
+let coatReflection = normalize(mix(reflect(-v, coatNormal), coatNormal, coatR2 * coatR2));
+coatSpecular += environmentRadiance(coatReflection, coatRoughness) * (0.04 * coatFab.x + coatFab.y)
+* clamp(pow(dotNVcoat + ao, exp2(-16.0 * coatRoughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+indirectSpecular *= clamp(pow(dotNV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+var color = direct + indirect * ao + indirectSpecular + emissive;
+if (coat > 0.0) {
+let coatFresnel = fresnelSchlick(vec3f(0.04), 1.0, dotNVcoat);
+color = color * (1.0 - coat * coatFresnel) + coatSpecular * coat;
+}
+return color;
 }
 @fragment
 fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4f {
@@ -372,6 +467,7 @@ var n = geometric;
 let doubleSided = (m.flags.w & FLAG_DOUBLE_SIDED) != 0u && !outline;
 let faceDirection = select(-1.0, 1.0, frontFacing || !doubleSided);
 n *= faceDirection;
+let surfaceNormal = n;
 var tbn = tangentFrame(in.worldPosition, select(n, -n, outline), normalUv);
 tbn[0] *= faceDirection;
 tbn[1] *= faceDirection;
@@ -407,7 +503,11 @@ if (model == SHADING_MTOON) {
 let shadeColor = m.shadeColor.rgb * shadeSample;
 let shiftScale = select(0.0, m.shading.w, hasTexture(m, SLOT_SHADING_SHIFT));
 let shift = m.shadeColor.w + shiftSample * shiftScale;
-let ambient = ambientAt(n);
+var ambient = ambientAt(n);
+if (hasEnvironment()) {
+let uniformGi = 0.5 * (environmentDiffuse(vec3f(0.0, 1.0, 0.0)) + environmentDiffuse(vec3f(0.0, -1.0, 0.0)));
+ambient += mix(environmentDiffuse(n), uniformGi, m.uvAnimation.w) * PI;
+}
 var lightSum = ambient;
 color = ambient * base.rgb / PI;
 for (var i = 0u; i < lightCount(); i++) {
@@ -430,8 +530,8 @@ if (outline) {
 color = outlineHook(surface, color);
 }
 } else if (model == SHADING_STANDARD) {
-color = shadeStandard(m, base.rgb, in.worldPosition, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample);
-color += emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample);
+color = shadeStandard(m, base.rgb, in.worldPosition, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample,
+surfaceNormal, emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample));
 } else {
 color = base.rgb;
 }

@@ -24,7 +24,7 @@ using namespace protocol;
 
 namespace {
 
-constexpr uint32_t kFrameUniformBytes = 512;
+constexpr uint32_t kFrameUniformBytes = 576;
 constexpr uint32_t kParamsBytes = 16;
 constexpr uint32_t kNone = 0xffffffffu;
 constexpr uint32_t kNoMorph = 0xffffffffu;
@@ -207,11 +207,13 @@ void World::createSharedResources() {
     std::memcpy(setup_.begin(Op::CreateBindGroupLayout, n), words, n * sizeof(uint32_t));
   }
   // Group 2: the shadow map, read by the main pass only (the depth pass
-  // renders into it).
+  // renders into it), and the environment map.
   shadowLayout_ = newId();
-  setup_.emit(Op::CreateBindGroupLayout, shadowLayout_, 2,
+  setup_.emit(Op::CreateBindGroupLayout, shadowLayout_, 4,
               0, ShaderStage::Fragment, BindingType::DepthTexture2D,
-              1, ShaderStage::Fragment, BindingType::ComparisonSampler);
+              1, ShaderStage::Fragment, BindingType::ComparisonSampler,
+              2, ShaderStage::Fragment, BindingType::Texture2D,
+              3, ShaderStage::Fragment, BindingType::FilteringSampler);
   renderPipelineLayout_ = newId();
   setup_.emit(Op::CreatePipelineLayout, renderPipelineLayout_, 3, frameLayout_, materialLayout_, shadowLayout_);
   shadowPipelineLayout_ = newId();
@@ -225,6 +227,12 @@ void World::createSharedResources() {
   shadow_.radius = 1.0f;
   shadow_.intensity = 1.0f;
   shadow_.fit = 1;
+  whiteTexture2D_ = newId();
+  setup_.emit(Op::CreateTexture, whiteTexture2D_, 0, CommandStream::ptr(&kWhitePixel), 1, 1, TextureFormat::Rgba8UnormSrgb, 0);
+  // Equirectangular: wraps around, clamps at the poles.
+  envSampler_ = newId();
+  setup_.emit(Op::CreateSampler, envSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Linear,
+              AddressMode::Repeat, AddressMode::ClampToEdge, CompareFunction::None);
   ensureShadowMap();
 
   if (compute_) createComputePipelines();
@@ -249,12 +257,9 @@ void World::createSharedResources() {
   ensureCapacity(morphFlagBuffer_, morphFlagCapacity_, 64 * 4);
 
   {
-    const uint32_t white = newId();
-    setup_.emit(Op::CreateTexture, white, 0, CommandStream::ptr(&kWhitePixel), 1, 1, TextureFormat::Rgba8UnormSrgb, 0);
     whiteTexture_ = newId();
     setup_.emit(Op::CreateTextureArray, whiteTexture_, 1, 1, 1, TextureFormat::Rgba8UnormSrgb, 1);
-    setup_.emit(Op::CopyTextureToLayer, white, whiteTexture_, 0);
-    setup_.emit(Op::Destroy, ResourceKind::Texture, white);
+    setup_.emit(Op::CopyTextureToLayer, whiteTexture2D_, whiteTexture_, 0);
   }
   defaultSampler_ = newId();
   setup_.emit(Op::CreateSampler, defaultSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Linear,
@@ -528,9 +533,14 @@ uint32_t World::addTexture(uint32_t imageSlot, const void* data, uint32_t width,
 void World::removeTexture(uint32_t handle) {
   if (handle == 0 || handle > textures_.size() || !textures_[handle - 1].alive) return;
   Texture& t = textures_[handle - 1];
+  if (handle == environment_.texture) {
+    environment_.texture = 0;
+    bindShadowGroup();
+  }
   if (t.array == 0) {
     out().emit(Op::Destroy, ResourceKind::Texture, t.gpuId);
-    pendingTextures_.erase(std::find(pendingTextures_.begin(), pendingTextures_.end(), handle));
+    const auto pending = std::find(pendingTextures_.begin(), pendingTextures_.end(), handle);
+    if (pending != pendingTextures_.end()) pendingTextures_.erase(pending);
   } else {
     TextureArray& array = textureArrays_[t.array - 1];
     array.used[t.layer] = 0;
@@ -701,8 +711,14 @@ void World::removeSampler(uint32_t handle) {
 uint32_t World::addMaterial(const vrm_material_desc& desc) {
   if (desc.alphaMode > VRM_ALPHA_BLEND || desc.shading > VRM_SHADING_STANDARD) return 0;
   if (desc.outlineMode > VRM_OUTLINE_SCREEN || desc.shader >= shaders_.size()) return 0;
+  for (float v : {desc.ior, desc.specular, desc.specularColor[0], desc.specularColor[1], desc.specularColor[2],
+                  desc.clearcoat, desc.clearcoatRoughness}) {
+    if (!std::isfinite(v) || v < 0) return 0;
+  }
   if (desc.shader && shaders_[desc.shader].gpuId == 0) return 0;
-  auto validTexture = [this](uint32_t t) { return t <= textures_.size() && (t == 0 || textures_[t - 1].alive); };
+  auto validTexture = [this](uint32_t t) {
+    return t <= textures_.size() && (t == 0 || (textures_[t - 1].alive && !textures_[t - 1].standalone));
+  };
   auto validSampler = [this](uint32_t s) { return s <= samplers_.size() && (s == 0 || samplers_[s - 1].gpuId != 0); };
   if (!validTexture(desc.baseColorTexture) || !validSampler(desc.sampler)) return 0;
   for (uint32_t i = 1; i < VRM_TEXTURE_SLOTS; ++i) {
@@ -736,6 +752,11 @@ uint32_t World::addMaterial(const vrm_material_desc& desc) {
   gpu.misc[0] = desc.outlineWidth, gpu.misc[1] = desc.alphaCutoff;
   gpu.misc[2] = desc.metallic, gpu.misc[3] = desc.roughness;
   rgb(gpu.uvAnimation, desc.uvAnimation, desc.giEqualization);
+  static constexpr float kWhite[3] = {1, 1, 1};
+  rgb(gpu.specular, desc.specularEnabled ? desc.specularColor : kWhite, desc.specularEnabled ? desc.specular : 1.0f);
+  gpu.coat[0] = desc.ior > 0 ? desc.ior : 1.5f;
+  gpu.coat[1] = std::clamp(desc.clearcoat, 0.0f, 1.0f);
+  gpu.coat[2] = desc.clearcoatRoughness;
   gpu.flags[0] = desc.alphaMode;
   gpu.flags[1] = desc.shading;
   gpu.flags[2] = desc.outlineMode;
@@ -883,6 +904,29 @@ bool World::setLights(uint32_t count, const vrm_light_desc* lights) {
   return true;
 }
 
+bool World::setEnvironment(const vrm_environment_desc& desc) {
+  for (float v : {desc.sky[0], desc.sky[1], desc.sky[2], desc.horizon[0], desc.horizon[1], desc.horizon[2],
+                  desc.ground[0], desc.ground[1], desc.ground[2], desc.intensity, desc.rotation}) {
+    if (!std::isfinite(v)) return false;
+  }
+  if (desc.intensity < 0) return false;
+  if (desc.texture != environment_.texture) {
+    if (desc.texture) {
+      if (desc.texture > textures_.size()) return false;
+      Texture& t = textures_[desc.texture - 1];
+      // Only a texture that is still its own (not packed into an array yet).
+      if (!t.alive || t.gpuId == 0) return false;
+      const auto pending = std::find(pendingTextures_.begin(), pendingTextures_.end(), desc.texture);
+      if (pending != pendingTextures_.end()) pendingTextures_.erase(pending);
+      t.standalone = true;
+    }
+    environment_.texture = desc.texture;
+    bindShadowGroup();
+  }
+  environment_ = desc;
+  return true;
+}
+
 void World::setHemisphere(const float* sky, const float* ground) {
   std::memcpy(sky_, sky, sizeof sky_);
   std::memcpy(ground_, ground, sizeof ground_);
@@ -920,15 +964,25 @@ void World::ensureShadowMap() {
   // A 1x1 map stands in while shadows are off: the main pass always binds one.
   const uint32_t size = shadow_.enabled ? shadow_.mapSize : 1;
   if (shadowTexture_ && size == shadowTextureSize_) return;
-  if (shadowBindGroup_) out().emit(Op::Destroy, ResourceKind::BindGroup, shadowBindGroup_);
-  if (shadowTexture_) out().emit(Op::Destroy, ResourceKind::Texture, shadowTexture_);
+  const uint32_t previous = shadowTexture_;
   shadowTexture_ = newId();
   shadowTextureSize_ = size;
   out().emit(Op::CreateTexture, shadowTexture_, 0, 0, size, size, TextureFormat::Depth32Float, 0);
+  bindShadowGroup();
+  if (previous) out().emit(Op::Destroy, ResourceKind::Texture, previous);
+}
+
+// Group 2 of the main pass: the shadow map and the environment map (a white
+// pixel when there is none).
+void World::bindShadowGroup() {
+  if (shadowBindGroup_) out().emit(Op::Destroy, ResourceKind::BindGroup, shadowBindGroup_);
+  const uint32_t map = environment_.texture ? textures_[environment_.texture - 1].gpuId : whiteTexture2D_;
   shadowBindGroup_ = newId();
-  out().emit(Op::CreateBindGroup, shadowBindGroup_, shadowLayout_, 2,
+  out().emit(Op::CreateBindGroup, shadowBindGroup_, shadowLayout_, 4,
              0, BindingKind::Texture, shadowTexture_, 0, 0,
-             1, BindingKind::Sampler, shadowSampler_, 0, 0);
+             1, BindingKind::Sampler, shadowSampler_, 0, 0,
+             2, BindingKind::Texture, map, 0, 0,
+             3, BindingKind::Sampler, envSampler_, 0, 0);
 }
 
 namespace {
@@ -2633,6 +2687,18 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   }
   for (int i = 0; i < 3; ++i) f.sky[i] = sky_[i], f.ground[i] = ground_[i];
   f.sky[3] = exposure_;
+  {
+    const vrm_environment_desc& e = environment_;
+    for (int i = 0; i < 3; ++i) {
+      f.envSky[i] = e.sky[i] * e.intensity;
+      f.envHorizon[i] = e.horizon[i] * e.intensity;
+      f.envGround[i] = e.ground[i] * e.intensity;
+    }
+    f.envParams[0] = e.intensity;
+    f.envParams[1] = e.texture ? static_cast<float>(textures_[e.texture - 1].mips - 1) : 0.0f;
+    f.envParams[2] = e.rotation / 6.2831853f;
+    f.envParams[3] = e.intensity > 0 ? (e.texture ? 2.0f : 1.0f) : 0.0f;
+  }
   f.ground[3] = static_cast<float>(lightCount_);
   // Spring LOD: the view's planes (rows of viewProj, WebGPU 0..1 depth) and
   // the projection's scale, for on-screen size.

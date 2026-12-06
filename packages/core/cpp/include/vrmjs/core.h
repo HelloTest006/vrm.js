@@ -126,7 +126,7 @@ typedef struct vrm_spring_desc {
 enum {
   VRM_SHADING_UNLIT = 0,     // base colour x texture
   VRM_SHADING_MTOON = 1,     // VRMC_materials_mtoon 1.0
-  VRM_SHADING_STANDARD = 2,  // glTF metallic-roughness (direct light + ambient)
+  VRM_SHADING_STANDARD = 2,  // glTF metallic-roughness (lights, ambient and the environment)
 };
 
 enum {
@@ -196,7 +196,31 @@ typedef struct vrm_material_desc {
   float metallic;
   float roughness;
   float occlusionStrength;  // scales the occlusion texture's effect on ambient light
+  // VRM_SHADING_STANDARD, beyond metallic-roughness (as three.js
+  // MeshPhysicalMaterial; factors only, their textures are not read).
+  float ior;                 // KHR_materials_ior; 0 means the default, 1.5
+  uint32_t specularEnabled;  // KHR_materials_specular; when 0: factor 1, white
+  float specular;            // specularFactor
+  float specularColor[3];    // specularColorFactor, linear
+  float clearcoat;           // KHR_materials_clearcoat clearcoatFactor (0 = none)
+  float clearcoatRoughness;
 } vrm_material_desc;
+
+// Image-based lighting: light arriving from all around, which standard
+// materials reflect (blurred by their roughness) and every lit material
+// receives as diffuse light. Either a gradient (sky above, horizon, ground
+// below) or an equirectangular image.
+typedef struct vrm_environment_desc {
+  float sky[3];      // linear
+  float horizon[3];
+  float ground[3];
+  float intensity;   // 0 (the default) turns the environment off
+  // An equirectangular image instead of the gradient: a texture added with
+  // mips and not yet drawn with (set it before the next frame). 0 = none.
+  // The texture becomes the environment's: do not use it in materials.
+  uint32_t texture;
+  float rotation;    // radians about +Y
+} vrm_environment_desc;
 
 typedef struct vrm_primitive_desc {
   uint32_t node;         // node the mesh is attached to (places non-skinned primitives; keys morph weights)
@@ -443,6 +467,8 @@ VRM_API uint32_t vrm_world_set_lights(vrm_world* world, uint32_t count, const vr
 VRM_API void vrm_world_set_hemisphere(vrm_world* world, const float* sky3, const float* ground3);
 // Scales the lit colour before it is encoded for display. Default 1.
 VRM_API void vrm_world_set_exposure(vrm_world* world, float exposure);
+// Returns 0 on invalid input.
+VRM_API uint32_t vrm_world_set_environment(vrm_world* world, const vrm_environment_desc* desc);
 // Configures the light's shadow map. Returns 0 on invalid input.
 VRM_API uint32_t vrm_world_set_shadow(vrm_world* world, const vrm_shadow_desc* desc);
 // The light's view-projection of the last frame (16 floats, column-major,

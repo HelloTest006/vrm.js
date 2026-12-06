@@ -1084,6 +1084,9 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
       metallic: m.metallic,
       roughness: m.roughness,
       occlusionStrength: m.occlusionTexture?.strength ?? 1,
+      ior: m.ior,
+      ...(m.specular ? { specular: m.specular } : {}),
+      ...(m.clearcoat ? { clearcoat: m.clearcoat } : {}),
       textures: {},
     };
     for (const [slot, ref, srgb] of textureSlots(m, unlit)) {

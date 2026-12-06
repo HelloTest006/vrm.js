@@ -341,6 +341,28 @@ describe('core wasm', () => {
     world.destroy();
   });
 
+  it('takes an environment and physical material factors', async () => {
+    const core = await Core.create({ wasm });
+    const world = core.createWorld();
+    world.setEnvironment({ sky: [0.5, 0.7, 1], ground: [0.2, 0.2, 0.2], intensity: 1, rotation: 0.5 });
+    expect(() => world.setEnvironment({ intensity: -1 })).toThrow(/environment/);
+    expect(() => world.setEnvironment({ intensity: 1, texture: 99 })).toThrow(/environment/);
+
+    // An equirectangular map: its own texture, which materials may not use.
+    const map = world.addPixelTexture(new Uint8Array(8 * 4 * 4).fill(128), 8, 4, 1, 0);
+    world.setEnvironment({ intensity: 1, texture: map });
+    const standard = { baseColor: [1, 1, 1, 1] as const, alphaMode: AlphaMode.Opaque, doubleSided: false, shading: Shading.Standard };
+    expect(() => world.addMaterial({ ...standard, textures: { [TextureSlot.Emissive]: { texture: map } } })).toThrow(/material/);
+    world.addMaterial({ ...standard, ior: 1.8, specular: { factor: 0.5, color: [1, 0.5, 0.5] }, clearcoat: { factor: 1, roughness: 0.1 } });
+    expect(() => world.addMaterial({ ...standard, ior: -1 })).toThrow(/material/);
+    expect(() => world.addMaterial({ ...standard, clearcoat: { factor: -1 } })).toThrow(/material/);
+    world.frame(1 / 60, 10, 10);
+    // Removing the map turns the environment back into the gradient.
+    world.removeTexture(map);
+    world.frame(1 / 60, 10, 10);
+    world.destroy();
+  });
+
   it('runs constraints, look-at and animation clips through zero-copy views', async () => {
     const core = await Core.create({ wasm });
     const world = core.createWorld();

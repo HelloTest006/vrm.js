@@ -85,6 +85,15 @@ export interface GltfMaterial {
     KHR_materials_unlit?: object;
     KHR_materials_emissive_strength?: { emissiveStrength?: number };
     VRMC_materials_hdr_emissiveMultiplier?: { emissiveMultiplier?: number };
+    KHR_materials_ior?: { ior?: number };
+    KHR_materials_specular?: { specularFactor?: number; specularColorFactor?: number[]; specularTexture?: object; specularColorTexture?: object };
+    KHR_materials_clearcoat?: {
+      clearcoatFactor?: number;
+      clearcoatRoughnessFactor?: number;
+      clearcoatTexture?: object;
+      clearcoatRoughnessTexture?: object;
+      clearcoatNormalTexture?: object;
+    };
     [name: string]: unknown;
   };
 }

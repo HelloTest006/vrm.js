@@ -97,6 +97,9 @@ const SUPPORTED_REQUIRED = new Set([
   'KHR_materials_emissive_strength',
   'KHR_texture_transform',
   'KHR_mesh_quantization',
+  'KHR_materials_ior',
+  'KHR_materials_specular',
+  'KHR_materials_clearcoat',
 ]);
 
 const GL_NEAREST = 9728;

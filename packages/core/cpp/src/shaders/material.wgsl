@@ -38,6 +38,11 @@ struct Frame {
   lightPositions: array<vec4f, 4>,  // directional (w = 0): unit vector towards the light; point (w = 1): position
   lightColors: array<vec4f, 4>,     // rgb: colour x intensity, w: point light cutoff distance (0: none)
   lightParams: array<vec4f, 4>,     // x: point light decay exponent
+  // Environment lighting (image based lighting for standard materials).
+  envSky: vec4f,          // gradient: colour x intensity facing up
+  envHorizon: vec4f,      // ... at the horizon
+  envGround: vec4f,       // ... facing down
+  envParams: vec4f,       // intensity, the map's last mip level, rotation (turns), mode: 0 off, 1 gradient, 2 map
 };
 
 struct Draw {
@@ -57,6 +62,8 @@ struct Material {
   shading: vec4f,         // toony, rim lift, normal scale, shading shift texture scale
   misc: vec4f,            // outline width, alpha cutoff, metallic, roughness
   uvAnimation: vec4f,     // scroll x, scroll y, rotation (per second), w: GI equalization
+  specular: vec4f,        // KHR_materials_specular: colour rgb, w: factor
+  coat: vec4f,            // index of refraction, clearcoat, clearcoat roughness, unused
   flags: vec4u,           // alpha mode, shading model, outline mode, FLAG_* bits
   uv: array<vec4f, 18>,   // two rows of a 2x3 UV transform per texture slot
   user: array<vec4f, 4>,  // free for custom shaders
@@ -116,6 +123,9 @@ const SLOT_OCCLUSION: u32 = 2u;
 
 @group(2) @binding(0) var shadowMap: texture_depth_2d;
 @group(2) @binding(1) var shadowSampler: sampler_comparison;
+// Equirectangular environment map (a white texel when there is none).
+@group(2) @binding(2) var envTexture: texture_2d<f32>;
+@group(2) @binding(3) var envSampler: sampler;
 
 // ---------------------------------------------------------------------------
 // Types passed to hooks
@@ -437,22 +447,104 @@ fn fresnelSchlick(f0: vec3f, f90: f32, dotVH: f32) -> vec3f {
   return f0 * (1.0 - fresnel) + f90 * fresnel;
 }
 
-// glTF metallic-roughness as three.js MeshStandardMaterial without an
-// environment map: GGX specular and Lambert diffuse for each light (the
-// first one shadowed), Lambert for the ambient and hemisphere light
-// (darkened by the occlusion texture).
+fn hasEnvironment() -> bool {
+  return frame.envParams.w != 0.0;
+}
+
+// Radiance arriving from direction `d`, blurred for a surface of the given
+// roughness. A map is an equirectangular image whose mip chain stands in
+// for a prefiltered one: the level is the one whose texels span the GGX
+// lobe. The gradient blends ground, horizon and sky, wider when rougher.
+fn environmentRadiance(d: vec3f, roughness: f32) -> vec3f {
+  if (frame.envParams.w > 1.5) {
+    let u = atan2(d.z, d.x) / (2.0 * PI) + 0.5 + frame.envParams.z;
+    let v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI;
+    let last = frame.envParams.y;
+    let alpha = roughness * roughness;
+    let lod = clamp(last + log2(max(alpha, 1e-4) * 0.318), 0.0, max(last - 2.0, 0.0));
+    return textureSampleLevel(envTexture, envSampler, vec2f(u, v), lod).rgb * frame.envParams.x;
+  }
+  let soft = mix(0.04, 1.0, roughness);
+  let up = smoothstep(-soft, soft, d.y);
+  let body = mix(frame.envGround.rgb, frame.envSky.rgb, up);
+  let band = 1.0 - smoothstep(0.0, mix(0.2, 1.0, roughness), abs(d.y));
+  return mix(body, frame.envHorizon.rgb, band * (1.0 - 0.5 * roughness));
+}
+
+// Cosine-weighted average radiance around `n`: what a Lambert surface of
+// albedo 1 reflects.
+fn environmentDiffuse(n: vec3f) -> vec3f {
+  return environmentRadiance(n, 1.0);
+}
+
+// Split-sum environment BRDF (scale and bias for F0), Karis' analytic fit
+// to the lookup table three.js samples.
+fn dfgApprox(roughness: f32, dotNV: f32) -> vec2f {
+  let c0 = vec4f(-1.0, -0.0275, -0.572, 0.022);
+  let c1 = vec4f(1.0, 0.0425, 1.04, -0.04);
+  let r = roughness * c0 + c1;
+  let a004 = min(r.x * r.x, exp2(-9.28 * dotNV)) * r.x + r.y;
+  return vec2f(-1.04, 1.04) * a004 + r.zw;
+}
+
+struct Scattering {
+  single: vec3f,
+  multi: vec3f,
+};
+
+// three.js computeMultiscattering (Fdez-Aguera): the energy of the single
+// scattering lobe and of the bounces between microfacets it leaves out.
+fn multiscattering(fab: vec2f, f0: vec3f, f90: f32) -> Scattering {
+  let fssEss = f0 * fab.x + f90 * fab.y;
+  let ess = fab.x + fab.y;
+  let ems = 1.0 - ess;
+  let favg = f0 + (1.0 - f0) * 0.047619;
+  let fms = fssEss * favg / (1.0 - ems * favg);
+  return Scattering(fssEss, fms * ems);
+}
+
+// GGX visibility x distribution (three.js V_GGX_SmithCorrelated * D_GGX).
+fn ggx(alpha: f32, dotNL: f32, dotNV: f32, dotNH: f32) -> f32 {
+  let a2 = alpha * alpha;
+  let gv = dotNL * sqrt(a2 + (1.0 - a2) * dotNV * dotNV);
+  let gl = dotNV * sqrt(a2 + (1.0 - a2) * dotNL * dotNL);
+  let visibility = 0.5 / max(gv + gl, 1e-6);
+  let denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
+  return visibility * a2 / (PI * denom * denom);
+}
+
+// glTF metallic-roughness as three.js MeshPhysicalMaterial (r187), with
+// KHR_materials_ior, _specular and _clearcoat: GGX specular with multiple
+// scattering compensation and Lambert diffuse for each light (the first
+// one shadowed); the ambient and hemisphere light as indirect diffuse; the
+// environment as indirect diffuse and specular. The occlusion texture
+// darkens everything indirect.
 // `mr` is the metallicRoughness texel (green roughness, blue metallic),
-// `occlusion` the occlusion texel's red.
+// `occlusion` the occlusion texel's red, `coatNormal` the surface normal
+// without the normal map (which the clearcoat layer does not follow),
+// `emissive` is added under the clearcoat.
 fn shadeStandard(m: Material, base: vec3f, position: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32, shadow: f32,
-                 mr: vec3f, occlusion: f32) -> vec3f {
+                 mr: vec3f, occlusion: f32, coatNormal: vec3f, emissive: vec3f) -> vec3f {
   let hasMr = hasTexture(m, SLOT_METALLIC_ROUGHNESS);
   let metallic = m.misc.z * select(1.0, mr.b, hasMr);
   let roughness = clamp(max(m.misc.w * select(1.0, mr.g, hasMr), 0.045) + geometryRoughness, 0.045, 1.0);
   let diffuse = base * (1.0 - metallic);
-  let f0 = mix(vec3f(0.04), base, metallic);
+  let ior = m.coat.x;
+  let dielectricF0 = min(vec3f(pow((ior - 1.0) / (ior + 1.0), 2.0)) * m.specular.rgb, vec3f(1.0)) * m.specular.w;
+  let f0 = mix(dielectricF0, base, metallic);
+  let f90 = mix(m.specular.w, 1.0, metallic);
   let dotNV = clamp(dot(n, v), 0.0, 1.0);
   let alpha = roughness * roughness;
-  let a2 = alpha * alpha;
+  let fab = dfgApprox(roughness, dotNV);
+  // Energy lost to multiple scattering, given back tinted by F0 (Turquin).
+  let compensation = 1.0 + f0 * (1.0 / max(fab.x + fab.y, 1e-3) - 1.0);
+
+  let coat = m.coat.y;
+  let coatRoughness = min(max(m.coat.z, 0.045) + geometryRoughness, 1.0);
+  let coatAlpha = coatRoughness * coatRoughness;
+  let dotNVcoat = clamp(dot(coatNormal, v), 0.0, 1.0);
+  var coatSpecular = vec3f(0.0);
+
   var direct = vec3f(0.0);
   for (var i = 0u; i < lightCount(); i++) {
     let light = lightAt(i, position);
@@ -461,17 +553,50 @@ fn shadeStandard(m: Material, base: vec3f, position: vec3f, n: vec3f, v: vec3f, 
     let dotNL = clamp(dot(n, l), 0.0, 1.0);
     let dotNH = clamp(dot(n, h), 0.0, 1.0);
     let dotVH = clamp(dot(v, h), 0.0, 1.0);
-    let f = fresnelSchlick(f0, 1.0, dotVH);
-    let gv = dotNL * sqrt(a2 + (1.0 - a2) * dotNV * dotNV);
-    let gl = dotNV * sqrt(a2 + (1.0 - a2) * dotNL * dotNL);
-    let visibility = 0.5 / max(gv + gl, 1e-6);
-    let denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
-    let distribution = a2 / (PI * denom * denom);
-    let irradiance = dotNL * light.color * select(1.0, shadow, i == 0u);
-    direct += irradiance * (f * (visibility * distribution) + diffuse / PI * (1.0 - f));
+    let lightColor = light.color * select(1.0, shadow, i == 0u);
+    let irradiance = dotNL * lightColor;
+    let specular = fresnelSchlick(f0, f90, dotVH) * ggx(alpha, dotNL, dotNV, dotNH) * compensation;
+    // What the specular interface reflects never reaches the diffuse layer.
+    let reflected = fresnelSchlick(dielectricF0, f90, dotVH);
+    direct += irradiance * (specular + diffuse / PI * (1.0 - reflected));
+    if (coat > 0.0) {
+      let dotNLcoat = clamp(dot(coatNormal, l), 0.0, 1.0);
+      let dotNHcoat = clamp(dot(coatNormal, h), 0.0, 1.0);
+      coatSpecular += dotNLcoat * lightColor * fresnelSchlick(vec3f(0.04), 1.0, dotVH)
+          * ggx(coatAlpha, dotNLcoat, dotNVcoat, dotNHcoat);
+    }
   }
+
   let ao = select(1.0, (occlusion - 1.0) * m.shading.w + 1.0, hasTexture(m, SLOT_OCCLUSION));
-  return direct + ambientAt(n) * diffuse / PI * ao;
+  let dielectric = multiscattering(fab, dielectricF0, f90);
+  let dielectricTotal = dielectric.single + dielectric.multi;
+  var indirect = ambientAt(n) * diffuse / PI * (1.0 - dielectricTotal);
+  var indirectSpecular = vec3f(0.0);
+  if (hasEnvironment()) {
+    let metal = multiscattering(fab, base, f90);
+    let single = mix(dielectric.single, metal.single, metallic);
+    let multi = mix(dielectric.multi, metal.multi, metallic);
+    let r2 = roughness * roughness;
+    let reflection = normalize(mix(reflect(-v, n), n, r2 * r2));
+    let irradiance = environmentDiffuse(n);
+    indirect += diffuse * (1.0 - dielectricTotal) * irradiance;
+    indirectSpecular = environmentRadiance(reflection, roughness) * single + multi * irradiance;
+    if (coat > 0.0) {
+      let coatFab = dfgApprox(coatRoughness, dotNVcoat);
+      let coatR2 = coatRoughness * coatRoughness;
+      let coatReflection = normalize(mix(reflect(-v, coatNormal), coatNormal, coatR2 * coatR2));
+      coatSpecular += environmentRadiance(coatReflection, coatRoughness) * (0.04 * coatFab.x + coatFab.y)
+          * clamp(pow(dotNVcoat + ao, exp2(-16.0 * coatRoughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    }
+    // three.js computeSpecularOcclusion.
+    indirectSpecular *= clamp(pow(dotNV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+  }
+  var color = direct + indirect * ao + indirectSpecular + emissive;
+  if (coat > 0.0) {
+    let coatFresnel = fresnelSchlick(vec3f(0.04), 1.0, dotNVcoat);
+    color = color * (1.0 - coat * coatFresnel) + coatSpecular * coat;
+  }
+  return color;
 }
 
 @fragment
@@ -511,6 +636,7 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
   let doubleSided = (m.flags.w & FLAG_DOUBLE_SIDED) != 0u && !outline;
   let faceDirection = select(-1.0, 1.0, frontFacing || !doubleSided);
   n *= faceDirection;
+  let surfaceNormal = n;
   // Derivative-based tangent frame. As in three.js, a model without
   // tangents gets the normal map's y scale negated (GLTFLoader), and the
   // outline builds its frame around the inward normal.
@@ -556,7 +682,13 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
     let shift = m.shadeColor.w + shiftSample * shiftScale;
     // Each light is toon shaded on its own and added up (the key light
     // with its shadow), as three-vrm does.
-    let ambient = ambientAt(n);
+    // The environment lights toon surfaces as diffuse light only, evened
+    // out over the sphere by the material's GI equalization.
+    var ambient = ambientAt(n);
+    if (hasEnvironment()) {
+      let uniformGi = 0.5 * (environmentDiffuse(vec3f(0.0, 1.0, 0.0)) + environmentDiffuse(vec3f(0.0, -1.0, 0.0)));
+      ambient += mix(environmentDiffuse(n), uniformGi, m.uvAnimation.w) * PI;
+    }
     var lightSum = ambient;
     color = ambient * base.rgb / PI;
     for (var i = 0u; i < lightCount(); i++) {
@@ -581,8 +713,8 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
       color = outlineHook(surface, color);
     }
   } else if (model == SHADING_STANDARD) {
-    color = shadeStandard(m, base.rgb, in.worldPosition, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample);
-    color += emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample);
+    color = shadeStandard(m, base.rgb, in.worldPosition, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample,
+                          surfaceNormal, emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample));
   } else {
     color = base.rgb;
   }

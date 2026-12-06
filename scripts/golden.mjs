@@ -113,9 +113,27 @@ const PBR_PATCH = {
   14: { pbrMetallicRoughness: { metallicRoughnessTexture: { index: 10 } }, occlusionTexture: { index: 2, strength: 0.5 } },
   15: { pbrMetallicRoughness: { metallicFactor: 0.6, metallicRoughnessTexture: { index: 2 } } },
 };
+// The physical extensions (three.js MeshPhysicalMaterial): clearcoat, index
+// of refraction and specular factors on the same materials. They cover few
+// pixels, so these views get a tighter colour limit: without the extensions
+// the difference is 0.33 and 0.44.
+const PHYSICAL_PATCH = {
+  9: { extensions: { KHR_materials_clearcoat: { clearcoatFactor: 1, clearcoatRoughnessFactor: 0.1 } } },
+  13: {
+    pbrMetallicRoughness: { metallicFactor: 0, roughnessFactor: 0.35 },
+    extensions: { KHR_materials_ior: { ior: 2.2 }, KHR_materials_clearcoat: { clearcoatFactor: 0.6, clearcoatRoughnessFactor: 0.4 } },
+  },
+  14: {
+    pbrMetallicRoughness: { metallicFactor: 0, roughnessFactor: 0.3 },
+    extensions: { KHR_materials_specular: { specularFactor: 0.5, specularColorFactor: [1, 0.3, 0.2] }, KHR_materials_ior: { ior: 1.9 } },
+  },
+  15: { pbrMetallicRoughness: { metallicFactor: 0.5, roughnessFactor: 0.4 }, extensions: { KHR_materials_specular: { specularFactor: 0.2 } } },
+};
 const PBR_VIEWS = {
   pbr: { ...VIEWS.full, lighting: LIGHTING, materialPatch: PBR_PATCH, onlyModel: 'Seed-san.vrm' },
   'pbr-back': { ...VIEWS.back, lighting: LIGHTING, materialPatch: PBR_PATCH, onlyModel: 'Seed-san.vrm' },
+  physical: { ...VIEWS.full, lighting: LIGHTING, materialPatch: PHYSICAL_PATCH, onlyModel: 'Seed-san.vrm', maxColorDiff: 0.2 },
+  'physical-back': { ...VIEWS.back, lighting: LIGHTING, materialPatch: PHYSICAL_PATCH, onlyModel: 'Seed-san.vrm', maxColorDiff: 0.25 },
 };
 
 // M5 against three-vrm: look-at (a target, also with the head turned, and
@@ -172,9 +190,10 @@ try {
       const file = join(outDir, `${model.replace(/\.vrm$/, '')}-${view}.png`);
       writeFileSync(file, Buffer.from(result.image.split(',')[1], 'base64'));
 
+      const maxColorDiff = setup.maxColorDiff ?? MAX_MEAN_COLOR_DIFF;
       const checks = [
         [`silhouette IoU ${result.iou.toFixed(4)} >= ${MIN_IOU}`, result.iou >= MIN_IOU],
-        [`mean colour diff ${result.meanColorDiff.toFixed(2)} <= ${MAX_MEAN_COLOR_DIFF}`, result.meanColorDiff <= MAX_MEAN_COLOR_DIFF],
+        [`mean colour diff ${result.meanColorDiff.toFixed(2)} <= ${maxColorDiff}`, result.meanColorDiff <= maxColorDiff],
         [
           `colour outliers ${(result.colorOutlierFraction * 100).toFixed(2)}% <= ${MAX_COLOR_OUTLIERS * 100}%`,
           result.colorOutlierFraction <= MAX_COLOR_OUTLIERS,

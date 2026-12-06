@@ -31,6 +31,7 @@ export function partyHat(radius = 0.075, height = 0.2, segments = 32): ArrayBuff
   bin.set(new Uint8Array(indices.buffer), positions.byteLength * 2);
   const json = {
     asset: { version: '2.0', generator: 'VRM.js viewer' },
+    extensionsUsed: ['KHR_materials_clearcoat'],
     scene: 0,
     scenes: [{ nodes: [0] }],
     nodes: [{ name: 'party hat', mesh: 0 }],
@@ -40,6 +41,8 @@ export function partyHat(radius = 0.075, height = 0.2, segments = 32): ArrayBuff
         name: 'paper',
         doubleSided: true,
         pbrMetallicRoughness: { baseColorFactor: [0.95, 0.25, 0.4, 1], metallicFactor: 0, roughnessFactor: 0.55 },
+        // Glossy card: a clear lacquer layer over the paper.
+        extensions: { KHR_materials_clearcoat: { clearcoatFactor: 1, clearcoatRoughnessFactor: 0.08 } },
       },
     ],
     accessors: [

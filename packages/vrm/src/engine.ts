@@ -1,4 +1,4 @@
-import { Core, MAX_LIGHTS, type LightDesc, type ShadowCamera, type SpringLodDesc, type WasmSource, type World } from '@vrmjs/core';
+import { Core, MAX_LIGHTS, protocol, type LightDesc, type ShadowCamera, type SpringLodDesc, type WasmSource, type World } from '@vrmjs/core';
 import { WebGL2Backend, WebGPUBackend, type GpuBackend } from '@vrmjs/gpu';
 import type { Shader } from './vrm.ts';
 
@@ -78,6 +78,27 @@ export interface HemisphereLight {
   skyColor: Vec3;
   groundColor: Vec3;
   intensity: number;
+}
+
+/**
+ * Light arriving from all around (image-based lighting). Standard (PBR)
+ * materials reflect it, sharply or blurred depending on their roughness,
+ * which is what makes metal, lacquer and gloss read as such; every lit
+ * material, MToon included, also receives it as soft diffuse light.
+ *
+ * Without a map (see `engine.setEnvironmentMap`) the environment is a
+ * gradient: `skyColor` above, `groundColor` below, `horizonColor` between.
+ * Colours are linear.
+ */
+export interface Environment {
+  skyColor: Vec3;
+  /** Default: halfway between sky and ground. */
+  horizonColor?: Vec3;
+  groundColor: Vec3;
+  /** 0 (the default) turns the environment off. With a map, scales it. */
+  intensity: number;
+  /** Turns the environment about the vertical axis, in radians. */
+  rotation?: number;
 }
 
 /** Gusty wind: see `engine.windTurbulence`. */
@@ -207,6 +228,8 @@ export class Engine {
   ambient: AmbientLight = { color: [1, 1, 1], intensity: 0 };
   /** Sky and ground light (none by default), added to the ambient light. */
   hemisphere: HemisphereLight = { skyColor: [1, 1, 1], groundColor: [0.3, 0.3, 0.3], intensity: 0 };
+  /** Light from all around, reflected by PBR materials (off by default). See `Environment`. */
+  environment: Environment = { skyColor: [0.7, 0.85, 1], groundColor: [0.25, 0.22, 0.2], intensity: 0 };
   /** Overall brightness: scales every lit colour before it is displayed. Default 1. */
   exposure = 1;
   /** The key light's shadow (off by default). Read every frame; mutate it freely. */
@@ -219,6 +242,8 @@ export class Engine {
   #lastTime = 0;
   #disposed = false;
   #lightKey = '';
+  #environmentTexture = 0;
+  #environmentLoad = 0;
   #shadowKey = '';
   #springLodKey = '';
   #merging = true;
@@ -260,7 +285,7 @@ export class Engine {
       this.world.setSpringLod(this.springLod);
     }
     const { ambient: am, hemisphere: hemi } = this;
-    const key = JSON.stringify([this.light, this.lights, am, hemi, this.exposure]);
+    const key = JSON.stringify([this.light, this.lights, am, hemi, this.exposure, this.environment, this.#environmentTexture]);
     if (key !== this.#lightKey) {
       if (this.lights.length > MAX_LIGHTS - 1) throw new Error(`VRM.js: engine.lights takes at most ${MAX_LIGHTS - 1} lights`);
       const scaled = (c: Vec3, s: number): Vec3 => [c[0] * s, c[1] * s, c[2] * s];
@@ -268,6 +293,7 @@ export class Engine {
       this.world.setAmbient(scaled(am.color, am.intensity));
       this.world.setHemisphere(scaled(hemi.skyColor, hemi.intensity), scaled(hemi.groundColor, hemi.intensity));
       this.world.setExposure(this.exposure);
+      this.#applyEnvironment();
       this.#lightKey = key;
     }
 
@@ -279,6 +305,55 @@ export class Engine {
 
     this.world.frame(dt, this.canvas.width, this.canvas.height);
     this.backend.execute(this.core.memory.buffer, this.world.commandPtr, this.world.commandWords);
+  }
+
+  #applyEnvironment(): void {
+    const e = this.environment;
+    this.world.setEnvironment({
+      sky: e.skyColor,
+      ground: e.groundColor,
+      ...(e.horizonColor ? { horizon: e.horizonColor } : {}),
+      intensity: e.intensity,
+      rotation: e.rotation ?? 0,
+      texture: this.#environmentTexture,
+    });
+  }
+
+  /**
+   * Uses an equirectangular (360 degree panorama, 2:1) image as the
+   * environment instead of the gradient; `null` goes back to the gradient.
+   * Turn it on with `engine.environment.intensity`. The image is an
+   * ordinary 8-bit one (PNG, JPEG, WebP...), so it reflects scenery and
+   * soft light well but cannot hold the brightness of a sun: keep
+   * `engine.light` for that.
+   */
+  async setEnvironmentMap(source: string | URL | Blob | ImageBitmap | null): Promise<void> {
+    const load = ++this.#environmentLoad;
+    let texture = 0;
+    if (source !== null) {
+      let image: Blob | ImageBitmap;
+      if (source instanceof Blob || source instanceof ImageBitmap) {
+        image = source;
+      } else {
+        const response = await fetch(source);
+        if (!response.ok) throw new Error(`VRM.js: could not load the environment map (${response.status} ${response.statusText})`);
+        image = await response.blob();
+      }
+      // The backend takes ownership of (and closes) the bitmap it is given.
+      const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+      if (this.#disposed || load !== this.#environmentLoad) {
+        bitmap.close();
+        return;
+      }
+      const slot = this.backend.registerImage(bitmap);
+      texture = this.world.addImageTexture(slot, bitmap.width, bitmap.height, protocol.TextureFormat.Rgba8UnormSrgb, protocol.TextureFlags.GenerateMips);
+    } else if (this.#disposed) {
+      return;
+    }
+    const previous = this.#environmentTexture;
+    this.#environmentTexture = texture;
+    this.#applyEnvironment();
+    if (previous) this.world.removeTexture(previous);
   }
 
   /**
