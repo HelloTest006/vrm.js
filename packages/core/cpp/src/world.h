@@ -118,6 +118,9 @@ class World {
   void setMaterialColor(uint32_t material, uint32_t type, const float* rgba);
   void setLight(const float* direction, const float* color);
   void setAmbient(const float* color);
+  bool setLights(uint32_t count, const vrm_light_desc* lights);
+  void setHemisphere(const float* sky, const float* ground);
+  void setExposure(float exposure) { exposure_ = exposure; }
   bool setShadow(const vrm_shadow_desc& desc);
   const float* shadowMatrix() const { return shadowActive_ ? frameUniformData_.lightViewProj : nullptr; }
   void setAvatarShadow(uint32_t avatar, bool cast, bool receive);
@@ -591,6 +594,11 @@ class World {
     float lightViewProj[16];
     float shadow[4];      // bias, normal bias, radius (texels), intensity
     float shadowInfo[4];  // map size, enabled, framebuffer height, 0
+    float sky[4];         // hemisphere sky colour; w: exposure
+    float ground[4];      // hemisphere ground colour; w: light count
+    float lightPositions[VRM_MAX_LIGHTS][4];  // towards the light, 0 | position, 1
+    float lightColors[VRM_MAX_LIGHTS][4];     // rgb; w: cutoff distance
+    float lightParams[VRM_MAX_LIGHTS][4];     // decay
   };
   alignas(16) FrameUniform frameUniformData_ = {};
   alignas(16) uint32_t params_[4] = {};
@@ -606,6 +614,12 @@ class World {
   float lightDirection_[3] = {-0.57735027f, -0.57735027f, -0.57735027f};  // travel direction
   float lightColor_[3] = {3.14159265f, 3.14159265f, 3.14159265f};
   float ambient_[3] = {0, 0, 0};
+  // All lights; [0] is the key light (lightDirection_ / lightColor_ mirror it).
+  vrm_light_desc lights_[VRM_MAX_LIGHTS] = {};
+  uint32_t lightCount_ = 1;
+  float sky_[3] = {0, 0, 0};
+  float ground_[3] = {0, 0, 0};
+  float exposure_ = 1;
   float time_ = 0.0f;
 };
 

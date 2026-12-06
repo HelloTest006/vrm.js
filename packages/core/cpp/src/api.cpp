@@ -83,6 +83,18 @@ void vrm_world_set_light(vrm_world* world, const float* direction3, const float*
   if (direction3 && color3) world->impl.setLight(direction3, color3);
 }
 
+uint32_t vrm_world_set_lights(vrm_world* world, uint32_t count, const vrm_light_desc* lights) {
+  return lights && world->impl.setLights(count, lights) ? 1 : 0;
+}
+
+void vrm_world_set_hemisphere(vrm_world* world, const float* sky3, const float* ground3) {
+  if (sky3 && ground3) world->impl.setHemisphere(sky3, ground3);
+}
+
+void vrm_world_set_exposure(vrm_world* world, float exposure) {
+  if (std::isfinite(exposure) && exposure >= 0) world->impl.setExposure(exposure);
+}
+
 void vrm_world_set_ambient(vrm_world* world, const float* color3) {
   if (color3) world->impl.setAmbient(color3);
 }

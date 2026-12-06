@@ -46,6 +46,8 @@ describe('WGSL to GLSL', () => {
     const casterInput = translateWgsl(material, { vertex: 'vsShadowInput', fragment: null });
     expect(casterInput.attributes).toHaveLength(3);
     expect(casterInput.storageBuffers).toEqual([]);
+    // The lights are arrays in the frame uniform block.
+    expect(main.fragment).toContain('vec4[4] lightPositions;');
 
     const skin = translateWgsl(shader('skin_feedback'), { vertex: 'vs', fragment: null, feedback: true });
     expect(skin.feedbackVaryings).toEqual(['wg_v0', 'wg_v1']);

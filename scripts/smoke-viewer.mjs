@@ -144,6 +144,45 @@ try {
     engine.renderFrame(0);
     await engine.backend.finish();
 
+    // Lights: a lamp (point light) instead of the sun, then moved down;
+    // back to the sun, the image is what it was.
+    const set = (id, value) => {
+      const el = document.querySelector(id);
+      if (el.type === 'checkbox') el.checked = value;
+      else el.value = value;
+      el.dispatchEvent(new Event('input'));
+      el.dispatchEvent(new Event('change'));
+    };
+    const image = async () => (await grab()).pixels;
+    // Pixels that differ, and the centre of where they are.
+    const compare = (a, b) => {
+      let count = 0, sumX = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        if (Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]), Math.abs(a[i + 2] - b[i + 2])) <= 8) continue;
+        count++;
+        sumX += (i / 4) % canvas.width;
+      }
+      return { count, x: count ? sumX / count : 0 };
+    };
+    const sun = await image();
+    set('#lightType', 'point');
+    const lamp = await image();
+    set('#lightHeight', 20);
+    const lowLamp = await image();
+    set('#fill', true);
+    set('#sky', 60);
+    const filled = await image();
+    set('#fill', false);
+    set('#sky', 0);
+    set('#lightHeight', 290);
+    set('#lightType', 'directional');
+    const lights = {
+      lamp: compare(sun, lamp).count,
+      moved: compare(lamp, lowLamp).count,
+      filled: compare(lowLamp, filled).count,
+      restored: compare(sun, await image()).count,
+    };
+
     return {
       width: canvas.width,
       height: canvas.height,
@@ -157,6 +196,7 @@ try {
       unmergedDraws,
       mergeDiffPixels,
       secondCopyTextures,
+      lights,
       frameMedianMs: samples[150],
       frameP95Ms: samples[284],
       commandWords: engine.world.commandWords,
@@ -189,6 +229,10 @@ try {
       report.mergedDraws <= report.unmergedDraws && report.mergeDiffPixels <= total * 0.0005,
     ],
     ['a second copy reuses the textures', report.secondCopyTextures === 0],
+    [
+      'lights: a lamp, moving it and fill + sky light each change the image; the sun restores it',
+      report.lights?.lamp > total * 0.005 && report.lights?.moved > total * 0.005 && report.lights?.filled > total * 0.005 && report.lights?.restored === 0,
+    ],
   ];
   for (const [name, ok] of checks) {
     console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`);

@@ -11,8 +11,8 @@
       canvas:active { cursor: grabbing; }
       #panel { position: fixed; left: 12px; top: 10px; display: flex; flex-direction: column; gap: 6px; max-width: calc(100% - 24px); }
       #status { opacity: 0.85; white-space: pre-wrap; }
-      #controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-      select { font: inherit; background: #1d2030; color: inherit; border: 1px solid #3a3f55; border-radius: 4px; padding: 2px 6px; }
+      #controls, .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+      select, button { font: inherit; background: #1d2030; color: inherit; border: 1px solid #3a3f55; border-radius: 4px; padding: 2px 6px; }
       #drop { position: fixed; inset: 0; display: none; place-items: center; background: rgba(18, 20, 28, 0.85); font-size: 20px; }
       body.dragging #drop { display: grid; }
     </style>
@@ -27,9 +27,6 @@
       <div id="controls">
         <label><input type="checkbox" id="animate" checked /> idle motion</label>
         <label><input type="checkbox" id="wind" /> wind</label>
-        <label>light <input type="range" id="light" min="-180" max="180" value="35" aria-label="Light direction" /></label>
-        <label>ambient <input type="range" id="ambient" min="0" max="100" value="30" aria-label="Ambient light" /></label>
-        <label><input type="checkbox" id="shadows" checked /> shadows</label>
         <select id="expression" aria-label="Expression"><option value="">no expression</option></select>
         <label><input type="checkbox" id="look" checked /> look at camera</label>
         <label><input type="checkbox" id="play" /> play animation</label>
@@ -38,6 +35,22 @@
           <option value="firstPerson">first person</option>
           <option value="thirdPerson">third person</option>
         </select>
+      </div>
+      <div class="row">
+        <select id="lightType" aria-label="Light type">
+          <option value="directional">sun light</option>
+          <option value="point">lamp (point light)</option>
+        </select>
+        <label>around <input type="range" id="light" min="-180" max="180" value="35" aria-label="Light angle around the avatar" /></label>
+        <label>height <input type="range" id="lightHeight" min="0" max="400" value="290" aria-label="Light height" /></label>
+        <label>distance <input type="range" id="lightDistance" min="40" max="500" value="230" aria-label="Light distance" /></label>
+        <label>brightness <input type="range" id="lightIntensity" min="0" max="200" value="100" aria-label="Light brightness" /></label>
+        <label>colour <input type="color" id="lightColor" value="#ffffff" aria-label="Light colour" /></label>
+        <label>ambient <input type="range" id="ambient" min="0" max="100" value="30" aria-label="Ambient light" /></label>
+        <label>sky <input type="range" id="sky" min="0" max="100" value="0" aria-label="Sky and ground light" /></label>
+        <label><input type="checkbox" id="fill" /> fill light</label>
+        <label>exposure <input type="range" id="exposure" min="20" max="200" value="100" aria-label="Exposure" /></label>
+        <label><input type="checkbox" id="shadows" checked /> shadows</label>
       </div>
       <div id="status">loading…</div>
     </div>

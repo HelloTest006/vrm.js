@@ -33,6 +33,9 @@ interface CoreExports {
   vrm_world_set_material_color(world: number, material: number, type: number, rgba: number): void;
   vrm_world_set_light(world: number, direction: number, color: number): void;
   vrm_world_set_ambient(world: number, color: number): void;
+  vrm_world_set_lights(world: number, count: number, lights: number): number;
+  vrm_world_set_hemisphere(world: number, sky: number, ground: number): void;
+  vrm_world_set_exposure(world: number, exposure: number): void;
   vrm_world_set_shadow(world: number, desc: number): number;
   vrm_world_shadow_matrix(world: number): number;
   vrm_avatar_set_shadow(world: number, avatar: number, cast: number, receive: number): void;
@@ -455,6 +458,22 @@ export type ColliderShape = (typeof ColliderShape)[keyof typeof ColliderShape];
 export const SPRING_PARAM_FLOATS = 8;
 /** Offsets within one joint's parameters. */
 export const SpringParam = { HitRadius: 0, Stiffness: 1, GravityPower: 2, DragForce: 3, GravityDir: 4 } as const;
+/** Most lights a world takes (`World.setLights`). */
+export const MAX_LIGHTS = 4;
+
+/** A light for `World.setLights`: colours are linear and already multiplied by intensity. */
+export interface LightDesc {
+  type: 'directional' | 'point';
+  /** The way the light travels. For a point key light: the direction its shadow is rendered along. */
+  direction: Rgb;
+  /** Point lights: where it is. */
+  position?: Rgb;
+  color: Rgb;
+  /** Point lights: where the light has faded out (0: never). */
+  distance?: number;
+  /** Point lights: falloff exponent. Default 2 (physical). */
+  decay?: number;
+}
 
 export interface SpringColliderDesc {
   node: number;
@@ -740,6 +759,42 @@ export class World {
   setAvatarShadow(avatar: number, cast: boolean, receive: boolean): void {
     this.#info(avatar);
     this.#exports.vrm_avatar_set_shadow(this.#live(), avatar, cast ? 1 : 0, receive ? 1 : 0);
+  }
+
+  /** Every light at once (1 to MAX_LIGHTS); the first is the key light, which casts the shadow. */
+  setLights(lights: readonly LightDesc[]): void {
+    if (lights.length < 1 || lights.length > MAX_LIGHTS) throw new Error(`VRM.js: a world takes 1 to ${MAX_LIGHTS} lights`);
+    const f = (v: number) => ['f', v] as const;
+    try {
+      const ptr = this.#scratch.words(
+        lights.flatMap((l) => [
+          ['u', l.type === 'point' ? 1 : 0] as const,
+          ...l.direction.map(f),
+          ...(l.position ?? [0, 0, 0]).map(f),
+          ...l.color.map(f),
+          f(l.distance ?? 0),
+          f(l.decay ?? 2),
+        ]),
+      );
+      this.#check(this.#exports.vrm_world_set_lights(this.#live(), lights.length, ptr), 'lights');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** A hemisphere light pointing up: sky and ground colours, linear and already multiplied by intensity. */
+  setHemisphere(sky: Rgb, ground: Rgb): void {
+    try {
+      const s = this.#scratch;
+      this.#exports.vrm_world_set_hemisphere(this.#live(), s.copy(new Float32Array(sky)), s.copy(new Float32Array(ground)));
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /** Scales the lit colour before display encoding. Default 1. */
+  setExposure(exposure: number): void {
+    this.#exports.vrm_world_set_exposure(this.#live(), exposure);
   }
 
   /** The ambient light: linear colour already multiplied by intensity. */

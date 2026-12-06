@@ -1,4 +1,4 @@
-import { Engine, VRM, VRMAnimation, type VRMAnimationAction, type VRMSource } from '@vrmjs/vrm';
+import { Engine, VRM, VRMAnimation, type Light, type VRMAnimationAction, type VRMSource } from '@vrmjs/vrm';
 
 declare global {
   interface Window {
@@ -24,13 +24,52 @@ const lookAtCamera = document.querySelector<HTMLInputElement>('#look')!;
 const playAnimation = document.querySelector<HTMLInputElement>('#play')!;
 const viewPicker = document.querySelector<HTMLSelectElement>('#view')!;
 
-/** Key light circling the avatar at 40 degrees elevation; ambient up to pi (as three.js AmbientLight intensity). */
+const lightType = document.querySelector<HTMLSelectElement>('#lightType')!;
+const lightHeight = document.querySelector<HTMLInputElement>('#lightHeight')!;
+const lightDistance = document.querySelector<HTMLInputElement>('#lightDistance')!;
+const lightIntensity = document.querySelector<HTMLInputElement>('#lightIntensity')!;
+const lightColor = document.querySelector<HTMLInputElement>('#lightColor')!;
+const skyLevel = document.querySelector<HTMLInputElement>('#sky')!;
+const fillLight = document.querySelector<HTMLInputElement>('#fill')!;
+const exposure = document.querySelector<HTMLInputElement>('#exposure')!;
+const lightControls = [lightType, lightAngle, lightHeight, lightDistance, lightIntensity, lightColor, ambientLevel, skyLevel, fillLight, exposure, shadows];
+
+/** '#rrggbb' (sRGB) to linear RGB, which is what lights take. */
+function linearColor(hex: string): [number, number, number] {
+  const channel = (i: number): number => {
+    const v = parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16) / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return [channel(0), channel(1), channel(2)];
+}
+
+/**
+ * The key light sits where the sliders put it (around the avatar, at a
+ * height and a distance) and shines at the avatar's chest: as a sun
+ * (directional, parallel rays) or as a lamp (a point light, which fades with
+ * distance). Ambient and sky light go up to pi, as three.js intensities.
+ */
 function applyLights(engine: Engine): void {
   const yaw = (Number(lightAngle.value) * Math.PI) / 180;
-  const elevation = (40 * Math.PI) / 180;
-  const c = Math.cos(elevation);
-  engine.light.direction = [-Math.sin(yaw) * c, -Math.sin(elevation), -Math.cos(yaw) * c];
+  const distance = Number(lightDistance.value) / 100;
+  const target: [number, number, number] = [0, 1, 0];
+  const position: [number, number, number] = [Math.sin(yaw) * distance, Number(lightHeight.value) / 100, Math.cos(yaw) * distance];
+  const brightness = (Number(lightIntensity.value) / 100) * Math.PI;
+  const color = linearColor(lightColor.value);
+  if (lightType.value === 'point') {
+    // A lamp's light thins out with the square of the distance: scale it so
+    // the avatar's chest is lit as brightly as by the sun light.
+    const reach = Math.hypot(position[0] - target[0], position[1] - target[1], position[2] - target[2]);
+    engine.light = { type: 'point', position, target, color, intensity: brightness * reach * reach };
+  } else {
+    engine.light = { type: 'directional', position, target, color, intensity: brightness };
+  }
+  // A dim, cool light from behind on the other side, to lift the shaded side.
+  const fill: Light = { position: [-position[0], 1.5, -position[2]], target, color: [0.55, 0.7, 1], intensity: 1.2 };
+  engine.lights = fillLight.checked ? [fill] : [];
   engine.ambient.intensity = (Number(ambientLevel.value) / 100) * Math.PI;
+  engine.hemisphere = { skyColor: [0.6, 0.8, 1], groundColor: [0.45, 0.35, 0.25], intensity: (Number(skyLevel.value) / 100) * Math.PI };
+  engine.exposure = Number(exposure.value) / 100;
   // Fitted to the avatar every frame; a soft two-texel filter.
   engine.shadow = { enabled: shadows.checked, mapSize: 2048, radius: 2 };
 }
@@ -181,9 +220,7 @@ try {
   const engine = await Engine.create(canvas, { backend: wanted === 'webgl2' || wanted === 'webgpu' ? wanted : 'auto' });
   window.engine = engine;
   applyLights(engine);
-  lightAngle.addEventListener('input', () => applyLights(engine));
-  ambientLevel.addEventListener('input', () => applyLights(engine));
-  shadows.addEventListener('change', () => applyLights(engine));
+  for (const control of lightControls) control.addEventListener('input', () => applyLights(engine));
   engine.onFrame = idle;
   applyOrbit(engine);
   installOrbitControls(engine);

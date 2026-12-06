@@ -67,6 +67,16 @@ export interface Lighting {
   color: [number, number, number];
   intensity: number;
   ambient: number;
+  /** More lights: directional (`position` shining at the origin) or point. */
+  extra?: Array<{
+    type: 'directional' | 'point';
+    position: [number, number, number];
+    color: [number, number, number];
+    intensity: number;
+    distance?: number;
+    decay?: number;
+  }>;
+  hemisphere?: { sky: [number, number, number]; ground: [number, number, number]; intensity: number };
 }
 
 /** The directional light's shadow map, with a fixed light camera on both sides. */
@@ -214,6 +224,8 @@ async function renderOurs(canvas: HTMLCanvasElement, options: CompareOptions): P
   if (lit) {
     engine.light = { direction: lit.direction, color: lit.color, intensity: lit.intensity };
     engine.ambient = { color: [1, 1, 1], intensity: lit.ambient };
+    engine.lights = lit.extra ?? [];
+    if (lit.hemisphere) engine.hemisphere = { skyColor: lit.hemisphere.sky, groundColor: lit.hemisphere.ground, intensity: lit.hemisphere.intensity };
   }
   if (options.shadow) engine.shadow = { enabled: true, ...options.shadow };
   const vrm = await VRM.load(options.model, { engine, unlit: !lit, exactSamplers: true });
@@ -285,6 +297,16 @@ async function renderThree(canvas: HTMLCanvasElement, options: CompareOptions): 
     light.position.set(-lit.direction[0], -lit.direction[1], -lit.direction[2]);
     scene.add(light, light.target);
     scene.add(new THREE.AmbientLight(0xffffff, lit.ambient));
+    const linear = (c: [number, number, number]): THREE.Color => new THREE.Color().setRGB(...c, THREE.LinearSRGBColorSpace);
+    for (const e of lit.extra ?? []) {
+      const extra =
+        e.type === 'point'
+          ? new THREE.PointLight(linear(e.color), e.intensity, e.distance ?? 0, e.decay ?? 2)
+          : new THREE.DirectionalLight(linear(e.color), e.intensity);
+      extra.position.set(...e.position);
+      scene.add(extra);
+    }
+    if (lit.hemisphere) scene.add(new THREE.HemisphereLight(linear(lit.hemisphere.sky), linear(lit.hemisphere.ground), lit.hemisphere.intensity));
     const sh = options.shadow;
     if (sh) {
       renderer.shadowMap.enabled = true;

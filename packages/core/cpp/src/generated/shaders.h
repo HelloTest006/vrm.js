@@ -15,6 +15,11 @@ ambient: vec4f,
 lightViewProj: mat4x4f,
 shadow: vec4f,
 shadowInfo: vec4f,
+sky: vec4f,
+ground: vec4f,
+lightPositions: array<vec4f, 4>,
+lightColors: array<vec4f, 4>,
+lightParams: array<vec4f, 4>,
 };
 struct Draw {
 material: u32,
@@ -244,6 +249,32 @@ if (alpha < m.misc.y) {
 discard;
 }
 }
+struct LightSample {
+direction: vec3f,
+color: vec3f,
+};
+fn lightCount() -> u32 {
+return u32(frame.ground.w);
+}
+fn lightAt(index: u32, position: vec3f) -> LightSample {
+let p = frame.lightPositions[index];
+let color = frame.lightColors[index];
+if (p.w == 0.0) {
+return LightSample(p.xyz, color.rgb);
+}
+let toLight = p.xyz - position;
+let distance = length(toLight);
+var falloff = 1.0 / max(pow(distance, frame.lightParams[index].x), 0.01);
+if (color.w > 0.0) {
+let q = distance / color.w;
+let window = clamp(1.0 - q * q * q * q, 0.0, 1.0);
+falloff *= window * window;
+}
+return LightSample(toLight / max(distance, 1e-6), color.rgb * falloff);
+}
+fn ambientAt(n: vec3f) -> vec3f {
+return frame.ambient.rgb + mix(frame.ground.rgb, frame.sky.rgb, 0.5 * n.y + 0.5);
+}
 fn interleavedGradientNoise(position: vec2f) -> f32 {
 return fract(52.9829189 * fract(dot(position, vec2f(0.06711056, 0.00583715))));
 }
@@ -283,31 +314,35 @@ fn fresnelSchlick(f0: vec3f, f90: f32, dotVH: f32) -> vec3f {
 let fresnel = exp2((-5.55473 * dotVH - 6.98316) * dotVH);
 return f0 * (1.0 - fresnel) + f90 * fresnel;
 }
-fn shadeStandard(m: Material, base: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32, shadow: f32, mr: vec3f,
-occlusion: f32) -> vec3f {
+fn shadeStandard(m: Material, base: vec3f, position: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32, shadow: f32,
+mr: vec3f, occlusion: f32) -> vec3f {
 let hasMr = hasTexture(m, SLOT_METALLIC_ROUGHNESS);
 let metallic = m.misc.z * select(1.0, mr.b, hasMr);
 let roughness = clamp(max(m.misc.w * select(1.0, mr.g, hasMr), 0.045) + geometryRoughness, 0.045, 1.0);
 let diffuse = base * (1.0 - metallic);
 let f0 = mix(vec3f(0.04), base, metallic);
-let l = frame.lightDirection.xyz;
-let h = normalize(l + v);
-let dotNL = clamp(dot(n, l), 0.0, 1.0);
 let dotNV = clamp(dot(n, v), 0.0, 1.0);
-let dotNH = clamp(dot(n, h), 0.0, 1.0);
-let dotVH = clamp(dot(v, h), 0.0, 1.0);
 let alpha = roughness * roughness;
 let a2 = alpha * alpha;
+var direct = vec3f(0.0);
+for (var i = 0u; i < lightCount(); i++) {
+let light = lightAt(i, position);
+let l = light.direction;
+let h = normalize(l + v);
+let dotNL = clamp(dot(n, l), 0.0, 1.0);
+let dotNH = clamp(dot(n, h), 0.0, 1.0);
+let dotVH = clamp(dot(v, h), 0.0, 1.0);
 let f = fresnelSchlick(f0, 1.0, dotVH);
 let gv = dotNL * sqrt(a2 + (1.0 - a2) * dotNV * dotNV);
 let gl = dotNV * sqrt(a2 + (1.0 - a2) * dotNL * dotNL);
 let visibility = 0.5 / max(gv + gl, 1e-6);
 let denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
 let distribution = a2 / (PI * denom * denom);
-let irradiance = dotNL * frame.lightColor.rgb * shadow;
-let direct = irradiance * (f * (visibility * distribution) + diffuse / PI * (1.0 - f));
+let irradiance = dotNL * light.color * select(1.0, shadow, i == 0u);
+direct += irradiance * (f * (visibility * distribution) + diffuse / PI * (1.0 - f));
+}
 let ao = select(1.0, (occlusion - 1.0) * m.shading.w + 1.0, hasTexture(m, SLOT_OCCLUSION));
-return direct + frame.ambient.rgb * diffuse / PI * ao;
+return direct + ambientAt(n) * diffuse / PI * ao;
 }
 @fragment
 fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4f {
@@ -372,13 +407,17 @@ if (model == SHADING_MTOON) {
 let shadeColor = m.shadeColor.rgb * shadeSample;
 let shiftScale = select(0.0, m.shading.w, hasTexture(m, SLOT_SHADING_SHIFT));
 let shift = m.shadeColor.w + shiftSample * shiftScale;
-let l = frame.lightDirection.xyz;
-let dotNL = clamp(dot(n, l), -1.0, 1.0);
-let shading = shadingHook(surface, dotNL, shift, m.shading.x) * shadow;
-let lightColor = frame.lightColor.rgb;
-let ambient = frame.ambient.rgb;
-color = lightColor * mix(shadeColor, base.rgb, shading) / PI + ambient * base.rgb / PI;
-let rimLight = (lightColor + ambient) / PI;
+let ambient = ambientAt(n);
+var lightSum = ambient;
+color = ambient * base.rgb / PI;
+for (var i = 0u; i < lightCount(); i++) {
+let light = lightAt(i, in.worldPosition);
+let dotNL = clamp(dot(n, light.direction), -1.0, 1.0);
+let shading = shadingHook(surface, dotNL, shift, m.shading.x) * select(1.0, shadow, i == 0u);
+color += light.color * mix(shadeColor, base.rgb, shading) / PI;
+lightSum += light.color;
+}
+let rimLight = lightSum / PI;
 let rimMix = mix(vec3f(1.0), rimLight, m.rimColor.w);
 var rim = m.rimColor.rgb * pow(clamp(1.0 - dot(viewDir, n) + m.shading.y, 0.0, 1.0), m.matcapColor.w);
 if (hasTexture(m, SLOT_MATCAP)) {
@@ -391,13 +430,13 @@ if (outline) {
 color = outlineHook(surface, color);
 }
 } else if (model == SHADING_STANDARD) {
-color = shadeStandard(m, base.rgb, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample);
+color = shadeStandard(m, base.rgb, in.worldPosition, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample);
 color += emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample);
 } else {
 color = base.rgb;
 }
 let result = finalHook(surface, vec4f(color, base.a));
-return vec4f(linearToSrgb(clamp(result.rgb, vec3f(0.0), vec3f(1.0))), result.a);
+return vec4f(linearToSrgb(clamp(result.rgb * frame.sky.w, vec3f(0.0), vec3f(1.0))), result.a);
 }
 )wgsl";
 

@@ -1,4 +1,4 @@
-import { Core, type ShadowCamera, type SpringLodDesc, type WasmSource, type World } from '@vrmjs/core';
+import { Core, MAX_LIGHTS, type LightDesc, type ShadowCamera, type SpringLodDesc, type WasmSource, type World } from '@vrmjs/core';
 import { WebGL2Backend, WebGPUBackend, type GpuBackend } from '@vrmjs/gpu';
 import type { Shader } from './vrm.ts';
 
@@ -31,18 +31,72 @@ export interface Camera {
   far: number;
 }
 
-/** A directional light, as three.js DirectionalLight (colour is linear). */
-export interface DirectionalLight {
-  /** The way the light travels (from the light into the scene). */
-  direction: [number, number, number];
-  color: [number, number, number];
+type Vec3 = [number, number, number];
+
+/**
+ * A light (colours are linear).
+ *
+ * 'directional' (the default) is three.js DirectionalLight: parallel rays,
+ * the same everywhere. Give it either the `direction` it travels in, or a
+ * `position` (and optionally a `target`, the origin by default) and it
+ * shines from the one towards the other; `position` wins when both are set.
+ *
+ * 'point' is three.js PointLight: it sits at `position`, shines every way
+ * and fades with distance, so `intensity` is in candela (a light two metres
+ * from the avatar needs about four times a directional light's intensity).
+ */
+export interface Light {
+  type?: 'directional' | 'point';
+  /** Directional lights: the way the light travels (from the light into the scene). */
+  direction?: Vec3;
+  /** Where the light is, in world space (metres). */
+  position?: Vec3;
+  /** Directional lights with a `position` shine towards this point; the key light's shadow is aimed at it. Default the origin. */
+  target?: Vec3;
+  color: Vec3;
   intensity: number;
+  /** Point lights: the distance at which the light has faded to nothing. 0 (the default): it only fades by `decay`. */
+  distance?: number;
+  /** Point lights: how fast the light fades with distance. Default 2 (physical). */
+  decay?: number;
 }
+
+/** The former name of `Light`. */
+export type DirectionalLight = Light;
 
 /** An ambient light, as three.js AmbientLight (colour is linear). */
 export interface AmbientLight {
-  color: [number, number, number];
+  color: Vec3;
   intensity: number;
+}
+
+/**
+ * A hemisphere light, as three.js HemisphereLight: surfaces facing up are
+ * lit by the sky colour, surfaces facing down by the ground colour.
+ */
+export interface HemisphereLight {
+  skyColor: Vec3;
+  groundColor: Vec3;
+  intensity: number;
+}
+
+function lightDesc(l: Light): LightDesc {
+  const type = l.type ?? 'directional';
+  const target = l.target ?? [0, 0, 0];
+  let direction: Vec3 = l.direction ?? [-1, -1, -1];
+  if (l.position && (type === 'point' || l.position.some((v, i) => v !== target[i]))) {
+    direction = [target[0] - l.position[0], target[1] - l.position[1], target[2] - l.position[2]];
+  }
+  if (type === 'point' && !l.position) throw new Error('VRM.js: a point light needs a position');
+  if (direction.every((v) => v === 0)) direction = [0, -1, 0];
+  return {
+    type,
+    direction,
+    position: l.position,
+    color: [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity],
+    distance: l.distance,
+    decay: l.decay,
+  };
 }
 
 /**
@@ -125,12 +179,20 @@ export class Engine {
    */
   merging = true;
   /**
-   * The key light. The default matches three-vrm's examples: white,
-   * intensity pi, shining from the front right, above.
+   * The key light, the one that casts the shadow. The default matches
+   * three-vrm's examples: white, intensity pi, shining from the front
+   * right, above. Move it with `light.position` (see `Light`). Read every
+   * frame; mutate it freely.
    */
-  light: DirectionalLight = { direction: [-1, -1, -1], color: [1, 1, 1], intensity: Math.PI };
+  light: Light = { direction: [-1, -1, -1], color: [1, 1, 1], intensity: Math.PI };
+  /** Up to three more lights (fill, rim, lamps...). They cast no shadow. Read every frame. */
+  lights: Light[] = [];
   /** Ambient light (none by default). */
   ambient: AmbientLight = { color: [1, 1, 1], intensity: 0 };
+  /** Sky and ground light (none by default), added to the ambient light. */
+  hemisphere: HemisphereLight = { skyColor: [1, 1, 1], groundColor: [0.3, 0.3, 0.3], intensity: 0 };
+  /** Overall brightness: scales every lit colour before it is displayed. Default 1. */
+  exposure = 1;
   /** The key light's shadow (off by default). Read every frame; mutate it freely. */
   shadow: Shadow = { enabled: false };
   /** Called at the start of every frame with the step in seconds: the place to pose avatars. */
@@ -179,12 +241,16 @@ export class Engine {
       this.#springLodKey = springLodKey;
       this.world.setSpringLod(this.springLod);
     }
-    const { light: l, ambient: am } = this;
-    const key = `${l.direction}|${l.color}|${l.intensity}|${am.color}|${am.intensity}`;
+    const { ambient: am, hemisphere: hemi } = this;
+    const key = JSON.stringify([this.light, this.lights, am, hemi, this.exposure]);
     if (key !== this.#lightKey) {
+      if (this.lights.length > MAX_LIGHTS - 1) throw new Error(`VRM.js: engine.lights takes at most ${MAX_LIGHTS - 1} lights`);
+      const scaled = (c: Vec3, s: number): Vec3 => [c[0] * s, c[1] * s, c[2] * s];
+      this.world.setLights([this.light, ...this.lights].map(lightDesc));
+      this.world.setAmbient(scaled(am.color, am.intensity));
+      this.world.setHemisphere(scaled(hemi.skyColor, hemi.intensity), scaled(hemi.groundColor, hemi.intensity));
+      this.world.setExposure(this.exposure);
       this.#lightKey = key;
-      this.world.setLight(l.direction, [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity]);
-      this.world.setAmbient([am.color[0] * am.intensity, am.color[1] * am.intensity, am.color[2] * am.intensity]);
     }
 
     const shadowKey = JSON.stringify(this.shadow);

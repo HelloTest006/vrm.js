@@ -1662,6 +1662,26 @@ void testNoCompute() {
   CHECK(c.wellFormed && c.byOp[Op::BeginFeedbackPass] == 0);
 }
 
+void testLights() {
+  vrmjs::World world;
+  vrm_light_desc lights[5] = {};
+  for (vrm_light_desc& l : lights) l.direction[1] = -1, l.decay = 2, l.color[0] = 1;
+  CHECK(!world.setLights(0, lights) && !world.setLights(5, lights));
+  CHECK(world.setLights(4, lights));
+  lights[1].direction[1] = 0;
+  CHECK(!world.setLights(2, lights));  // a directional light needs a direction
+  lights[1].type = VRM_LIGHT_POINT;
+  CHECK(world.setLights(2, lights));   // a point light does not
+  lights[1].distance = -1;
+  CHECK(!world.setLights(2, lights));
+  lights[1].distance = 0;
+  lights[1].type = 7;
+  CHECK(!world.setLights(2, lights));
+  world.frame(0, 64, 64);
+  const Counts c = walk(world.commands().data(), static_cast<uint32_t>(world.commands().size()));
+  CHECK(c.wellFormed);
+}
+
 int main() {
   CHECK(vrm_protocol_version() == kVersion);
   testMath();
@@ -1684,6 +1704,7 @@ int main() {
   testFirstPerson();
   testShadows();
   testSpringLod();
+  testLights();
   if (failures == 0) std::printf("test_world: all checks passed\n");
   return failures == 0 ? 0 : 1;
 }

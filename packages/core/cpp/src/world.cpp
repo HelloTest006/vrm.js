@@ -24,7 +24,7 @@ using namespace protocol;
 
 namespace {
 
-constexpr uint32_t kFrameUniformBytes = 288;
+constexpr uint32_t kFrameUniformBytes = 512;
 constexpr uint32_t kParamsBytes = 16;
 constexpr uint32_t kNone = 0xffffffffu;
 constexpr uint32_t kNoMorph = 0xffffffffu;
@@ -150,6 +150,7 @@ World::World(uint32_t flags) : compute_((flags & VRM_WORLD_NO_COMPUTE) == 0) {
   activeBuffer_.usage = BufferUsage::Storage;
   chunkBuffer_.usage = BufferUsage::Storage;
   morphFlagBuffer_.usage = BufferUsage::Storage;
+  setLight(lightDirection_, lightColor_);
 
   createSharedResources();
 
@@ -849,7 +850,42 @@ void World::setMaterialColor(uint32_t handle, uint32_t type, const float* rgba) 
 void World::setLight(const float* direction, const float* color) {
   const float len = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
   if (!(len > 0) || !std::isfinite(len)) return;
-  for (int i = 0; i < 3; ++i) lightDirection_[i] = direction[i] / len, lightColor_[i] = color[i];
+  vrm_light_desc light{};
+  light.type = VRM_LIGHT_DIRECTIONAL;
+  light.decay = 2;
+  for (int i = 0; i < 3; ++i) light.direction[i] = direction[i], light.color[i] = color[i];
+  setLights(1, &light);
+}
+
+bool World::setLights(uint32_t count, const vrm_light_desc* lights) {
+  if (count < 1 || count > VRM_MAX_LIGHTS) return false;
+  vrm_light_desc checked[VRM_MAX_LIGHTS];
+  for (uint32_t i = 0; i < count; ++i) {
+    vrm_light_desc& l = checked[i] = lights[i];
+    if (l.type > VRM_LIGHT_POINT) return false;
+    for (float v : {l.direction[0], l.direction[1], l.direction[2], l.position[0], l.position[1], l.position[2],
+                    l.color[0], l.color[1], l.color[2], l.distance, l.decay}) {
+      if (!std::isfinite(v)) return false;
+    }
+    if (l.distance < 0 || l.decay < 0) return false;
+    const float len = std::sqrt(l.direction[0] * l.direction[0] + l.direction[1] * l.direction[1] + l.direction[2] * l.direction[2]);
+    // Only directional lights and the key light (for its shadow) need one.
+    if (!(len > 0)) {
+      if (l.type == VRM_LIGHT_DIRECTIONAL) return false;
+      l.direction[0] = 0, l.direction[1] = -1, l.direction[2] = 0;
+    } else {
+      for (float& v : l.direction) v /= len;
+    }
+  }
+  std::memcpy(lights_, checked, count * sizeof(vrm_light_desc));
+  lightCount_ = count;
+  for (int i = 0; i < 3; ++i) lightDirection_[i] = lights_[0].direction[i], lightColor_[i] = lights_[0].color[i];
+  return true;
+}
+
+void World::setHemisphere(const float* sky, const float* ground) {
+  std::memcpy(sky_, sky, sizeof sky_);
+  std::memcpy(ground_, ground, sizeof ground_);
 }
 
 void World::setAmbient(const float* color) { std::memcpy(ambient_, color, sizeof ambient_); }
@@ -2545,6 +2581,21 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     f.ambient[i] = ambient_[i];
   }
   f.lightDirection[3] = proj.m[5];
+  for (uint32_t i = 0; i < VRM_MAX_LIGHTS; ++i) {
+    const vrm_light_desc& l = lights_[i];
+    const bool on = i < lightCount_;
+    const bool point = l.type == VRM_LIGHT_POINT;
+    for (int k = 0; k < 3; ++k) {
+      f.lightPositions[i][k] = point ? l.position[k] : -l.direction[k];
+      f.lightColors[i][k] = on ? l.color[k] : 0.0f;
+    }
+    f.lightPositions[i][3] = point ? 1.0f : 0.0f;
+    f.lightColors[i][3] = l.distance;
+    f.lightParams[i][0] = l.decay;
+  }
+  for (int i = 0; i < 3; ++i) f.sky[i] = sky_[i], f.ground[i] = ground_[i];
+  f.sky[3] = exposure_;
+  f.ground[3] = static_cast<float>(lightCount_);
   // Spring LOD: the view's planes (rows of viewProj, WebGPU 0..1 depth) and
   // the projection's scale, for on-screen size.
   ++frameIndex_;

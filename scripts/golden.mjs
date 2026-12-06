@@ -76,6 +76,18 @@ const LIT_VIEWS = {
   'lit-emote-posed': { ...VIEWS.face, pose: { ...POSE, expressions: EXPRESSIONS }, lighting: LIGHTING },
 };
 
+// Point lights, extra lights and a hemisphere light against three.js
+// (PointLight with its distance falloff, DirectionalLight, HemisphereLight).
+const POINT = { type: 'point', position: [0.8, 1.6, 1.2], color: [1, 0.85, 0.7], intensity: 12, distance: 6, decay: 2 };
+const FILL = { type: 'directional', position: [3, 1, -2], color: [0.4, 0.5, 1], intensity: 1.5 };
+const DIM = { ...LIGHTING, intensity: 1, ambient: 0.1 };
+const LIGHT_VIEWS = {
+  'light-point': { ...VIEWS.full, lighting: { ...DIM, extra: [POINT] } },
+  'light-point-face': { ...VIEWS.face, pose: POSE, lighting: { ...DIM, intensity: 0.3, extra: [{ ...POINT, position: [-0.3, 1.5, 0.5], intensity: 2, distance: 0 }] } },
+  'light-multi': { ...VIEWS.back, lighting: { ...DIM, extra: [POINT, FILL, { ...POINT, position: [-1, 0.4, -1.5], color: [0.3, 1, 0.4], intensity: 6 }] } },
+  'light-hemisphere': { ...VIEWS.full, lighting: { ...DIM, hemisphere: { sky: [0.6, 0.8, 1], ground: [0.5, 0.3, 0.1], intensity: 2 } } },
+};
+
 // M6: the directional light's shadow map against three.js PCFShadowMap, with
 // three-vrm's MToon multiplying it into its shading term.
 const SHADOW = {
@@ -146,7 +158,7 @@ let failed = false;
 try {
   for (const model of MODELS) {
     if (onlyModel && !model.includes(onlyModel)) continue;
-    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS, ...LIT_VIEWS, ...LOOK_VIEWS, ...SHADOW_VIEWS, ...PBR_VIEWS })) {
+    for (const [view, setup] of Object.entries({ ...VIEWS, ...POSED_VIEWS, ...SPRING_VIEWS, ...LIT_VIEWS, ...LOOK_VIEWS, ...SHADOW_VIEWS, ...PBR_VIEWS, ...LIGHT_VIEWS })) {
       if (only && !view.includes(only)) continue;
       if (setup.onlyModel && setup.onlyModel !== model) continue;
       // A fresh page per comparison, so each starts from a clean GPU device.

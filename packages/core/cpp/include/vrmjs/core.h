@@ -72,6 +72,23 @@ enum {
 // hitRadius, stiffness, gravityPower, dragForce, gravityDir xyz, padding.
 #define VRM_SPRING_PARAM_FLOATS 8
 
+enum {
+  VRM_LIGHT_DIRECTIONAL = 0,  // three.js DirectionalLight
+  VRM_LIGHT_POINT = 1,        // three.js PointLight
+};
+#define VRM_MAX_LIGHTS 4
+
+typedef struct vrm_light_desc {
+  uint32_t type;       // VRM_LIGHT_*
+  // The way the light travels. A point light shines every way; for the key
+  // light this is the direction its shadow map is rendered along.
+  float direction[3];
+  float position[3];   // point lights
+  float color[3];      // linear, already multiplied by intensity
+  float distance;      // point lights: where the light fades out (0: never)
+  float decay;         // point lights: falloff exponent (2 is physical)
+} vrm_light_desc;
+
 typedef struct vrm_spring_collider_desc {
   uint32_t node;
   uint32_t shape;       // VRM_COLLIDER_*
@@ -403,6 +420,16 @@ VRM_API void vrm_world_set_material_color(vrm_world* world, uint32_t material, u
 // intensity). `direction` is the way the light travels.
 VRM_API void vrm_world_set_light(vrm_world* world, const float* direction3, const float* color3);
 VRM_API void vrm_world_set_ambient(vrm_world* world, const float* color3);
+// All lights at once (1 to VRM_MAX_LIGHTS; replaces vrm_world_set_light).
+// The first is the key light, the one that casts the shadow. Returns 0 on
+// invalid input.
+VRM_API uint32_t vrm_world_set_lights(vrm_world* world, uint32_t count, const vrm_light_desc* lights);
+// A hemisphere light, as three.js HemisphereLight pointing up: surfaces
+// facing up get `sky3`, facing down `ground3` (both already multiplied by
+// intensity), blended in between. Added to the ambient light.
+VRM_API void vrm_world_set_hemisphere(vrm_world* world, const float* sky3, const float* ground3);
+// Scales the lit colour before it is encoded for display. Default 1.
+VRM_API void vrm_world_set_exposure(vrm_world* world, float exposure);
 // Configures the light's shadow map. Returns 0 on invalid input.
 VRM_API uint32_t vrm_world_set_shadow(vrm_world* world, const vrm_shadow_desc* desc);
 // The light's view-projection of the last frame (16 floats, column-major,

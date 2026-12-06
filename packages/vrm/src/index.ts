@@ -1,4 +1,13 @@
-export { Engine, type EngineOptions, type Camera, type DirectionalLight, type AmbientLight, type Shadow } from './engine.ts';
+export {
+  Engine,
+  type EngineOptions,
+  type Camera,
+  type Light,
+  type DirectionalLight,
+  type AmbientLight,
+  type HemisphereLight,
+  type Shadow,
+} from './engine.ts';
 export {
   VRM,
   VRMHumanoid,
