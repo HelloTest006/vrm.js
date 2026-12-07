@@ -4,6 +4,12 @@ A fast VRM avatar runtime for the browser. It loads VRM 1.0 and VRM 0.x models a
 
 It covers what [three-vrm](https://github.com/pixiv/three-vrm) does, renders the same image, and is built to stay fast with many avatars on screen.
 
+```sh
+npm install @vrmjs/vrm
+```
+
+On npm as [`@vrmjs/vrm`](https://www.npmjs.com/package/@vrmjs/vrm); the source, documentation, examples and issues are on [GitHub](https://github.com/HelloTest006/vrm.js).
+
 ```ts
 import { Engine, VRM } from '@vrmjs/vrm';
 
@@ -46,6 +52,7 @@ With shadows on, 16 avatars take 31.3 ms in three-vrm and 1.9 ms in VRM.js. Thes
 ## Documentation
 
 - [Getting started](docs/getting-started.md)
+- Packages on npm: [`@vrmjs/vrm`](https://www.npmjs.com/package/@vrmjs/vrm), the library; [`@vrmjs/vmc-bridge`](https://www.npmjs.com/package/@vrmjs/vmc-bridge), an optional relay that carries a tracker's VMC packets to a page
 - [API guide](docs/api.md): engine, avatars, lighting, PBR and environment, scenes, OBS, accessories, physics, animation, custom shaders
 - [Migrating from three-vrm](docs/migrating-from-three-vrm.md)
 - Examples in [`examples/`](examples): `pnpm dev`, then open the printed URL
@@ -57,7 +64,7 @@ With shadows on, 16 avatars take 31.3 ms in three-vrm and 1.9 ms in VRM.js. Thes
 
 ## Status
 
-The packages are not published to npm yet; use them from this repository (see [Getting started](docs/getting-started.md)).
+`npm install @vrmjs/vrm` gets the whole library: one package with no dependencies, the WebAssembly core and the type declarations inside it (see [Getting started](docs/getting-started.md)).
 
 Known limits:
 
@@ -96,6 +103,8 @@ pnpm smoke:rooms     # room models: compression, lights, lightmaps, fog, saving 
 pnpm smoke:stage     # the OBS stage and its control panel, with OBS stood in for
 pnpm smoke:motion    # motion layers on a real avatar
 pnpm test:bridge     # the VMC bridge on its own
+pnpm build:npm       # the package that goes to npm, into build/npm/vrm
+pnpm test:npm        # installs that package into an empty project: types, Vite, no bundler
 pnpm golden          # image comparison against three-vrm (add --backend webgl2)
 ```
 

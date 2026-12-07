@@ -1,6 +1,6 @@
 # @vrmjs/vmc-bridge
 
-Passes a tracker's VMC protocol packets on to web pages.
+Passes a tracker's VMC protocol packets on to web pages. Part of [VRM.js](https://github.com/HelloTest006/vrm.js), where its source and issues are; it works with any page, with or without the library.
 
 VMC travels as OSC over UDP, which a web page cannot receive. The bridge
 listens for the packets and sends each one, unchanged, to every page

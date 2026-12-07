@@ -1,8 +1,15 @@
 {
   "name": "@vrmjs/vmc-bridge",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Passes VMC protocol packets (UDP) on to web pages (WebSocket), for VRM.js",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HelloTest006/vrm.js.git",
+    "directory": "packages/vmc-bridge"
+  },
+  "homepage": "https://github.com/HelloTest006/vrm.js/tree/main/packages/vmc-bridge#readme",
+  "bugs": "https://github.com/HelloTest006/vrm.js/issues",
   "type": "module",
   "bin": {
     "vmc-bridge": "bridge.mjs"
