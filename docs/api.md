@@ -162,6 +162,46 @@ vrm.actions;                                              // what is playing
 
 Animations drive bones, expressions and look-at, and blend with each other and with what you set by hand, like three.js `AnimationMixer` actions. A clip is uploaded once and can play on any number of avatars.
 
+### Other animation formats
+
+`VRMAnimation.load` reads more than `.vrma`. It tells the format from the file's contents, not its name:
+
+| File | What is read |
+| --- | --- |
+| `.vrma` (VRMC_vrm_animation) | Bones, expressions and look-at, as they are. |
+| `.fbx`, binary (Mixamo, Blender, Maya, motion libraries) | The skeleton's rotation curves and the hips' motion. Text FBX is refused with a message saying so. |
+| `.bvh` (motion capture) | The same. |
+| `.glb` with a skeleton, or a `.vrm` that carries animations | The same. |
+
+```ts
+const dance = await VRMAnimation.load('/dance.fbx', { engine });        // a Mixamo download, say
+vrm.play(dance);
+
+const clips = await VRMAnimation.loadAll('/character.glb', { engine }); // every animation of the file
+clips.map((clip) => clip.name);                                         // ['idle', 'walk', 'run']
+const run = await VRMAnimation.load('/character.glb', { engine, index: 2 });
+```
+
+Everything but `.vrma` is made for some other skeleton, so it is retargeted onto the VRM humanoid as it loads; the result plays on any avatar, like a `.vrma`. Only bone rotations and the hips' position come across: these formats have nothing that maps to VRM expressions or look-at.
+
+- **Which bone is which** is worked out from the names of the file's joints: VRM's and Unity's names, Mixamo's (`mixamorig:LeftForeArm`), 3ds Max Biped's (`Bip001 L Forearm`), VRoid's (`J_Bip_L_LowerArm`), Blender's (`forearm.L`) and the usual motion-capture ones (`LeftElbow`, `lShin`). A `.vrm` or `.glb` that says which nodes are its humanoid bones is taken at its word. A wrong guess shows in `animation.warnings` or on screen; `bones` puts it right.
+- **Naming bones yourself**, for a skeleton whose names say nothing, or where a guess is wrong: `bones` maps humanoid bones to the file's joint names. Bones you do not list are still found by name; `null` leaves one out.
+
+  ```ts
+  await VRMAnimation.load('/capture.bvh', {
+    engine,
+    bones: { hips: 'Root_M', leftUpperArm: 'Bone.017', jaw: null },
+  });
+  ```
+
+- **How the file stands** does not matter: a skeleton that is Z-up or faces another way is turned, and its size (centimetres, metres, inches) is taken out, because the hips move in units of the skeleton's own hip height.
+- **Rest pose**: a skeleton that rests in a T-pose is retargeted exactly as three-vrm's Mixamo example does it. One that rests in another pose (arms down in an A-pose, elbows bent, sitting, or caught in the first frame of its motion) has the difference taken out, bone by bone, so the avatar's limbs point where the source's do. What cannot be told from a skeleton alone is how such a limb is twisted about its own length, and whether a skeleton that rests lying down is lying or is standing with another axis up; it is taken to be standing.
+- **Joints that are not bones**: twist and helper joints between two bones, and a root above the hips that carries the whole character, are counted into the bone below them, so their motion is kept. Joints that hang off the side of the skeleton (finger tips, props) are left out.
+- **FBX pivots** (rotation and scaling pivots and offsets, as Maya and 3ds Max write them) are applied.
+- `animation.warnings` says what was left out or adjusted (joints that are not bones, a turned skeleton, a rest pose that is not a T-pose).
+
+The file needs a hips joint. Compressed FBX files are unpacked with the browser's `DecompressionStream`, which every current browser has.
+
 ## Motion layers
 
 `vrm.motion` is for motion that comes from code: tracking data, a head that

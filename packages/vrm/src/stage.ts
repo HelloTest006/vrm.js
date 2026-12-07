@@ -22,7 +22,7 @@ export interface StageState {
   /** A scene file (see `Scene.load`): a URL, or `file:scene`. */
   scene: string | null;
   sceneName: string;
-  /** A .vrma animation: a URL, or `file:animation`. */
+  /** An animation (.vrma, .bvh, binary .fbx, .glb): a URL, or `file:animation`. */
   animation: string | null;
   animationName: string;
   framing: StageFraming;

@@ -59,7 +59,7 @@
       <label class="check"><input type="checkbox" data-state="blink" /> Blink</label>
       <label class="check"><input type="checkbox" data-state="lookAtCamera" /> Look at camera</label>
       <div class="name" id="animationName">no animation</div>
-      <div class="buttons"><button id="animationFile">Animation file… (.vrma)</button><button id="animationClear">Stop</button></div>
+      <div class="buttons"><button id="animationFile">Animation file… (.vrma, .bvh, .fbx)</button><button id="animationClear">Stop</button></div>
 
       <h2>Scene and light</h2>
       <div class="name" id="sceneName">no scene</div>
@@ -91,7 +91,7 @@
       </div>
       <input type="file" id="pickModel" accept=".vrm,.glb" hidden />
       <input type="file" id="pickScene" accept=".vrmscene,.zip,.json" hidden />
-      <input type="file" id="pickAnimation" accept=".vrma" hidden />
+      <input type="file" id="pickAnimation" accept=".vrma,.bvh,.fbx" hidden />
     </main>
     <script type="module" src="./control.ts"></script>
   </body>

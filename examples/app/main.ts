@@ -1,5 +1,5 @@
 // A simple VRM viewer: open or drop a model, orbit around it, try its
-// expressions, play .vrma animations. `?model=<url>` loads a model at start,
+// expressions, play animations (.vrma, .bvh, .fbx). `?model=<url>` loads a model at start,
 // `?backend=webgl2` (or webgpu) picks the renderer.
 import { Engine, Scene, VRM, VRMAnimation, type Scenery, type ToneMapping, type VRMAnimationAction, type VRMSource } from '@vrmjs/vrm';
 import { demoRoom } from './room.ts';
@@ -12,6 +12,7 @@ declare global {
       scene: Scene;
       vrm: () => VRM | null;
       Scene: typeof Scene;
+      VRMAnimation: typeof VRMAnimation;
       demoRoom: typeof demoRoom;
       addScenery: (source: File | string, others?: File[]) => Promise<void>;
     };
@@ -359,7 +360,7 @@ function openFiles(engine: Engine, files: File[]): void {
   for (const file of files) {
     const name = file.name.toLowerCase();
     let task: Promise<void> | null = null;
-    if (name.endsWith('.vrma')) task = loadAnimation(engine, file, file.name);
+    if (/\.(vrma|bvh|fbx)$/.test(name)) task = loadAnimation(engine, file, file.name);
     else if (name.endsWith('.vrm')) task = loadModel(engine, file, file.name);
     // A plain .glb or .gltf is scenery.
     else if (name.endsWith('.glb') || name.endsWith('.gltf')) task = addScenery(file, files);
@@ -416,7 +417,7 @@ try {
   let frames = 0;
   let since = performance.now();
   scene = new Scene(engine);
-  window.app = { engine, scene, vrm: () => vrm, Scene, demoRoom, addScenery };
+  window.app = { engine, scene, vrm: () => vrm, Scene, VRMAnimation, demoRoom, addScenery };
   engine.onFrame = (dt) => {
     stepGlide(dt);
     applyCamera(engine);

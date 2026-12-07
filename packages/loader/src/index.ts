@@ -37,6 +37,11 @@ export {
   type ColliderShapeName,
 } from './springs.ts';
 export { readNodeConstraints, type NodeConstraint, type NodeConstraintType, type RollAxis, type AimAxis } from './constraints.ts';
+export { loadAnimationFile, animationFormat, type AnimationFormat } from './import.ts';
+export { retarget, guessHumanBones, resolveHumanBones, type Rig, type RigNode, type RigClip, type RigTrack, type RetargetOptions } from './retarget.ts';
+export { parseBvh } from './bvh.ts';
+export { parseFbx } from './fbx.ts';
+export { parseGltfRig } from './gltfrig.ts';
 export {
   loadAnimations,
   HUMAN_BONE_PARENTS,

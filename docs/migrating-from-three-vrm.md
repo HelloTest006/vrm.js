@@ -91,6 +91,7 @@ What went away: the loader plugin, the `VRMUtils` optimisation calls (the loader
 | `firstPerson.setup()` + camera layers | `vrm.view = 'firstPerson' \| 'thirdPerson' \| 'all'` |
 | `nodeConstraintManager` | `vrm.constraints` (runs by itself) |
 | `VRMAnimationLoaderPlugin` + `createVRMAnimationClip` + `AnimationMixer` | `VRMAnimation.load(source, { engine })` + `vrm.play(animation, options)` |
+| `FBXLoader` / `BVHLoader` + your own retargeting (the Mixamo example's `loadMixamoAnimation`) | `VRMAnimation.load('/dance.fbx', { engine })`: retargeted as it loads |
 | `action.crossFadeTo`, `fadeIn`, `time`, `timeScale`, `weight` | `action.crossFadeTo`, `fadeTo`, `time`, `speed`, `weight` |
 | `MToonMaterial` uniforms | `vrm.materials.setColor(type, rgba, material?)` |
 | `onBeforeCompile` / a custom material | `engine.createShader(wgslHooks)` + `vrm.materials.setShader(shader)` |
