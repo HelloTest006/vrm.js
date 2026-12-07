@@ -29,6 +29,7 @@ export {
   type ModelFiles,
   type VRMLoadOptions,
 } from './vrm.ts';
+export { VRMMotion, MotionLayer, type MotionLayerOptions } from './motion.ts';
 export { Scenery, type SceneryPlacement, type SceneryLoadOptions } from './scenery.ts';
 export { Scene, type SceneDescription, type SceneryDescription, type SceneLoadOptions, type SceneSaveOptions } from './scene.ts';
 export { VRMAnimation, VRMAnimationAction, type VRMAnimationLoadOptions, type PlayOptions } from './animation.ts';

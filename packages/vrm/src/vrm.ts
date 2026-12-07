@@ -43,6 +43,7 @@ import {
 } from '@vrmjs/loader';
 import type { Engine } from './engine.ts';
 import { playOn, type PlayOptions, type VRMAnimation, type VRMAnimationAction } from './animation.ts';
+import { VRMMotion } from './motion.ts';
 import { CoreView, fileResolver, readSource, type ModelFiles, type VRMSource } from './view.ts';
 
 export type { VRMSource, ModelFiles } from './view.ts';
@@ -449,13 +450,21 @@ export class VRMMaterials {
  */
 export class VRMLookAt {
   readonly type: 'bone' | 'expression';
+  /**
+   * The avatar's own measure of its gaze, per direction: `inputMaxValue`
+   * is the yaw or pitch in degrees at which the eyes are fully turned, and
+   * `outputScale` what they do then (degrees of eye rotation for 'bone',
+   * an expression weight for 'expression').
+   */
+  readonly rangeMaps: Readonly<Record<'horizontalInner' | 'horizontalOuter' | 'verticalDown' | 'verticalUp', { inputMaxValue: number; outputScale: number }>>;
   readonly #world: World;
   readonly #avatar: number;
   readonly #state: CoreView;
   #enabled = true;
 
   /** @internal */
-  constructor(world: World, avatar: number, type: 'bone' | 'expression', state: CoreView) {
+  constructor(world: World, avatar: number, type: 'bone' | 'expression', state: CoreView, rangeMaps: VRMLookAt['rangeMaps']) {
+    this.rangeMaps = rangeMaps;
     this.#world = world;
     this.#avatar = avatar;
     this.type = type;
@@ -626,6 +635,8 @@ export class VRM {
   readonly materials: VRMMaterials;
   /** Eye gaze, or null when the model has no lookAt settings. */
   readonly lookAt: VRMLookAt | null;
+  /** Motion layers: tracking, procedural motion and the like, laid over the pose and the animations. */
+  readonly motion: VRMMotion;
   readonly constraints: VRMConstraints;
   readonly nodeNames: readonly string[];
   /** Load-time notes about skipped or approximated content. */
@@ -694,7 +705,12 @@ export class VRM {
     const lookAt = model.vrm?.lookAt;
     this.lookAt =
       lookAt && uploaded.lookAt
-        ? new VRMLookAt(world, this.handle, lookAt.type, new CoreView(memory, () => world.lookAtState(this.handle)))
+        ? new VRMLookAt(world, this.handle, lookAt.type, new CoreView(memory, () => world.lookAtState(this.handle)), {
+            horizontalInner: { ...lookAt.rangeMapHorizontalInner },
+            horizontalOuter: { ...lookAt.rangeMapHorizontalOuter },
+            verticalDown: { ...lookAt.rangeMapVerticalDown },
+            verticalUp: { ...lookAt.rangeMapVerticalUp },
+          })
         : null;
     this.constraints = new VRMConstraints(
       world,
@@ -703,6 +719,16 @@ export class VRM {
       new CoreView(memory, () => world.constraintWeights(this.handle)),
     );
     this.#actionView = new CoreView(memory, () => world.actions(this.handle));
+    const motionView = new CoreView(memory, () => world.motionOverlay(this.handle));
+    this.motion = new VRMMotion({
+      expressionNames: this.expressions.names,
+      nodeNames: this.nodeNames,
+      overlay: () => motionView.get(),
+      nodeOverlay: (count) => world.nodeMotion(this.handle, count),
+      finalPose: () => (this.humanoid ? world.finalPose(this.handle) : null),
+      finalExpressions: () => world.finalExpressions(this.handle),
+      schedule: (task) => engine.addFrameTask(task),
+    });
     this.#expressionHandles = new Map(this.expressions.names.map((name, i) => [name, i + 1]));
   }
 
@@ -913,6 +939,7 @@ export class VRM {
     this.#attachedTo?.detach(this);
     for (const accessory of this.#attachments) accessory.#attachedTo = null;
     this.#attachments.clear();
+    this.motion.dispose();
     const { world } = this.engine;
     const r = this.#resources;
     world.destroyAvatar(r.avatar);

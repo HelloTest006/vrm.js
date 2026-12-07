@@ -1818,6 +1818,7 @@ bool World::setHumanoid(uint32_t handle, const int32_t* boneNodes) {
   hipsPosition[2] = rest[hips].m[14];
   hipsPosition[3] = 0.0f;
   h->restHipsY = hipsPosition[1];
+  std::memcpy(h->final, h->pose, sizeof h->final);
   a->humanoid = std::move(h);
   return true;
 }
@@ -1923,6 +1924,43 @@ uint32_t World::addExpression(uint32_t handle, const vrm_expression_desc& desc) 
   a->expressionAccum.push_back(0.0f);
   a->expressionAccumWeight.push_back(0.0f);
   return static_cast<uint32_t>(a->expressions.size());
+}
+
+float* World::nodeMotion(uint32_t handle, uint32_t count) {
+  Avatar* a = avatar(handle);
+  if (!a || count > a->parents.size() * 4) return nullptr;
+  const size_t size = size_t(count) * VRM_NODE_MOTION_FLOATS;
+  if (a->nodeMotion.size() != size) {
+    a->nodeMotion.assign(size, 0.0f);
+    a->nodeMotionSaved.assign(size_t(count) * 4, 0.0f);
+    for (uint32_t i = 0; i < count; ++i) a->nodeMotion[i * VRM_NODE_MOTION_FLOATS] = -1.0f;  // no node
+  }
+  return count ? a->nodeMotion.data() : nullptr;
+}
+
+const float* World::finalPose(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  return a && a->humanoid ? a->humanoid->final : nullptr;
+}
+
+const float* World::finalExpressions(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  return a ? a->expressionInput.data() : nullptr;
+}
+
+float* World::motionOverlay(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  if (!a) return nullptr;
+  const size_t size = VRM_MOTION_EXPRESSIONS + a->expressionWeights.size() * VRM_MOTION_EXPRESSION_FLOATS;
+  if (a->motion.size() != size) {
+    a->motion.assign(size, 0.0f);
+    // Identity rotations: a zeroed overlay changes nothing.
+    for (int b = 0; b < VRM_HUMAN_BONE_COUNT; ++b) {
+      a->motion[b * VRM_MOTION_BONE_FLOATS + 3] = 1.0f;
+      a->motion[b * VRM_MOTION_BONE_FLOATS + 8] = 1.0f;
+    }
+  }
+  return a->motion.data();
 }
 
 float* World::expressionWeights(uint32_t handle) {
@@ -2235,6 +2273,13 @@ VRMJS_STAGE void World::applyLookAt(Avatar& a) {
   const Humanoid& h = *a.humanoid;
   float yaw = a.lookInput[0], pitch = a.lookInput[1];
   if (l.state[5] != 0) lookAtYawPitch(l, worldOf(rigNodes(a), h.boneNodes[5]), l.state + 2, yaw, pitch);
+  if (!a.motion.empty()) {
+    // The overlay's gaze wins over the target by its weight.
+    const float* look = a.motion.data() + VRM_MOTION_LOOK;
+    const float weight = std::min(std::max(look[2], 0.0f), 1.0f);
+    yaw += (look[0] - yaw) * weight + look[3];
+    pitch += (look[1] - pitch) * weight + look[4];
+  }
   if (!std::isfinite(yaw) || !std::isfinite(pitch)) yaw = pitch = 0;
   l.state[6] = yaw;
   l.state[7] = pitch;
@@ -2458,6 +2503,90 @@ VRMJS_STAGE const float* World::animate(Avatar& a, float dt) {
     std::memcpy(out, hips, 3 * sizeof(float));
   }
   return h->posed;
+}
+
+// Lays the motion overlay over the pose the animations left: each bone is
+// turned towards the overlay's rotation by its weight, then turned further
+// by the added rotation. Returns the pose to apply.
+VRMJS_STAGE const float* World::overlayPose(Avatar& a, const float* pose) {
+  Humanoid* h = a.humanoid.get();
+  if (a.motion.empty() || !h || !pose) return pose;
+  const float* m = a.motion.data();
+  bool copied = pose == h->posed;
+  const auto own = [&]() {
+    if (!copied) std::memcpy(h->posed, pose, sizeof h->posed), copied = true;
+  };
+  for (int b = 0; b < VRM_HUMAN_BONE_COUNT; ++b) {
+    const float* o = m + b * VRM_MOTION_BONE_FLOATS;
+    const float weight = o[4];
+    const bool added = o[5] != 0 || o[6] != 0 || o[7] != 0;
+    if (!(weight > 0) && !added) continue;
+    own();
+    float* out = h->posed + b * 4;
+    math::Quat q = math::normalize({out[0], out[1], out[2], out[3]});
+    if (weight > 0) q = math::slerp(q, math::normalize({o[0], o[1], o[2], o[3]}), std::min(weight, 1.0f));
+    // On top, about the bone's own axes as it now stands (what three.js's additive blending does):
+    // a nod stays a nod whichever way the head is turned.
+    if (added) q = math::mul(q, math::normalize({o[5], o[6], o[7], o[8]}));
+    if (!std::isfinite(q.x + q.y + q.z + q.w)) continue;
+    out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
+  }
+  const float* hips = m + VRM_MOTION_HIPS;
+  if (hips[3] > 0 || hips[4] != 0 || hips[5] != 0 || hips[6] != 0) {
+    own();
+    float* out = h->posed + VRM_HUMAN_BONE_COUNT * 4;
+    const float weight = std::min(std::max(hips[3], 0.0f), 1.0f);
+    for (int k = 0; k < 3; ++k) {
+      const float value = out[k] + (hips[k] - out[k]) * weight + hips[4 + k];
+      if (std::isfinite(value)) out[k] = value;
+    }
+  }
+  return copied ? h->posed : pose;
+}
+
+// The same for expressions, after look-at has had its say.
+VRMJS_STAGE void World::overlayExpressions(Avatar& a) {
+  if (a.motion.empty()) return;
+  const float* m = a.motion.data() + VRM_MOTION_EXPRESSIONS;
+  const size_t count = std::min(a.expressionInput.size(), (a.motion.size() - VRM_MOTION_EXPRESSIONS) / VRM_MOTION_EXPRESSION_FLOATS);
+  for (size_t i = 0; i < count; ++i, m += VRM_MOTION_EXPRESSION_FLOATS) {
+    const float weight = std::min(std::max(m[1], 0.0f), 1.0f);
+    if (weight == 0 && m[2] == 0) continue;
+    // Layers that add up stay within what an expression is made for (three-vrm clamps the same way).
+    const float value = a.expressionInput[i] + (m[0] - a.expressionInput[i]) * weight + m[2];
+    if (std::isfinite(value)) a.expressionInput[i] = std::min(std::max(value, 0.0f), 1.0f);
+  }
+}
+
+// Rotations laid over any node, in its own local space. The node's transform is the application's
+// to keep, so what is replaced is set aside and put back once the frame has used it.
+VRMJS_STAGE void World::applyNodeMotion(Avatar& a) {
+  const size_t count = a.nodeMotion.size() / VRM_NODE_MOTION_FLOATS;
+  const size_t nodes = a.parents.size();
+  for (size_t i = 0; i < count; ++i) {
+    const float* m = &a.nodeMotion[i * VRM_NODE_MOTION_FLOATS];
+    float* saved = &a.nodeMotionSaved[i * 4];
+    saved[3] = std::numeric_limits<float>::quiet_NaN();  // nothing to put back
+    if (!(m[0] >= 0) || m[0] >= float(nodes)) continue;
+    float* trs = &a.trs[size_t(m[0]) * 10];
+    const bool added = m[6] != 0 || m[7] != 0 || m[8] != 0;
+    if (!(m[5] > 0) && !added) continue;
+    math::Quat q = math::normalize({trs[3], trs[4], trs[5], trs[6]});
+    if (m[5] > 0) q = math::slerp(q, math::normalize({m[1], m[2], m[3], m[4]}), std::min(m[5], 1.0f));
+    if (added) q = math::mul(q, math::normalize({m[6], m[7], m[8], m[9]}));
+    if (!std::isfinite(q.x + q.y + q.z + q.w)) continue;
+    std::memcpy(saved, trs + 3, 4 * sizeof(float));
+    trs[3] = q.x, trs[4] = q.y, trs[5] = q.z, trs[6] = q.w;
+  }
+}
+
+VRMJS_STAGE void World::restoreNodeMotion(Avatar& a) {
+  const size_t count = a.nodeMotion.size() / VRM_NODE_MOTION_FLOATS;
+  for (size_t i = 0; i < count; ++i) {
+    const float* saved = &a.nodeMotionSaved[i * 4];
+    if (saved[3] != saved[3]) continue;
+    std::memcpy(&a.trs[size_t(a.nodeMotion[i * VRM_NODE_MOTION_FLOATS]) * 10 + 3], saved, 4 * sizeof(float));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3016,11 +3145,16 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
       }
       continue;
     }
-    const float* pose = animate(*a, dt);
+    const float* pose = overlayPose(*a, animate(*a, dt));
+    if (a->humanoid && pose) std::memcpy(a->humanoid->final, pose, sizeof a->humanoid->final);
     if (a->humanoid && a->humanoid->enabled) applyHumanoid(*a, pose);
     if (a->lookAt && a->lookAt->enabled) applyLookAt(*a);
+    overlayExpressions(*a);
+    const bool nodeMotion = !a->nodeMotion.empty();
+    if (nodeMotion) applyNodeMotion(*a);
     if (a->constraints && a->constraintsEnabled) a->constraints->update(rigNodes(*a));
     updateTransforms(*a);
+    if (nodeMotion) restoreNodeMotion(*a);
     if (a->springs && a->springsEnabled) runSprings(*a, dt);
     evaluateExpressions(*a);
     updatePalette(*a);

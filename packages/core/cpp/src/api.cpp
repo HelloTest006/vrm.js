@@ -193,6 +193,22 @@ float* vrm_avatar_expression_weights(vrm_world* world, uint32_t avatar) {
   return world->impl.expressionWeights(avatar);
 }
 
+float* vrm_avatar_motion_overlay(vrm_world* world, uint32_t avatar) {
+  return world->impl.motionOverlay(avatar);
+}
+
+float* vrm_avatar_node_motion(vrm_world* world, uint32_t avatar, uint32_t count) {
+  return world->impl.nodeMotion(avatar, count);
+}
+
+const float* vrm_avatar_final_pose(vrm_world* world, uint32_t avatar) {
+  return world->impl.finalPose(avatar);
+}
+
+const float* vrm_avatar_final_expressions(vrm_world* world, uint32_t avatar) {
+  return world->impl.finalExpressions(avatar);
+}
+
 uint32_t vrm_avatar_add_spring_collider(vrm_world* world, uint32_t avatar, const vrm_spring_collider_desc* desc) {
   return desc ? world->impl.addSpringCollider(avatar, *desc) : 0;
 }

@@ -305,6 +305,7 @@ export class Engine {
   #lightKey = '';
   #viewKey = '';
   readonly #lightSources = new Set<() => readonly Light[]>();
+  readonly #frameTasks = new Set<(dt: number) => void>();
   #tooManyLights = false;
   #environmentTexture = 0;
   #environmentLoad = 0;
@@ -328,6 +329,7 @@ export class Engine {
   /** Steps and renders one frame. `start()` calls this for you. */
   renderFrame(dt: number): void {
     this.onFrame?.(dt);
+    for (const task of this.#frameTasks) task(dt);
     const ratio = Math.min(globalThis.devicePixelRatio || 1, this.#maxPixelRatio);
     this.backend.resize(Math.round(this.canvas.clientWidth * ratio), Math.round(this.canvas.clientHeight * ratio));
 
@@ -417,6 +419,16 @@ export class Engine {
       this.#flight = null;
       this.camera = target;
     }
+  }
+
+  /**
+   * @internal Work done every frame, after `onFrame` and before the frame
+   * is stepped (motion layers are composed here). Returns the function that
+   * removes it again.
+   */
+  addFrameTask(task: (dt: number) => void): () => void {
+    this.#frameTasks.add(task);
+    return () => void this.#frameTasks.delete(task);
   }
 
   /**

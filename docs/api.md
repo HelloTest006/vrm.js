@@ -162,6 +162,104 @@ vrm.actions;                                              // what is playing
 
 Animations drive bones, expressions and look-at, and blend with each other and with what you set by hand, like three.js `AnimationMixer` actions. A clip is uploaded once and can play on any number of avatars.
 
+## Motion layers
+
+`vrm.motion` is for motion that comes from code: tracking data, a head that
+follows the mouse, breathing, a nod on a chat message. Each source gets a
+layer, and layers are laid over the avatar instead of overwriting each
+other.
+
+```ts
+const face = vrm.motion.layer({ name: 'face', smoothing: 0.06 });
+
+// Whenever data arrives, at any rate:
+face.setEuler('head', pitch, yaw, roll);      // radians, as humanoid.setEuler
+face.setExpression('aa', mouthOpen);          // 0-1
+face.setExpression('blink', blink);
+face.setLookAt(eyeYaw, eyePitch);             // degrees
+
+// When the data stops:
+face.fadeTo(0, 0.4);                          // what is underneath shows again
+```
+
+From the bottom up, an avatar's pose is what you set by hand (`vrm.humanoid`,
+`vrm.expressions`, `vrm.lookAt`), then the animations playing, then the
+layers in the order they were added. A layer covers only what it has set,
+by its `weight`: here the face layer has the head and the mouth, and an
+animation playing underneath keeps the rest of the body. Values stay until
+they are set again or cleared (`clearRotation`, `clearExpression`,
+`clearLookAt`, `clearHipsPosition`, or `clear()` for all of it).
+
+| On a layer | |
+| --- | --- |
+| `setRotation(bone, x, y, z, w)`, `setEuler(bone, x, y, z)` | A bone's rotation, in normalized space like the humanoid's |
+| `setHipsPosition(x, y, z)` | Where the hips are, in avatar space |
+| `setExpression(name, value)` | An expression's value; names the avatar lacks are ignored |
+| `setLookAt(yaw, pitch)` | Where the eyes look, in degrees; wins over a look-at target. In an `'add'` layer, degrees added to wherever they look |
+| `setNodeRotation(node, x, y, z, w)` | The rotation of any node, by index or name, for what the humanoid does not cover (a tail, ears); in the node's own local space |
+| `weight`, `fadeTo(weight, seconds)` | How much of the layer shows |
+| `getRotation(bone)`, `getNodeRotation(node)`, `getExpression(name)`, `getHipsPosition()`, `getLookAt()` | What was last set, or `null` when the layer does not hold it; `bones` and `expressions` list what it holds |
+| `smoothing` | Seconds the layer takes to catch up with what was set. Tracking data often arrives slower than the picture is drawn; 0.05 to 0.1 hides the steps |
+| `blend` | Seconds a bone, expression or gaze takes to come in when first set and to go when cleared, instead of jumping |
+| `moveTo(index)`, `index` | Where the layer comes among the others: 0 is the bottom, `Infinity` the top |
+| `follow` | `'ease'` (default) or `'linear'`: with `'linear'` a value arrives exactly `smoothing` seconds after it was set, at an even pace, which plays stepped data back as continuous motion |
+| `remove(seconds?)` | Takes the layer off, at once or after fading it out |
+
+A layer made with `mode: 'add'` adds to what is underneath instead of
+replacing it: a rotation turns the bone further, about the bone's own axes
+as it then stands (so a nod stays a nod whichever way the head is turned),
+and an expression value or hips offset is summed. This is the blending of
+three.js's additive animation actions. It suits small motion on top of
+anything:
+
+```ts
+const breath = vrm.motion.layer({ mode: 'add' });
+engine.onFrame = () => breath.setEuler('chest', Math.sin(performance.now() / 700) * 0.02, 0, 0);
+```
+
+Added rotations go on after all the replacing layers, whatever the order
+they were made in. `vrm.motion.layers` lists the layers, bottom first,
+`vrm.motion.find(name)` gets one by name, and `vrm.motion.clear()` takes
+them all off.
+
+What the layers and the animations came to can be read back:
+`vrm.motion.getRotation(bone)`, `getHipsPosition()` and
+`getExpression(name)` give the values the last frame drew (where
+`vrm.humanoid` and `vrm.expressions` give only what you set by hand), and
+`vrm.lookAt.appliedYaw` / `appliedPitch` the gaze.
+
+Two things to know. Expression values that layers produce are kept within
+0 to 1, however much is added. And node rotations set on a layer leave
+`vrm.nodeTransforms` as it was; spring bones run after the layers, so on a
+node that is a spring joint the spring has the last word.
+
+### Tracking data
+
+VRM.js does not track faces or receive tracker protocols itself: like
+three-vrm, it gives you the avatar to drive, and a layer is the place to
+drive it from. Whatever brings the data (a VMC or OSC receiver behind a
+WebSocket, a camera model, a controller) sets it on a layer as it arrives.
+For VMC, whose UDP packets a page cannot receive, `npx @vrmjs/vmc-bridge`
+passes them on over a WebSocket unchanged (see `packages/vmc-bridge`);
+reading them is yours to write:
+
+```ts
+const tracking = vrm.motion.layer({ name: 'tracking', smoothing: 0.08, follow: 'linear', blend: 0.3 });
+source.onPose = (pose) => {
+  for (const [bone, q] of pose.bones) tracking.setRotation(bone, ...q);
+  for (const [name, value] of pose.expressions) tracking.setExpression(name, value);
+};
+source.onLost = () => tracking.fadeTo(0, 0.4);
+source.onFound = () => tracking.fadeTo(1, 0.4);
+```
+
+Trackers often send fewer updates than the page draws frames. With
+`follow: 'linear'` and `smoothing` at the time between updates, each update
+is reached at an even pace, so motion is continuous, one update behind.
+Rotations are in VRM's normalized space (+Y up, +Z forward, right-handed);
+data from Unity-based trackers has X mirrored, so a quaternion `(x, y, z, w)`
+becomes `(x, -y, -z, w)`.
+
 ## Lighting
 
 ```ts
@@ -495,7 +593,7 @@ await far.obs('SetCurrentProgramScene', { sceneName: 'Game' });   // and OBS its
 
 Messages are anything structured-cloneable; files and binary data only travel between pages of the same browser.
 
-Limits for now: there is no face or body tracking, so the avatar moves by idle motion, animations and what the panel sets; and the frame reaches OBS through its browser, not through Spout, NDI or a virtual camera of its own.
+Limits for now: there is no face or body tracking, so the avatar moves by idle motion, animations, what the panel sets and what your own code feeds its [motion layers](#motion-layers); and the frame reaches OBS through its browser, not through Spout, NDI or a virtual camera of its own.
 
 ## Accessories
 
