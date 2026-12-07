@@ -1,5 +1,5 @@
 import { ACTION_FLOATS, ActionState, Channel, Interpolation, type TrackDesc, type World } from '@vrmjs/core';
-import { HUMAN_BONES, loadAnimations, type AnimationInterpolation, type VrmAnimationData } from '@vrmjs/loader';
+import { HUMAN_BONES, loadAnimationFile, type AnimationInterpolation, type HumanBoneName, type VrmAnimationData } from '@vrmjs/loader';
 import type { Engine } from './engine.ts';
 import { CoreView, readSource, type VRMSource } from './view.ts';
 
@@ -8,6 +8,12 @@ export interface VRMAnimationLoadOptions {
   signal?: AbortSignal;
   /** Which animation of the file to load (default 0). */
   index?: number;
+  /**
+   * For files that are not .vrma: which node of the file's skeleton is which
+   * humanoid bone, by node name, where the names do not say it themselves
+   * (`null` leaves a bone out). Bones not listed are found by name.
+   */
+  bones?: Partial<Record<HumanBoneName, string | null>>;
 }
 
 const INTERPOLATION: Record<AnimationInterpolation, Interpolation> = {
@@ -18,8 +24,10 @@ const INTERPOLATION: Record<AnimationInterpolation, Interpolation> = {
 const BONE_INDEX = new Map<string, number>(HUMAN_BONES.map((name, i) => [name, i]));
 
 /**
- * A VRM animation (.vrma, VRMC_vrm_animation), uploaded once to an engine's
- * world and playable on any number of its avatars with `vrm.play()`.
+ * An animation for VRM avatars, uploaded once to an engine's world and
+ * playable on any number of its avatars with `vrm.play()`. Loaded from a
+ * .vrma file (VRMC_vrm_animation), or from a .bvh, binary .fbx (Mixamo and
+ * the like) or .glb file, whose motion is retargeted onto the VRM humanoid.
  */
 export class VRMAnimation {
   readonly engine: Engine;
@@ -60,14 +68,24 @@ export class VRMAnimation {
     this.duration = engine.world.clipDuration(this.handle);
   }
 
-  /** Loads a .vrma file into `options.engine`'s world. */
+  /** Loads an animation file (.vrma, .bvh, binary .fbx, .glb) into `options.engine`'s world. */
   static async load(source: VRMSource, options: VRMAnimationLoadOptions): Promise<VRMAnimation> {
     const bytes = await readSource(source, options.signal);
     const warnings: string[] = [];
-    const animations = loadAnimations(bytes, warnings);
+    const animations = await loadAnimationFile(bytes, options.bones ? { bones: options.bones } : {}, warnings);
+    options.signal?.throwIfAborted();
     const data = animations[options.index ?? 0];
     if (!data) throw new Error(`VRM.js: the file has no animation ${options.index ?? 0}`);
     return new VRMAnimation(options.engine, data, warnings);
+  }
+
+  /** Loads every animation of a file (a .glb or .fbx may hold several), in the file's order; `index` is not used. */
+  static async loadAll(source: VRMSource, options: VRMAnimationLoadOptions): Promise<VRMAnimation[]> {
+    const bytes = await readSource(source, options.signal);
+    const warnings: string[] = [];
+    const animations = await loadAnimationFile(bytes, options.bones ? { bones: options.bones } : {}, warnings);
+    options.signal?.throwIfAborted();
+    return animations.map((data) => new VRMAnimation(options.engine, data, warnings));
   }
 
   /** Frees the clip; actions playing it stop. */

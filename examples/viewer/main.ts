@@ -169,13 +169,14 @@ function idle(dt: number): void {
   }
 }
 
-// ---- Animation (.vrma): plays over the idle motion, fading in and out ----
+// ---- Animation (.vrma, .bvh, .fbx, .glb): plays over the idle motion, fading in and out ----
 let animation: VRMAnimation | null = null;
 let action: VRMAnimationAction | null = null;
 
 async function setAnimation(engine: Engine, source: VRMSource | null): Promise<void> {
   if (source !== null) {
-    const next = await VRMAnimation.load(source, { engine });
+    // `?clip=2` picks another animation of a file that has several.
+    const next = await VRMAnimation.load(source, { engine, index: Number(params.get('clip') ?? 0) });
     for (const warning of next.warnings) console.warn(warning);
     action = null; // disposing the old clip stops its actions
     animation?.dispose();
@@ -306,12 +307,21 @@ try {
     e.preventDefault();
     document.body.classList.remove('dragging');
     const file = e.dataTransfer?.files[0];
-    if (file?.name.toLowerCase().endsWith('.vrma')) {
+    const name = file?.name.toLowerCase() ?? '';
+    if (file && /\.(vrma|bvh|fbx)$/.test(name)) {
+      // Motion-capture and Mixamo files are retargeted onto the avatar as they load.
       playAnimation.checked = true;
       setAnimation(engine, file).catch(showError);
-    } else if (file?.name.toLowerCase().endsWith('.glb')) {
-      // A plain glTF model is an accessory: it goes on the chosen bone.
-      addAccessory(engine, file, { bone: bonePicker.value as NonNullable<AttachOptions['bone']> }).catch(showError);
+    } else if (file && name.endsWith('.glb')) {
+      // A .glb with a humanoid skeleton and animations is an animation; any other is an
+      // accessory, which goes on the chosen bone.
+      setAnimation(engine, file).then(
+        () => {
+          playAnimation.checked = true;
+          updateAction(engine);
+        },
+        () => addAccessory(engine, file, { bone: bonePicker.value as NonNullable<AttachOptions['bone']> }).catch(showError),
+      );
     } else if (file?.type.startsWith('image/')) {
       // A panorama image becomes the environment map.
       engine
@@ -329,6 +339,12 @@ try {
   // `?paused` leaves the loop off so a test can drive frames itself.
   if (!params.has('paused')) engine.start();
   if (!params.has('empty')) await load(engine, initial);
+  // `?animation=/models/dance.fbx` plays a file from the start.
+  const initialAnimation = params.get('animation');
+  if (initialAnimation) {
+    playAnimation.checked = true;
+    await setAnimation(engine, initialAnimation);
+  }
 } catch (error) {
   showError(error);
 }

@@ -103,6 +103,8 @@ action.crossFadeTo(vrm.play(idle, { weight: 0 }), 0.5);
 
 One loaded animation plays on any number of avatars.
 
+`VRMAnimation.load` also takes Mixamo and other binary `.fbx` files, `.bvh` motion capture and `.glb` files with a skeleton, and retargets them onto the avatar: see [Other animation formats](api.md#other-animation-formats).
+
 ## Lighting it
 
 ```ts

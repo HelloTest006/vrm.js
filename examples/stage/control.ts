@@ -196,7 +196,7 @@ async function main(): Promise<void> {
     e.preventDefault();
     for (const file of e.dataTransfer?.files ?? []) {
       const name = file.name.toLowerCase();
-      sendFile(name.endsWith('.vrma') ? 'animation' : name.endsWith('.vrm') || name.endsWith('.glb') ? 'model' : 'scene', file);
+      sendFile(/\.(vrma|bvh|fbx)$/.test(name) ? 'animation' : name.endsWith('.vrm') || name.endsWith('.glb') ? 'model' : 'scene', file);
     }
   });
   render();

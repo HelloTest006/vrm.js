@@ -28,10 +28,16 @@ const MODELS = [
     file: 'test.vrma',
     url: 'https://raw.githubusercontent.com/pixiv/three-vrm/dev/packages/three-vrm-animation/examples/models/test.vrma',
   },
+  // Animations in other formats, from three.js's examples: a Mixamo dance (binary FBX),
+  // a motion-capture file (BVH), and a Mixamo character with its animations (glTF).
+  { file: 'anim/samba.fbx', url: 'https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/fbx/Samba%20Dancing.fbx', magic: 'Kayd' },
+  { file: 'anim/pirouette.bvh', url: 'https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/bvh/pirouette.bvh', magic: 'HIER' },
+  { file: 'anim/xbot.glb', url: 'https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/Xbot.glb' },
+  { file: 'anim/soldier.glb', url: 'https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/Soldier.glb' },
 ];
 
-mkdirSync(outDir, { recursive: true });
-for (const { file, url } of MODELS) {
+mkdirSync(join(outDir, 'anim'), { recursive: true });
+for (const { file, url, magic = 'glTF' } of MODELS) {
   const path = join(outDir, file);
   if (existsSync(path) && statSync(path).size > 0) {
     console.log(`have  ${file}`);
@@ -40,8 +46,8 @@ for (const { file, url } of MODELS) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   const bytes = Buffer.from(await response.arrayBuffer());
-  // .vrm and .vrma are binary glTF; refuse anything else (an HTML error page, say).
-  if (bytes.readUInt32LE(0) !== 0x46546c67) throw new Error(`${url}: not a GLB file`);
+  // Refuse anything that is not the file asked for (an HTML error page, say).
+  if (bytes.toString('latin1', 0, 4) !== magic) throw new Error(`${url}: not the expected kind of file`);
   writeFileSync(path, bytes);
   console.log(`saved ${file} (${(bytes.length / 1e6).toFixed(1)} MB)`);
 }

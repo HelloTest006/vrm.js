@@ -23,7 +23,7 @@ engine.start();
 
 ## What it does
 
-- **VRM 1.0 and 0.x**: humanoid, expressions (with overrides and material binds), look-at (bone and expression), first-person views, node constraints, spring bones with colliders, MToon with outlines, `.vrma` animations with blending and cross-fades.
+- **VRM 1.0 and 0.x**: humanoid, expressions (with overrides and material binds), look-at (bone and expression), first-person views, node constraints, spring bones with colliders, MToon with outlines, animations with blending and cross-fades: `.vrma`, and Mixamo / binary `.fbx`, `.bvh` and `.glb` retargeted onto the avatar.
 - **Matches three-vrm**: every feature is compared pixel by pixel against three-vrm and three.js r187 on sample models (`pnpm golden`, 560 checks per backend).
 - **Two backends**: WebGPU, and WebGL2 as an automatic fallback. Same API, same image.
 - **Lighting**: a key light you can place (sun or lamp), up to 15 more lights (suns, lamps, spots), ambient and hemisphere light, exposure, tone mapping, fog, soft shadows, anti-aliasing.
