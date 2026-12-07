@@ -20,6 +20,8 @@
     "smoke:motion": "node scripts/smoke-motion.mjs",
     "test:bridge": "node scripts/test-bridge.mjs node packages/vmc-bridge/bridge.mjs",
     "build:bridge": "node scripts/build-bridge.mjs",
+    "build:npm": "node scripts/build-npm.mjs",
+    "test:npm": "node scripts/test-npm.mjs",
     "golden": "node scripts/golden.mjs",
     "bench:fetch": "node scripts/fetch-models.mjs",
     "bench:baseline": "node scripts/bench.mjs",
@@ -32,6 +34,7 @@
     "@types/node": "^22.0.0",
     "@webgpu/types": "^0.1.74",
     "playwright-core": "^1.65.2",
+    "rolldown": "1.3.4",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
     "vitest": "^5.1.2"

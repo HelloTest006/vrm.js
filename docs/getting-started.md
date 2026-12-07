@@ -3,11 +3,36 @@
 ## Requirements
 
 - A browser with WebGPU or WebGL2. VRM.js picks WebGPU when it is there and falls back to WebGL2 otherwise.
-- A bundler or dev server that understands TypeScript and `new URL('…', import.meta.url)` assets (Vite does, with no configuration).
 
 ## Install
 
-The packages are not on npm yet. Until they are, work inside this repository (it is a pnpm workspace) or add it to yours:
+```sh
+npm install @vrmjs/vrm
+```
+
+That is everything: one package with no dependencies. It is plain
+JavaScript modules with type declarations, and carries its WebAssembly
+files with it, found by `new URL('…', import.meta.url)`; Vite follows that
+with no configuration, in development and in builds.
+
+Without a bundler, an import map points the browser at the package, from
+your own server or a CDN:
+
+```html
+<script type="importmap">
+  { "imports": { "@vrmjs/vrm": "https://cdn.jsdelivr.net/npm/@vrmjs/vrm@0.2.1/dist/index.js" } }
+</script>
+<script type="module">
+  import { Engine, VRM } from '@vrmjs/vrm';
+</script>
+```
+
+If your setup moves the JavaScript away from its `.wasm` files, give the
+core's address yourself: `Engine.create(canvas, { wasm: '/files/vrmjs_core.wasm' })`.
+
+### From the repository
+
+To work on VRM.js itself, or to use what is not released yet (it is a pnpm workspace):
 
 ```sh
 git clone https://github.com/HelloTest006/vrm.js
