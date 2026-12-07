@@ -18,7 +18,6 @@
     "smoke:rooms": "node scripts/smoke-rooms.mjs",
     "smoke:stage": "node scripts/smoke-stage.mjs",
     "smoke:motion": "node scripts/smoke-motion.mjs",
-    "smoke:vmc": "node scripts/smoke-vmc.mjs",
     "test:bridge": "node scripts/test-bridge.mjs node packages/vmc-bridge/bridge.mjs",
     "build:bridge": "node scripts/build-bridge.mjs",
     "golden": "node scripts/golden.mjs",

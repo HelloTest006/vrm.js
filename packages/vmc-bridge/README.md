@@ -31,11 +31,17 @@ cc -O2 bridge.c -o vmc-bridge          # on Windows, add -lws2_32
 
 ## On the page
 
-With VRM.js:
+Each WebSocket message is one OSC packet, as binary, exactly as the tracker
+sent it:
 
-```ts
-const vmc = await VMC.connect();
-vmc.drive(vrm);
+```js
+const socket = new WebSocket('ws://127.0.0.1:39540');
+socket.binaryType = 'arraybuffer';
+socket.onmessage = (event) => {
+  // event.data: an OSC message or bundle (/VMC/Ext/Bone/Pos, /VMC/Ext/Blend/Val, ...)
+};
 ```
 
-Without VRM.js, each WebSocket message is one OSC packet as binary.
+Reading the packets and applying them to an avatar is the page's to do.
+With VRM.js, a motion layer (`vrm.motion.layer()`) is the place to set the
+bones and expressions as they arrive.

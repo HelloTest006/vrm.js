@@ -63,6 +63,9 @@ interface CoreExports {
   vrm_avatar_add_expression(world: number, avatar: number, desc: number): number;
   vrm_avatar_expression_weights(world: number, avatar: number): number;
   vrm_avatar_motion_overlay(world: number, avatar: number): number;
+  vrm_avatar_node_motion(world: number, avatar: number, count: number): number;
+  vrm_avatar_final_pose(world: number, avatar: number): number;
+  vrm_avatar_final_expressions(world: number, avatar: number): number;
   vrm_avatar_add_spring_collider(world: number, avatar: number, desc: number): number;
   vrm_avatar_add_spring(world: number, avatar: number, desc: number): number;
   vrm_avatar_spring_params(world: number, avatar: number): number;
@@ -497,13 +500,15 @@ export const POSE_FLOATS = HUMAN_BONE_COUNT * 4 + 4;
 /**
  * The motion overlay's layout, in floats (see `World.motionOverlay`): per
  * bone a rotation (xyzw), its weight, and an added rotation (xyzw); then
- * the hips (position, weight, added offset), the gaze (yaw, pitch, weight)
- * and per expression a value, its weight and an added value.
+ * the hips (position, weight, added offset), the gaze (yaw, pitch, weight,
+ * added yaw and pitch) and per expression a value, its weight and an added value.
  */
 export const MOTION_BONE_FLOATS = 9;
 export const MOTION_HIPS = HUMAN_BONE_COUNT * MOTION_BONE_FLOATS;
 export const MOTION_LOOK = MOTION_HIPS + 7;
-export const MOTION_EXPRESSIONS = MOTION_LOOK + 3;
+export const MOTION_EXPRESSIONS = MOTION_LOOK + 5;
+/** Floats per entry of `World.nodeMotion`: the node, a rotation and its weight, a rotation added. */
+export const NODE_MOTION_FLOATS = 10;
 export const MOTION_EXPRESSION_FLOATS = 3;
 
 export const ExpressionGroup = { Other: 0, Blink: 1, LookAt: 2, Mouth: 3 } as const;
@@ -1179,6 +1184,36 @@ export class World {
    * layers). All weights 0 and added rotations identity changes nothing.
    * Ask again after adding an expression.
    */
+  /**
+   * Rotations laid over any nodes of an avatar for the frames to come, in
+   * each node's local space: `count` entries of `NODE_MOTION_FLOATS` (the
+   * node's index, a rotation xyzw and the weight it replaces the node's
+   * with, a rotation xyzw turned on top). The nodes' own transforms are
+   * kept. Zeroed (node -1) when the count changes; 0 ends it. The view is
+   * valid until the next call or memory growth.
+   */
+  nodeMotion(avatar: number, count: number): Float32Array {
+    this.#info(avatar);
+    const ptr = this.#exports.vrm_avatar_node_motion(this.#live(), avatar, count) >>> 0;
+    if (count > 0 && ptr === 0) throw new Error('VRM.js: too many node motion entries');
+    return new Float32Array(this.core.memory.buffer, ptr, count * NODE_MOTION_FLOATS);
+  }
+
+  /** The pose the last frame applied, after animations and the motion overlay (laid out as `pose`). Read only. */
+  finalPose(avatar: number): Float32Array {
+    this.#info(avatar);
+    const ptr = this.#exports.vrm_avatar_final_pose(this.#live(), avatar) >>> 0;
+    if (ptr === 0) throw new Error('VRM.js: the avatar has no humanoid');
+    return new Float32Array(this.core.memory.buffer, ptr, POSE_FLOATS);
+  }
+
+  /** The expression values the last frame applied, after animations, look-at and the motion overlay. Read only. */
+  finalExpressions(avatar: number): Float32Array {
+    const { expressions } = this.#info(avatar);
+    const ptr = this.#exports.vrm_avatar_final_expressions(this.#live(), avatar) >>> 0;
+    return new Float32Array(this.core.memory.buffer, ptr, expressions);
+  }
+
   motionOverlay(avatar: number): Float32Array {
     const { expressions } = this.#info(avatar);
     const ptr = this.#exports.vrm_avatar_motion_overlay(this.#live(), avatar) >>> 0;

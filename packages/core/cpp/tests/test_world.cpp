@@ -1179,6 +1179,26 @@ void testMotionOverlay() {
   motion[VRM_MOTION_EXPRESSIONS + VRM_MOTION_EXPRESSION_FLOATS + 0] = 1;
   motion[VRM_MOTION_EXPRESSIONS + VRM_MOTION_EXPRESSION_FLOATS + 1] = 1;
   world.frame(0, 100, 100);
+
+  // What the frame applied can be read back; the host's pose stays its own.
+  spine = motion + 1 * VRM_MOTION_BONE_FLOATS;  // the overlay was made anew for the second expression
+  spine[0] = 0, spine[1] = 0, spine[2] = h, spine[3] = h, spine[4] = 1;
+  spine[5] = spine[6] = spine[7] = 0, spine[8] = 1;
+  world.frame(0, 100, 100);
+  CHECK(world.finalPose(999) == nullptr);
+  CHECK(near(world.finalPose(avatar)[4 + 2], h) && near(world.pose(avatar)[4 + 2], 0));
+  // A rotation laid over a node by its index: applied for the frame, and the node's own transform kept.
+  spine[4] = 0;
+  CHECK(world.nodeMotion(999, 1) == nullptr);
+  float* node = world.nodeMotion(avatar, 2);
+  CHECK(node != nullptr && node[0] == -1 && node[VRM_NODE_MOTION_FLOATS] == -1);
+  node[0] = 2, node[1] = 0, node[2] = 0, node[3] = h, node[4] = h, node[5] = 1;  // the spine's node
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 2).m[4], -1) && near(world.nodeWorld(avatar, 2).m[5], 0));
+  CHECK(near(world.nodeTrs(avatar)[20 + 5], 0) && near(world.nodeTrs(avatar)[20 + 6], 1));
+  CHECK(world.nodeMotion(avatar, 0) == nullptr);
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 2).m[5], 1));
 }
 
 void testAnimation() {

@@ -2,7 +2,6 @@ import { Engine, type EngineOptions } from './engine.ts';
 import { OBS } from './obs.ts';
 import { Remote, type RemoteOptions, type RemoteTransport } from './remote.ts';
 import { Scene } from './scene.ts';
-import { VMC, type VMCDriver } from './vmc.ts';
 import { VRM } from './vrm.ts';
 import { VRMAnimation, type VRMAnimationAction } from './animation.ts';
 
@@ -47,14 +46,6 @@ export interface StageState {
   color: Vec3;
   /** OBS scene name to framing: the shot changes with the OBS scene. */
   obsScenes: Record<string, StageFraming>;
-  /**
-   * Motion from a tracker over the VMC protocol (see `VMC`): 'vmc' for the
-   * bridge at its usual address, or the bridge's address ('ws://…'); null
-   * for none. The tracker takes the upper body, face and eyes while its
-   * data arrives; idle motion or the animation carries on underneath and
-   * shows again when it stops.
-   */
-  tracking: string | null;
   /** Yours: anything JSON, kept and sent to panels with the rest. See `Stage.onChange`. */
   custom: Record<string, unknown>;
 }
@@ -71,8 +62,6 @@ export interface StageStatus {
   backend: string;
   fps: number;
   obs: { available: boolean; scene: string | null; visible: boolean; streaming: boolean; recording: boolean };
-  /** Tracking, when on: whether the bridge is connected, and whether the tracker is sending. */
-  tracking: { connected: boolean; receiving: boolean } | null;
 }
 
 export type StageFileSlot = 'model' | 'scene' | 'animation';
@@ -95,7 +84,7 @@ interface StageLine {
    * Read settings from the page's address, which is how an OBS source is
    * configured: `?channel=`, `?ws=4455&password=…`, and for a stage
    * `?model=`, `?scene=`, `?framing=`, `?backdrop=`, `?backend=`,
-   * `?antialias=0`, `?tracking=vmc`. They win over options and over what was remembered.
+   * `?antialias=0`. They win over options and over what was remembered.
    * Default true.
    */
   url?: boolean;
@@ -132,7 +121,6 @@ const DEFAULT_STATE: StageState = {
   backdrop: 'transparent',
   color: [0, 0.69, 0.25],
   obsScenes: {},
-  tracking: null,
   custom: {},
 };
 
@@ -235,11 +223,7 @@ export class Stage {
   readonly #storageKey: string | null;
   readonly #abort = new AbortController();
   /** One load at a time per slot: a newer request overtakes an older one. */
-  readonly #tickets = { model: 0, scene: 0, animation: 0, tracking: 0 };
-  #vmc: VMC | null = null;
-  #driver: VMCDriver | null = null;
-  /** The `state.tracking` the line to the tracker was opened for. */
-  #trackingFor: string | null = null;
+  readonly #tickets = { model: 0, scene: 0, animation: 0 };
   #vrm: VRM | null = null;
   #scene: Scene | null = null;
   #animation: VRMAnimation | null = null;
@@ -289,8 +273,6 @@ export class Stage {
     for (const slot of ['model', 'scene', 'animation'] as const) named(slot, params.get(slot) ?? options[slot]);
     state.framing = (params.get('framing') as StageFraming | null) ?? options.framing ?? state.framing;
     state.backdrop = (params.get('backdrop') as StageState['backdrop'] | null) ?? options.backdrop ?? state.backdrop;
-    const tracking = params.get('tracking');
-    if (tracking !== null) state.tracking = tracking === '0' || tracking === 'off' ? null : tracking || 'vmc';
 
     const wanted = params.get('backend');
     const engine = await Engine.create(canvas, {
@@ -301,7 +283,6 @@ export class Stage {
     const remote = await Remote.open(line);
     const stage = new Stage(engine, remote, state, storageKey, new FileStore(persist ? `vrmjs-stage:${line.channel}` : null));
     stage.#start(canvas, options.orbit !== false);
-    stage.#applyTracking();
     const results = await Promise.allSettled([state.scene ? stage.#loadScene() : null, state.model ? stage.#loadModel() : null]);
     for (const result of results) if (result.status === 'rejected') stage.#fail(result.reason);
     stage.#sendStatus();
@@ -340,11 +321,6 @@ export class Stage {
     await this.#apply({ [slot]: `file:${slot}`, [`${slot}Name`]: name }, slot);
   }
 
-  /** The tracker's data, when `state.tracking` is on and the bridge has been tried: see `VMC`. */
-  get tracking(): VMC | null {
-    return this.#vmc;
-  }
-
   /** What panels are told: the state, what is loaded, and how OBS sees the stage. */
   status(): StageStatus {
     const { obs } = this;
@@ -358,7 +334,6 @@ export class Stage {
       backend: this.engine.backend.kind,
       fps: this.#fps,
       obs: { available: obs.available, scene: obs.scene, visible: obs.visible, streaming: obs.streaming, recording: obs.recording },
-      tracking: this.#vmc ? { connected: this.#vmc.connected, receiving: this.#vmc.receiving } : null,
     };
   }
 
@@ -393,7 +368,6 @@ export class Stage {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#abort.abort();
-    this.#vmc?.close();
     this.remote.close();
     this.obs.dispose();
     this.engine.dispose();
@@ -489,7 +463,6 @@ export class Stage {
     if (has('shadows', 'lightAngle', 'brightness', 'backdrop', 'color')) this.#applyLook();
     if (has('framing') || (state.framing === 'custom' && has('camera'))) this.#applyFraming(state.glide);
     if (has('idle') && !state.idle && !this.#action) this.#vrm?.humanoid?.resetPose();
-    if (has('tracking')) this.#applyTracking();
     if (changed.length) this.onChange?.(state, changed);
     this.#sendStatus();
     if (tasks.length === 0) return;
@@ -504,32 +477,6 @@ export class Stage {
     return new File([await this.#files.get(slot)], this.#state[`${slot}Name`] || slot);
   }
 
-  /** Opens or closes the line to the tracker, as `state.tracking` says. */
-  #applyTracking(): void {
-    const wanted = this.#state.tracking;
-    if (wanted === this.#trackingFor) return;
-    this.#trackingFor = wanted;
-    const ticket = ++this.#tickets.tracking;
-    this.#driver?.stop();
-    this.#driver = null;
-    this.#vmc?.close();
-    this.#vmc = null;
-    if (wanted === null || this.#disposed) return;
-    void VMC.connect(/^wss?:/.test(wanted) ? { url: wanted } : {}).then((vmc) => {
-      if (ticket !== this.#tickets.tracking || this.#disposed) return vmc.close();
-      this.#vmc = vmc;
-      vmc.onConnection = () => this.#sendStatus();
-      this.#driveTracking();
-      this.#sendStatus();
-    });
-  }
-
-  /** Puts the tracker on the avatar there is now. */
-  #driveTracking(): void {
-    this.#driver?.stop();
-    this.#driver = this.#vmc && this.#vrm ? this.#vmc.drive(this.#vrm) : null;
-  }
-
   async #loadModel(): Promise<void> {
     const ticket = ++this.#tickets.model;
     const state = this.#state;
@@ -537,7 +484,6 @@ export class Stage {
       this.#stopAnimation();
       this.#vrm?.dispose();
       this.#vrm = null;
-      this.#driveTracking();
       this.onModel?.(null);
       return;
     }
@@ -551,7 +497,6 @@ export class Stage {
       this.#vrm = next;
       this.#error = '';
       this.#applyFraming(0);
-      this.#driveTracking();
       this.onModel?.(next);
       // The animation belongs to the stage, not the model: it plays on the new one too.
       if (state.animation) await this.#loadAnimation();

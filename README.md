@@ -25,8 +25,7 @@ engine.start();
 - **Scenes**: rooms, props and backdrops around the avatar, prepared once instead of every frame and drawn only where in view, with the lights in their files, baked lighting, a sky or panorama backdrop, camera presets, and scenes saved whole as one file.
 - **Room models as they come**: `.glb` or `.gltf` with separate files, Draco and meshopt geometry, KTX2/Basis textures, second UV sets, vertex colours. The decoders are built in and load on demand; nothing to install.
 - **OBS**: `Stage.create(canvas, { model })` is an avatar for an OBS browser source in one call: see-through background, idle motion, state that survives restarts, shots that follow OBS scenes, and a `StageControl` for panels that dock into OBS. Nothing to install.
-- **Motion layers**: drive bones, expressions and gaze from code (`vrm.motion.layer()`), each source on its own layer with a weight, laid over animations instead of overwriting them. Made for tracking data and procedural motion.
-- **Tracking**: follows any tracker that speaks the VMC protocol (`VMC.connect()`, `vmc.drive(vrm)`), with a one-file bridge (`npx @vrmjs/vmc-bridge`) carrying its packets to the page.
+- **Motion layers**: drive bones, expressions and gaze from code (`vrm.motion.layer()`), each source on its own layer with a weight, laid over animations instead of overwriting them. Made for tracking data and procedural motion: whatever feeds it (a VMC receiver, a camera, a game controller) is yours to write.
 - **Accessories**: attach any `.glb` or `.vrm` to a bone of an avatar.
 - **Physics beyond the spec** (opt-in): frame-rate independent springs, whole-bone collision, swing-angle limits, gusty wind.
 - **Custom shaders**: replace stages of the material shader with WGSL hook functions; they work on both backends.
@@ -96,7 +95,6 @@ pnpm smoke:scene     # scenery, backdrop and scene files, same
 pnpm smoke:rooms     # room models: compression, lights, lightmaps, fog, saving (downloads samples)
 pnpm smoke:stage     # the OBS stage and its control panel, with OBS stood in for
 pnpm smoke:motion    # motion layers on a real avatar
-pnpm smoke:vmc       # tracking end to end: stand-in tracker, the bridge, a stage
 pnpm test:bridge     # the VMC bridge on its own
 pnpm golden          # image comparison against three-vrm (add --backend webgl2)
 ```

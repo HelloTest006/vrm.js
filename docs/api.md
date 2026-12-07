@@ -195,14 +195,22 @@ they are set again or cleared (`clearRotation`, `clearExpression`,
 | `setRotation(bone, x, y, z, w)`, `setEuler(bone, x, y, z)` | A bone's rotation, in normalized space like the humanoid's |
 | `setHipsPosition(x, y, z)` | Where the hips are, in avatar space |
 | `setExpression(name, value)` | An expression's value; names the avatar lacks are ignored |
-| `setLookAt(yaw, pitch)` | Where the eyes look, in degrees; wins over a look-at target |
+| `setLookAt(yaw, pitch)` | Where the eyes look, in degrees; wins over a look-at target. In an `'add'` layer, degrees added to wherever they look |
+| `setNodeRotation(node, x, y, z, w)` | The rotation of any node, by index or name, for what the humanoid does not cover (a tail, ears); in the node's own local space |
 | `weight`, `fadeTo(weight, seconds)` | How much of the layer shows |
+| `getRotation(bone)`, `getNodeRotation(node)`, `getExpression(name)`, `getHipsPosition()`, `getLookAt()` | What was last set, or `null` when the layer does not hold it; `bones` and `expressions` list what it holds |
 | `smoothing` | Seconds the layer takes to catch up with what was set. Tracking data often arrives slower than the picture is drawn; 0.05 to 0.1 hides the steps |
-| `remove()` | Takes the layer off |
+| `blend` | Seconds a bone, expression or gaze takes to come in when first set and to go when cleared, instead of jumping |
+| `moveTo(index)`, `index` | Where the layer comes among the others: 0 is the bottom, `Infinity` the top |
+| `follow` | `'ease'` (default) or `'linear'`: with `'linear'` a value arrives exactly `smoothing` seconds after it was set, at an even pace, which plays stepped data back as continuous motion |
+| `remove(seconds?)` | Takes the layer off, at once or after fading it out |
 
 A layer made with `mode: 'add'` adds to what is underneath instead of
-replacing it: a rotation turns the bone further, an expression value or
-hips offset is summed. That suits small motion on top of anything:
+replacing it: a rotation turns the bone further, about the bone's own axes
+as it then stands (so a nod stays a nod whichever way the head is turned),
+and an expression value or hips offset is summed. This is the blending of
+three.js's additive animation actions. It suits small motion on top of
+anything:
 
 ```ts
 const breath = vrm.motion.layer({ mode: 'add' });
@@ -210,80 +218,47 @@ engine.onFrame = () => breath.setEuler('chest', Math.sin(performance.now() / 700
 ```
 
 Added rotations go on after all the replacing layers, whatever the order
-they were made in. `vrm.motion.layers` lists the layers and
-`vrm.motion.find(name)` gets one by name.
+they were made in. `vrm.motion.layers` lists the layers, bottom first,
+`vrm.motion.find(name)` gets one by name, and `vrm.motion.clear()` takes
+them all off.
 
-## Tracking (VMC)
+What the layers and the animations came to can be read back:
+`vrm.motion.getRotation(bone)`, `getHipsPosition()` and
+`getExpression(name)` give the values the last frame drew (where
+`vrm.humanoid` and `vrm.expressions` give only what you set by hand), and
+`vrm.lookAt.appliedYaw` / `appliedPitch` the gaze.
 
-VRM.js does not track faces itself. It takes motion from a tracker that
-speaks the VMC protocol, which most of them do (VSeeFace, VMagicMirror,
-VirtualMotionCapture, Warudo, XR Animator): the tracker does the camera work natively, and the avatar
-on the page follows.
+Two things to know. Expression values that layers produce are kept within
+0 to 1, however much is added. And node rotations set on a layer leave
+`vrm.nodeTransforms` as it was; spring bones run after the layers, so on a
+node that is a spring joint the spring has the last word.
 
-```ts
-const vmc = await VMC.connect();
-vmc.drive(vrm);
-```
+### Tracking data
 
-Two things run beside the page:
-
-1. The tracker, with its VMC protocol sender turned on, sending to port
-   39539 (the usual one).
-2. The bridge: `npx @vrmjs/vmc-bridge`. VMC travels as UDP packets, which a
-   web page cannot receive; the bridge passes them on over a WebSocket
-   (`ws://127.0.0.1:39540`) and does nothing else. It is one file without
-   dependencies (`packages/vmc-bridge/bridge.mjs`); `--help` lists its
-   options. For those without Node the same bridge is a single small
-   program (about 30 KB, `packages/vmc-bridge/bridge.c`):
-   `pnpm build:bridge` builds it for Windows, Linux and macOS.
-
-The page and the bridge can start in either order: `VMC.connect` keeps
-trying. Without a tracker, `node scripts/vmc-send.mjs` sends a head that
-looks around and a mouth that talks, to see it working.
-
-`drive` puts the tracker on a [motion layer](#motion-layers) of its own, so
-animations and idle motion carry on underneath, and show again (after
-`timeout`, over `fade` seconds) when the data stops.
+VRM.js does not track faces or receive tracker protocols itself: like
+three-vrm, it gives you the avatar to drive, and a layer is the place to
+drive it from. Whatever brings the data (a VMC or OSC receiver behind a
+WebSocket, a camera model, a controller) sets it on a layer as it arrives.
+For VMC, whose UDP packets a page cannot receive, `npx @vrmjs/vmc-bridge`
+passes them on over a WebSocket unchanged (see `packages/vmc-bridge`);
+reading them is yours to write:
 
 ```ts
-const driver = vmc.drive(vrm, {
-  bones: 'upper',        // 'all', 'upper' (default: no hips or legs), 'head', or a list of bones
-  expressions: true,     // mouth, blinks and whatever else the tracker sends
-  eyes: true,            // the tracker's eye bones, as a gaze through the avatar's look-at settings
-  hipsPosition: false,   // only right when both ends have the same avatar
-  smoothing: 0.05,
-  timeout: 1,
-  fade: 0.4,
-});
-driver.layer.weight;     // the layer is yours to adjust
-driver.active;           // whether the tracker has the avatar now
-driver.stop();
+const tracking = vrm.motion.layer({ name: 'tracking', smoothing: 0.08, follow: 'linear', blend: 0.3 });
+source.onPose = (pose) => {
+  for (const [bone, q] of pose.bones) tracking.setRotation(bone, ...q);
+  for (const [name, value] of pose.expressions) tracking.setExpression(name, value);
+};
+source.onLost = () => tracking.fadeTo(0, 0.4);
+source.onFound = () => tracking.fadeTo(1, 0.4);
 ```
 
-Bones arrive under Unity's names and axes and are converted to VRM's.
-Expressions are matched to the avatar's by name, whichever way the sender
-spells them: VRM 0's (`Joy`, `A`, `Blink_L`), VRM 1's (`happy`, `aa`,
-`blinkLeft`), or the avatar's own custom ones (such as the ARKit set of a
-"perfect sync" avatar), without regard to case.
-
-The data is also there raw, for anything else:
-
-```ts
-vmc.bones.get('head');           // { position, rotation }, in VRM's axes
-vmc.expressions.get('A');        // by the sender's name
-vmc.root;                        // where the sender's avatar stands
-vmc.onMessage = (address, args) => { … };   // every OSC message on the port
-vmc.connected; vmc.receiving;
-vmc.close();
-```
-
-A page served over https can still reach the bridge in Chrome, Firefox
-and OBS, which allow `ws://127.0.0.1` from secure pages. To take a tracker on another machine,
-start the bridge with `--host 0.0.0.0`. `--origin https://your.site` makes
-the bridge refuse pages of other sites.
-
-On a [stage](#obs), tracking is a setting: `stage.set({ tracking: 'vmc' })`,
-`?tracking=vmc` in the source's address, or the box in the control panel.
+Trackers often send fewer updates than the page draws frames. With
+`follow: 'linear'` and `smoothing` at the time between updates, each update
+is reached at an even pace, so motion is continuous, one update behind.
+Rotations are in VRM's normalized space (+Y up, +Z forward, right-handed);
+data from Unity-based trackers has X mirrored, so a quaternion `(x, y, z, w)`
+becomes `(x, -y, -z, w)`.
 
 ## Lighting
 
@@ -547,7 +522,6 @@ await stage.set({ obsScenes: { 'Just chatting': 'face', Game: 'bust' } });   // 
 | `model`, `scene`, `animation` | What is loaded: a URL (or a file handed over with `setFile`). |
 | `framing`, `camera`, `glide` | The shot, the camera when the shot is `'custom'`, and how many seconds a change takes. |
 | `expressions`, `idle`, `blink`, `lookAtCamera` | What the avatar does when left alone. |
-| `tracking` | `'vmc'` to follow a tracker through the bridge (see [Tracking](#tracking-vmc)), or the bridge's address; `null` for none. While the tracker sends, it has the upper body, face and eyes; the rest carries on underneath. |
 | `backdrop`, `color` | `'transparent'` (the default), a `'color'`, or a `'sky'`. |
 | `shadows`, `lightAngle`, `brightness` | Lighting, when no scene file sets it. |
 | `obsScenes` | OBS scene name to framing. |
@@ -619,7 +593,7 @@ await far.obs('SetCurrentProgramScene', { sceneName: 'Game' });   // and OBS its
 
 Messages are anything structured-cloneable; files and binary data only travel between pages of the same browser.
 
-Limits for now: face and body tracking come from a separate tracker over VMC, not from the page itself; and the frame reaches OBS through its browser, not through Spout, NDI or a virtual camera of its own.
+Limits for now: there is no face or body tracking, so the avatar moves by idle motion, animations, what the panel sets and what your own code feeds its [motion layers](#motion-layers); and the frame reaches OBS through its browser, not through Spout, NDI or a virtual camera of its own.
 
 ## Accessories
 

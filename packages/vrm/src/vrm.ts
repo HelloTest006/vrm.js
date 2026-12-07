@@ -450,13 +450,21 @@ export class VRMMaterials {
  */
 export class VRMLookAt {
   readonly type: 'bone' | 'expression';
+  /**
+   * The avatar's own measure of its gaze, per direction: `inputMaxValue`
+   * is the yaw or pitch in degrees at which the eyes are fully turned, and
+   * `outputScale` what they do then (degrees of eye rotation for 'bone',
+   * an expression weight for 'expression').
+   */
+  readonly rangeMaps: Readonly<Record<'horizontalInner' | 'horizontalOuter' | 'verticalDown' | 'verticalUp', { inputMaxValue: number; outputScale: number }>>;
   readonly #world: World;
   readonly #avatar: number;
   readonly #state: CoreView;
   #enabled = true;
 
   /** @internal */
-  constructor(world: World, avatar: number, type: 'bone' | 'expression', state: CoreView) {
+  constructor(world: World, avatar: number, type: 'bone' | 'expression', state: CoreView, rangeMaps: VRMLookAt['rangeMaps']) {
+    this.rangeMaps = rangeMaps;
     this.#world = world;
     this.#avatar = avatar;
     this.type = type;
@@ -697,7 +705,12 @@ export class VRM {
     const lookAt = model.vrm?.lookAt;
     this.lookAt =
       lookAt && uploaded.lookAt
-        ? new VRMLookAt(world, this.handle, lookAt.type, new CoreView(memory, () => world.lookAtState(this.handle)))
+        ? new VRMLookAt(world, this.handle, lookAt.type, new CoreView(memory, () => world.lookAtState(this.handle)), {
+            horizontalInner: { ...lookAt.rangeMapHorizontalInner },
+            horizontalOuter: { ...lookAt.rangeMapHorizontalOuter },
+            verticalDown: { ...lookAt.rangeMapVerticalDown },
+            verticalUp: { ...lookAt.rangeMapVerticalUp },
+          })
         : null;
     this.constraints = new VRMConstraints(
       world,
@@ -707,7 +720,15 @@ export class VRM {
     );
     this.#actionView = new CoreView(memory, () => world.actions(this.handle));
     const motionView = new CoreView(memory, () => world.motionOverlay(this.handle));
-    this.motion = new VRMMotion(this.expressions.names, () => motionView.get(), (task) => engine.addFrameTask(task));
+    this.motion = new VRMMotion({
+      expressionNames: this.expressions.names,
+      nodeNames: this.nodeNames,
+      overlay: () => motionView.get(),
+      nodeOverlay: (count) => world.nodeMotion(this.handle, count),
+      finalPose: () => (this.humanoid ? world.finalPose(this.handle) : null),
+      finalExpressions: () => world.finalExpressions(this.handle),
+      schedule: (task) => engine.addFrameTask(task),
+    });
     this.#expressionHandles = new Map(this.expressions.names.map((name, i) => [name, i + 1]));
   }
 

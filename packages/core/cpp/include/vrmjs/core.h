@@ -578,9 +578,10 @@ VRM_API float* vrm_avatar_expression_weights(vrm_world* world, uint32_t avatar);
 // quaternions) changes nothing. Layout, in floats:
 //   per bone (VRM_HUMAN_BONE_COUNT of them), VRM_MOTION_BONE_FLOATS:
 //     a rotation (xyzw) and the weight (0-1) it replaces the bone's with,
-//     then a rotation (xyzw) turned on top of the result (avatar axes)
+//     then a rotation (xyzw) turned on top of the result (the bone's own axes)
 //   VRM_MOTION_HIPS: a position and its weight, then an offset added
-//   VRM_MOTION_LOOK: yaw and pitch in degrees, and their weight
+//   VRM_MOTION_LOOK: yaw and pitch in degrees, and their weight, then a
+//     yaw and pitch added
 //   VRM_MOTION_EXPRESSIONS, VRM_MOTION_EXPRESSION_FLOATS per expression:
 //     a value and its weight, then a value added
 // The pointer stays valid until the avatar gains an expression or is
@@ -588,9 +589,23 @@ VRM_API float* vrm_avatar_expression_weights(vrm_world* world, uint32_t avatar);
 #define VRM_MOTION_BONE_FLOATS 9
 #define VRM_MOTION_HIPS (VRM_HUMAN_BONE_COUNT * VRM_MOTION_BONE_FLOATS)
 #define VRM_MOTION_LOOK (VRM_MOTION_HIPS + 7)
-#define VRM_MOTION_EXPRESSIONS (VRM_MOTION_LOOK + 3)
+#define VRM_MOTION_EXPRESSIONS (VRM_MOTION_LOOK + 5)
 #define VRM_MOTION_EXPRESSION_FLOATS 3
 VRM_API float* vrm_avatar_motion_overlay(vrm_world* world, uint32_t avatar);
+// The same for any node, humanoid bone or not (a tail, ears), in the node's
+// own local space: `count` entries of VRM_NODE_MOTION_FLOATS, each a node
+// index (as a float), a rotation (xyzw) and the weight it replaces the
+// node's with, then a rotation (xyzw) turned on top. Applied each frame
+// after the humanoid pose and the gaze, before constraints and springs; the
+// node's own transform (vrm_avatar_node_trs) is left as it was. The buffer
+// is zeroed when the count changes; 0 frees it. Valid until called again.
+#define VRM_NODE_MOTION_FLOATS 10
+VRM_API float* vrm_avatar_node_motion(vrm_world* world, uint32_t avatar, uint32_t count);
+// What the last frame applied, after animations and the motion overlay: the
+// pose (VRM_POSE_FLOATS, as vrm_avatar_pose) and the expression values (one
+// per expression, before binary snapping and overrides). Read only.
+VRM_API const float* vrm_avatar_final_pose(vrm_world* world, uint32_t avatar);
+VRM_API const float* vrm_avatar_final_expressions(vrm_world* world, uint32_t avatar);
 
 // Spring bones. Colliders first, then springs that reference them. The rest
 // pose is the node transforms at the time of the call.
