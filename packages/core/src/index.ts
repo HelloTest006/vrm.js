@@ -41,6 +41,9 @@ interface CoreExports {
   vrm_world_culled_cells(world: number): number;
   vrm_world_draw_calls(world: number): number;
   vrm_world_set_environment(world: number, desc: number): number;
+  vrm_world_set_backdrop(world: number, texture: number, fit: number): number;
+  vrm_world_set_environment_sh(world: number, sh: number): void;
+  vrm_world_set_post(world: number, desc: number): number;
   vrm_avatar_attach(world: number, avatar: number, parent: number, node: number, matrix: number): number;
   vrm_avatar_detach(world: number, avatar: number): void;
   vrm_world_set_spring_turbulence(world: number, strength: number, frequency: number, scale: number): void;
@@ -65,11 +68,16 @@ interface CoreExports {
   vrm_avatar_motion_overlay(world: number, avatar: number): number;
   vrm_avatar_node_motion(world: number, avatar: number, count: number): number;
   vrm_avatar_final_pose(world: number, avatar: number): number;
+  vrm_avatar_node_worlds(world: number, avatar: number): number;
+  vrm_avatar_bounds(world: number, avatar: number, out: number): number;
+  vrm_avatar_ik(world: number, avatar: number): number;
   vrm_avatar_final_expressions(world: number, avatar: number): number;
   vrm_avatar_add_spring_collider(world: number, avatar: number, desc: number): number;
   vrm_avatar_add_spring(world: number, avatar: number, desc: number): number;
   vrm_avatar_spring_params(world: number, avatar: number): number;
   vrm_avatar_reset_springs(world: number, avatar: number): void;
+  vrm_avatar_link_springs(world: number, avatar: number, a: number, b: number, stiffness: number): number;
+  vrm_avatar_clear_spring_links(world: number, avatar: number): void;
   vrm_avatar_set_springs_enabled(world: number, avatar: number, enabled: number): void;
   vrm_world_set_spring_force(world: number, x: number, y: number, z: number): void;
   vrm_world_set_spring_wind(world: number, x: number, y: number, z: number): void;
@@ -235,6 +243,10 @@ export const TextureSlot = {
   Occlusion: 2,
   /** Standard shading: baked light (shares the Rim slot). */
   Lightmap: 4,
+  /** Standard shading: clearcoat in red, its roughness in green (shares the Matcap slot). See `MaterialDesc.textureChannels`. */
+  Clearcoat: 5,
+  /** Standard shading: specular colour in rgb, strength in alpha (shares the UvAnimationMask slot). */
+  Specular: 8,
 } as const;
 export type TextureSlot = (typeof TextureSlot)[keyof typeof TextureSlot];
 export const TEXTURE_SLOT_COUNT = 9;
@@ -315,6 +327,32 @@ export interface MaterialDesc {
   clearcoat?: { factor: number; roughness?: number };
   /** Standard shading: scales the Lightmap texture. Default 1. */
   lightmapIntensity?: number;
+  /**
+   * Standard shading: which channels of the Clearcoat and Specular textures
+   * hold something: 1 clearcoat (red), 2 its roughness (green), 4 specular
+   * colour (rgb), 8 specular strength (alpha). Default 0.
+   */
+  textureChannels?: number;
+}
+
+/** Effects over the finished picture; see `World.setPost`. */
+export interface PostDesc {
+  enabled: boolean;
+  /** 0 (the default): no bloom. */
+  bloomStrength?: number;
+  /** How bright, 0-1 as displayed, a pixel must be to glow. Default 0.8. */
+  bloomThreshold?: number;
+  /** 0-1: how far the glow spreads. Default 0.6. */
+  bloomRadius?: number;
+  /** 0-1: how much the corners darken. Default 0. */
+  vignette?: number;
+  /** 0-1: where the darkening starts (1: the corners). Default 0.5. */
+  vignetteRadius?: number;
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  tint?: Rgb;
+  grain?: number;
 }
 
 /** Light from all around; see `World.setEnvironment`. Colours are linear. */
@@ -509,6 +547,9 @@ export const MOTION_LOOK = MOTION_HIPS + 7;
 export const MOTION_EXPRESSIONS = MOTION_LOOK + 5;
 /** Floats per entry of `World.nodeMotion`: the node, a rotation and its weight, a rotation added. */
 export const NODE_MOTION_FLOATS = 10;
+/** Limbs IK places (left hand, right hand, left foot, right foot) and the floats of each: see `World.ik`. */
+export const IK_LIMBS = 4;
+export const IK_FLOATS = 16;
 export const MOTION_EXPRESSION_FLOATS = 3;
 
 export const ExpressionGroup = { Other: 0, Blink: 1, LookAt: 2, Mouth: 3 } as const;
@@ -752,6 +793,7 @@ export class World {
         f(desc.clearcoat?.roughness ?? 0),
         u(texCoords),
         f(desc.lightmapIntensity ?? 1),
+        u(desc.textureChannels ?? 0),
       ]);
       return this.#check(this.#exports.vrm_world_add_material(this.#live(), ptr), 'material');
     } finally {
@@ -932,6 +974,57 @@ export class World {
     } finally {
       this.#scratch.free();
     }
+  }
+
+  /**
+   * Post-processing: while enabled the scene is drawn into a texture, and
+   * passes over it (bloom, colour adjustments, vignette, grain) produce what
+   * the canvas shows.
+   */
+  setPost(desc: PostDesc): void {
+    try {
+      const f = (v: number) => ['f', v] as const;
+      const tint = desc.tint ?? [1, 1, 1];
+      const ptr = this.#scratch.words([
+        ['u', desc.enabled ? 1 : 0],
+        f(desc.bloomStrength ?? 0),
+        f(desc.bloomThreshold ?? 0.8),
+        f(desc.bloomRadius ?? 0.6),
+        f(desc.vignette ?? 0),
+        f(desc.vignetteRadius ?? 0.5),
+        f(desc.brightness ?? 1),
+        f(desc.contrast ?? 1),
+        f(desc.saturation ?? 1),
+        ...tint.map(f),
+        f(desc.grain ?? 0),
+      ]);
+      this.#check(this.#exports.vrm_world_set_post(this.#live(), ptr), 'post-processing settings');
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /**
+   * Diffuse light for the environment's map: nine RGB spherical harmonics
+   * coefficients (27 numbers, see vrm_world_set_environment_sh in core.h),
+   * or null to take it from the map's blurriest level again.
+   */
+  setEnvironmentSH(sh: ArrayLike<number> | null): void {
+    if (sh !== null && sh.length !== 27) throw new Error('VRM.js: setEnvironmentSH needs 27 numbers');
+    try {
+      this.#exports.vrm_world_set_environment_sh(this.#live(), sh ? this.#scratch.copy(Float32Array.from(sh)) : 0);
+    } finally {
+      this.#scratch.free();
+    }
+  }
+
+  /**
+   * A flat image behind everything, in place of the environment's backdrop:
+   * an sRGB texture that no material uses, set before the next frame is
+   * rendered, or 0 for none. `fit`: 0 cover, 1 contain, 2 fill.
+   */
+  setBackdrop(texture: number, fit = 0): void {
+    this.#check(this.#exports.vrm_world_set_backdrop(this.#live(), texture, fit), 'backdrop');
   }
 
   /**
@@ -1199,6 +1292,32 @@ export class World {
     return new Float32Array(this.core.memory.buffer, ptr, count * NODE_MOTION_FLOATS);
   }
 
+  /** Where the avatar's nodes are in the world as of the last frame: a column-major matrix (16 floats) per node. Read only. */
+  nodeWorlds(avatar: number): Float32Array {
+    const { nodes } = this.#info(avatar);
+    const ptr = this.#exports.vrm_avatar_node_worlds(this.#live(), avatar) >>> 0;
+    return new Float32Array(this.core.memory.buffer, ptr, ptr === 0 ? 0 : nodes * 16);
+  }
+
+  /** A world-space box (min xyz, max xyz) around the avatar's meshes as the last frame posed them, or null when it draws nothing. */
+  bounds(avatar: number): [number, number, number, number, number, number] | null {
+    this.#info(avatar);
+    if (this.#exports.vrm_avatar_bounds(this.#live(), avatar, this.#params) === 0) return null;
+    const f = new Float32Array(this.core.memory.buffer, this.#params, 6);
+    return [f[0]!, f[1]!, f[2]!, f[3]!, f[4]!, f[5]!];
+  }
+
+  /**
+   * The avatar's IK goals: IK_FLOATS per limb (see vrm_avatar_ik in core.h
+   * for the layout). Zero-copy; all off at first.
+   */
+  ik(avatar: number): Float32Array {
+    this.#info(avatar);
+    const ptr = this.#exports.vrm_avatar_ik(this.#live(), avatar) >>> 0;
+    if (ptr === 0) throw new Error('VRM.js: the avatar has no humanoid');
+    return new Float32Array(this.core.memory.buffer, ptr, IK_LIMBS * IK_FLOATS);
+  }
+
   /** The pose the last frame applied, after animations and the motion overlay (laid out as `pose`). Read only. */
   finalPose(avatar: number): Float32Array {
     this.#info(avatar);
@@ -1285,6 +1404,22 @@ export class World {
     if (springJoints === 0) return new Float32Array(0);
     const ptr = this.#exports.vrm_avatar_spring_params(this.#live(), avatar) >>> 0;
     return new Float32Array(this.core.memory.buffer, ptr, springJoints * SPRING_PARAM_FLOATS);
+  }
+
+  /**
+   * Cloth: ties two springs (1-based, in the order they were added) together
+   * side by side, so their joints' tails cannot move further apart than at
+   * rest. `stiffness` 0-1.
+   */
+  linkSprings(avatar: number, a: number, b: number, stiffness = 1): void {
+    this.#info(avatar);
+    this.#check(this.#exports.vrm_avatar_link_springs(this.#live(), avatar, a, b, stiffness), 'spring link');
+  }
+
+  /** Removes every cloth link of the avatar's springs. */
+  clearSpringLinks(avatar: number): void {
+    this.#info(avatar);
+    this.#exports.vrm_avatar_clear_spring_links(this.#live(), avatar);
   }
 
   /** Settles every spring joint against the next frame's pose (after a teleport). */

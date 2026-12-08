@@ -14,6 +14,7 @@ import { rolldown } from 'rolldown';
 // The folder as the disk spells it: TypeScript compares paths by their case.
 const root = realpathSync.native(join(dirname(fileURLToPath(import.meta.url)), '..'));
 const out = join(root, 'build/npm/vrm');
+const reactOut = join(root, 'build/npm/react');
 const dist = join(out, 'dist');
 const source = JSON.parse(readFileSync(join(root, 'packages/vrm/package.json'), 'utf8'));
 const repository = 'https://github.com/HelloTest006/vrm.js';
@@ -29,6 +30,7 @@ for (const [file] of assets) {
 }
 
 rmSync(out, { recursive: true, force: true });
+rmSync(reactOut, { recursive: true, force: true });
 mkdirSync(dist, { recursive: true });
 
 // --- JavaScript ---------------------------------------------------------------
@@ -92,7 +94,7 @@ writeFileSync(
   JSON.stringify({
     extends: '../../tsconfig.json',
     compilerOptions: { noEmit: false, declaration: true, emitDeclarationOnly: true, outDir: './types-tmp', rootDir: '../../packages', stripInternal: true },
-    include: ['../../packages/core/src', '../../packages/gpu/src', '../../packages/loader/src', '../../packages/vrm/src'],
+    include: ['../../packages/core/src', '../../packages/gpu/src', '../../packages/loader/src', '../../packages/vrm/src', '../../packages/react/src'],
     exclude: ['../../**/*.test.ts', '../../**/node_modules', '../../**/dist'],
   }),
 );
@@ -105,6 +107,15 @@ for (const file of walk(typesTmp)) {
   // packages/<name>/src/x.d.ts -> types/<name>/x.d.ts
   const parts = relative(typesTmp, file).split(/[\\/]/);
   if (parts[1] !== 'src') continue;
+  if (parts[0] === 'react') {
+    // The React wrapper is its own package; '@vrmjs/vrm' stays an import of the package beside it.
+    const text = readFileSync(file, 'utf8').replace(/(from\s*|import\(\s*)(['"])(\.{1,2}\/[^'"]+)\.ts\2/g, '$1$2$3.js$2');
+    if (/['"]@vrmjs\/(?!vrm['"])/.test(text)) throw new Error(`${file} declares something outside the package`);
+    const target = join(reactOut, 'dist', ...parts.slice(2));
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, text);
+    continue;
+  }
   const target = join(types, parts[0], ...parts.slice(2));
   const here = dirname(target);
   const toPackage = (name, entry) => {
@@ -138,6 +149,8 @@ writeFileSync(
       exports: { '.': { types: './dist/types/vrm/index.d.ts', default: './dist/index.js' }, './package.json': './package.json' },
       files: ['dist', 'THIRD-PARTY.md'],
       sideEffects: false,
+      // The bundled Draco and Basis loaders mention Node's modules on a path browsers never take; esbuild stops on them without this.
+      browser: { fs: false, path: false },
       repository: { type: 'git', url: `git+${repository}.git` },
       homepage: `${repository}#readme`,
       bugs: `${repository}/issues`,
@@ -170,6 +183,48 @@ The Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
 `,
 );
 
+// --- @vrmjs/react -----------------------------------------------------------------
+// The React wrapper: one small module beside the library, which it imports as a peer.
+const reactSource = JSON.parse(readFileSync(join(root, 'packages/react/package.json'), 'utf8'));
+const reactBundle = await rolldown({ input: join(root, 'packages/react/src/index.ts'), platform: 'browser', external: [/^react($|\/)/, '@vrmjs/vrm'] });
+// 'use client': Next.js and other server-component bundlers keep it on the browser's side.
+await reactBundle.write({ dir: join(reactOut, 'dist'), format: 'esm', entryFileNames: 'index.js', sourcemap: true, banner: "'use client';" });
+await reactBundle.close();
+const reactCode = readFileSync(join(reactOut, 'dist/index.js'), 'utf8');
+if (!/^['"]use client['"];/.test(reactCode)) throw new Error('the React wrapper lost its "use client" line');
+for (const [, from] of reactCode.matchAll(/^\s*import\b[^;\n]*?from\s*['"]([^'"]+)['"]/gm)) {
+  if (from !== 'react' && from !== '@vrmjs/vrm') throw new Error(`the React wrapper imports ${from}`);
+}
+writeFileSync(
+  join(reactOut, 'package.json'),
+  `${JSON.stringify(
+    {
+      name: '@vrmjs/react',
+      version: reactSource.version,
+      description: 'React bindings for VRM.js: a canvas component with an engine and an avatar, and hooks to reach them',
+      license: 'MIT',
+      type: 'module',
+      main: './dist/index.js',
+      module: './dist/index.js',
+      types: './dist/index.d.ts',
+      exports: { '.': { types: './dist/index.d.ts', default: './dist/index.js' }, './package.json': './package.json' },
+      files: ['dist'],
+      sideEffects: false,
+      peerDependencies: { '@vrmjs/vrm': `^${source.version}`, react: '>=18' },
+      repository: { type: 'git', url: `git+${repository}.git`, directory: 'packages/react' },
+      homepage: `${repository}/blob/main/docs/react.md`,
+      bugs: `${repository}/issues`,
+      keywords: ['vrm', 'react', 'avatar', 'webgpu', 'webgl2', 'vtuber'],
+      publishConfig: { access: 'public' },
+    },
+    null,
+    2,
+  )}\n`,
+);
+cpSync(join(root, 'packages/react/README.md'), join(reactOut, 'README.md'));
+cpSync(join(root, 'LICENSE'), join(reactOut, 'LICENSE'));
+
 const size = (file) => `${(statSync(file).size / 1024).toFixed(0)} KB`;
 for (const file of readdirSync(dist).filter((name) => !name.endsWith('.map') && name !== 'types')) console.log(`dist/${file}: ${size(join(dist, file))}`);
 console.log(`@vrmjs/vrm@${source.version} -> ${relative(root, out)}`);
+console.log(`@vrmjs/react@${reactSource.version} -> ${relative(root, reactOut)} (dist/index.js: ${size(join(reactOut, 'dist/index.js'))})`);

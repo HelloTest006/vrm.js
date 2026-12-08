@@ -100,6 +100,16 @@ class SpringSystem {
   // the per-frame simulation's.
   void update(float dt, const SpringWind& wind, float maxStep, const SpringNodes& nodes, uint32_t frames = 1);
 
+  // Cloth: ties two springs (1-based handles) together side by side, joint
+  // by joint down their length, so that the chains of a skirt or a coat
+  // move as one sheet: the tails of the tied joints are kept from moving
+  // further apart than they are at rest (they may still come together, as
+  // cloth folds). `stiffness` 0-1: how much of the stretch each step takes
+  // back. Returns false on invalid input.
+  bool linkSprings(uint32_t a, uint32_t b, float stiffness);
+  void clearLinks();
+  uint32_t linkCount() const { return static_cast<uint32_t>(links_.size()); }
+
   // VRM_SPRING_* bits.
   void setFlags(uint32_t flags) { flags_ = flags; }
   uint32_t flags() const { return flags_; }
@@ -147,6 +157,16 @@ class SpringSystem {
   std::vector<uint32_t> sorted_;              // joint indices, ancestors first
   std::vector<uint32_t> chains_;
   std::vector<uint32_t> downstream_;          // non-joint nodes below a joint, parents first
+  // Cloth links between the tails of two joints.
+  struct Link {
+    uint32_t a, b;
+    float rest;  // distance at rest; negative until measured
+    float stiffness;
+  };
+  std::vector<Link> links_;
+  std::vector<std::vector<uint32_t>> jointLinks_;  // per joint: its links (empty without any)
+  std::vector<uint32_t> springStarts_;             // first joint of each spring, and the total at the end
+  math::Vec3 worldTail(const Joint& joint, const SpringNodes& nodes) const;
   uint32_t springCount_ = 0;
   bool prepared_ = false;
   bool needsReset_ = true;

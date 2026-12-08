@@ -26,6 +26,7 @@ import {
 import type { GpuBackend } from '@vrmjs/gpu';
 import {
   HUMAN_BONES,
+  HUMAN_BONE_PARENTS,
   decodeKtx2,
   loadModelAsync,
   sniffImageType,
@@ -41,7 +42,9 @@ import {
   type VrmMeta,
   type Vrm0Meta,
 } from '@vrmjs/loader';
-import type { Engine } from './engine.ts';
+import type { Bounds, Engine } from './engine.ts';
+import { VRMIK } from './ik.ts';
+import { VRMIdle } from './idle.ts';
 import { playOn, type PlayOptions, type VRMAnimation, type VRMAnimationAction } from './animation.ts';
 import { VRMMotion } from './motion.ts';
 import { CoreView, fileResolver, readSource, type ModelFiles, type VRMSource } from './view.ts';
@@ -300,6 +303,16 @@ export interface SpringPhysics {
  * Spring bones (hair, cloth, accessories), simulated by the core every frame.
  * Settings can be changed at any time; they apply from the next frame.
  */
+/** What `VRMSpringBones.linkCloth` needs to know of where the springs are. */
+interface SpringShape {
+  /** The nodes of each spring's joints, in file order. */
+  joints: readonly (readonly number[])[];
+  /** Where a node is in the model, at rest. */
+  position(node: number): [number, number, number];
+  /** Whether a node hangs from the head or neck. */
+  onHead(node: number): boolean;
+}
+
 export class VRMSpringBones {
   /**
    * Spring names in file order (VRMC_springBone `springs[].name`). VRM 0.x
@@ -314,14 +327,94 @@ export class VRMSpringBones {
   #enabled = true;
   #lodOverride: SpringLod | null = null;
   #physics: SpringPhysics = { frameRateIndependent: false, boneCollision: false };
+  readonly #shape: SpringShape;
+  #links: Array<[number, number]> = [];
 
   /** @internal */
-  constructor(world: World, avatar: number, names: string[], ranges: Array<[number, number]>, params: CoreView) {
+  constructor(world: World, avatar: number, names: string[], ranges: Array<[number, number]>, params: CoreView, shape: SpringShape) {
     this.#world = world;
     this.#avatar = avatar;
     this.names = names;
     this.#ranges = ranges;
     this.#params = params;
+    this.#shape = shape;
+  }
+
+  /**
+   * Cloth: ties two springs (by index into `names`) together side by side,
+   * joint by joint down their length. Their joints then cannot move further
+   * apart than they are at rest, though they can still come together, as
+   * cloth folds: the chains of a skirt or a coat move as one sheet instead
+   * of spreading apart and letting a leg through between them. `stiffness`
+   * (0-1, default 1) is how firmly. See `linkCloth` to tie a whole garment.
+   */
+  link(a: number, b: number, stiffness = 1): void {
+    if (!(a >= 0 && a < this.names.length && b >= 0 && b < this.names.length) || a === b) throw new Error('VRM.js: link needs two different springs of this model');
+    this.#world.linkSprings(this.#avatar, a + 1, b + 1, stiffness);
+    this.#links.push([a, b]);
+  }
+
+  /**
+   * Ties neighbouring springs into cloth (see `link`), choosing them by
+   * where they are: each spring is tied to the one or two that hang nearest
+   * beside it, when the gap between them is small next to their length (the
+   * strips of a skirt, the panels of a coat, the cords of a sleeve). Hair
+   * and whatever else hangs from the head is left free unless `hair` is
+   * set, since strands tied together stop moving like hair. `names` limits
+   * it to springs whose name matches. Returns the pairs it tied, as indices
+   * into `names`.
+   */
+  linkCloth(options: { stiffness?: number; names?: RegExp | readonly string[]; hair?: boolean; maxGap?: number } = {}): Array<[number, number]> {
+    const shape = this.#shape;
+    const wanted = (name: string): boolean => (options.names instanceof RegExp ? options.names.test(name) : options.names ? options.names.includes(name) : true);
+    const maxGap = options.maxGap ?? 0.75;
+    const chains = this.names
+      .map((name, index) => {
+        const joints = shape.joints[index]!;
+        if (joints.length < 2 || !wanted(name) || (!options.hair && shape.onHead(joints[0]!))) return null;
+        const points = joints.map((node) => shape.position(node));
+        let length = 0;
+        for (let i = 1; i < points.length; i++) length += Math.hypot(points[i]![0] - points[i - 1]![0], points[i]![1] - points[i - 1]![1], points[i]![2] - points[i - 1]![2]);
+        return { index, root: points[0]!, length };
+      })
+      .filter((chain) => chain !== null);
+    const made: Array<[number, number]> = [];
+    const key = (a: number, b: number): string => `${Math.min(a, b)}/${Math.max(a, b)}`;
+    const seen = new Set(this.#links.map(([a, b]) => key(a, b)));
+    for (const chain of chains) {
+      const near = chains
+        .filter((other) => other !== chain)
+        .map((other) => ({ other, gap: Math.hypot(other.root[0] - chain.root[0], other.root[1] - chain.root[1], other.root[2] - chain.root[2]) }))
+        // Beside it, not above or below it or far away: a gap that is small next to both lengths.
+        .filter(({ other, gap }) => gap > 1e-5 && gap < maxGap * Math.min(chain.length, other.length))
+        .sort((p, q) => p.gap - q.gap)
+        .slice(0, 2);
+      for (const { other } of near) {
+        if (seen.has(key(chain.index, other.index))) continue;
+        seen.add(key(chain.index, other.index));
+        this.link(chain.index, other.index, options.stiffness ?? 1);
+        made.push([chain.index, other.index]);
+      }
+    }
+    return made;
+  }
+
+  /** The nodes of a spring's joints, from its root to its tip (the spring by index into `names`). */
+  getJointNodes(spring: number): readonly number[] {
+    const joints = this.#shape.joints[spring];
+    if (!joints) throw new Error(`VRM.js: no spring ${spring}`);
+    return joints;
+  }
+
+  /** The pairs of springs tied together by `link` and `linkCloth`. */
+  get links(): ReadonlyArray<readonly [number, number]> {
+    return this.#links;
+  }
+
+  /** Unties every pair again. */
+  clearLinks(): void {
+    this.#world.clearSpringLinks(this.#avatar);
+    this.#links = [];
   }
 
   /** Total simulated joints. */
@@ -616,6 +709,38 @@ function composeMatrix(p: readonly number[], q: readonly number[], s: readonly n
 }
 const VIEW: Record<VRMView, View> = { all: View.All, firstPerson: View.FirstPerson, thirdPerson: View.ThirdPerson };
 
+/** A named part of the body, for `vrm.hitTest`. */
+export type VRMRegion = 'head' | 'body' | 'leftArm' | 'rightArm' | 'leftHand' | 'rightHand' | 'leftLeg' | 'rightLeg' | 'leftFoot' | 'rightFoot';
+
+/** What `vrm.hitTest` found under a point of the canvas. */
+export interface VRMHit {
+  bone: HumanBoneName;
+  region: VRMRegion;
+  /** CSS pixels from the pointer to the bone's line on screen. */
+  distance: number;
+  /** The nearest point on the bone, in world space. */
+  point: [number, number, number];
+}
+
+const HIT_BONES: readonly HumanBoneName[] = [
+  'head', 'neck', 'upperChest', 'chest', 'spine', 'hips',
+  'leftUpperArm', 'leftLowerArm', 'leftHand', 'rightUpperArm', 'rightLowerArm', 'rightHand',
+  'leftUpperLeg', 'leftLowerLeg', 'leftFoot', 'rightUpperLeg', 'rightLowerLeg', 'rightFoot',
+];
+/** Where a bone's line ends: the first of these the model has. */
+const HIT_CHILDREN: Partial<Record<HumanBoneName, readonly HumanBoneName[]>> = {
+  hips: ['spine'], spine: ['chest', 'upperChest', 'neck', 'head'], chest: ['upperChest', 'neck', 'head'], upperChest: ['neck', 'head'], neck: ['head'],
+  leftUpperArm: ['leftLowerArm'], leftLowerArm: ['leftHand'], leftHand: ['leftMiddleProximal'],
+  rightUpperArm: ['rightLowerArm'], rightLowerArm: ['rightHand'], rightHand: ['rightMiddleProximal'],
+  leftUpperLeg: ['leftLowerLeg'], leftLowerLeg: ['leftFoot'], leftFoot: ['leftToes'],
+  rightUpperLeg: ['rightLowerLeg'], rightLowerLeg: ['rightFoot'], rightFoot: ['rightToes'],
+};
+const HIT_REGIONS: Partial<Record<HumanBoneName, VRMRegion>> = {
+  head: 'head', neck: 'head',
+  leftUpperArm: 'leftArm', leftLowerArm: 'leftArm', leftHand: 'leftHand', rightUpperArm: 'rightArm', rightLowerArm: 'rightArm', rightHand: 'rightHand',
+  leftUpperLeg: 'leftLeg', leftLowerLeg: 'leftLeg', leftFoot: 'leftFoot', rightUpperLeg: 'rightLeg', rightLowerLeg: 'rightLeg', rightFoot: 'rightFoot',
+};
+
 export class VRM {
   readonly engine: Engine;
   /** VRM metadata, or null when the file is plain glTF. */
@@ -637,6 +762,10 @@ export class VRM {
   readonly lookAt: VRMLookAt | null;
   /** Motion layers: tracking, procedural motion and the like, laid over the pose and the animations. */
   readonly motion: VRMMotion;
+  /** Blinking, breathing, a slow sway and a head that follows a target: see `VRMIdle`. All off at first. */
+  readonly idle: VRMIdle;
+  /** Inverse kinematics for the hands and feet, or null without a humanoid. See `VRMIK`. */
+  readonly ik: VRMIK | null;
   readonly constraints: VRMConstraints;
   readonly nodeNames: readonly string[];
   /** Load-time notes about skipped or approximated content. */
@@ -647,6 +776,7 @@ export class VRM {
   readonly handle: number;
   readonly #resources: Uploaded;
   readonly #nodeTrs: CoreView;
+  readonly #nodeWorlds: CoreView;
   readonly #actionView: CoreView;
   readonly #expressionHandles: Map<string, number>;
   readonly #actions: VRMAnimationAction[] = [];
@@ -701,6 +831,18 @@ export class VRM {
       springs.map((s) => s.name),
       ranges,
       new CoreView(memory, () => world.springParams(this.handle)),
+      {
+        joints: springs.map((s) => s.joints.map((joint) => joint.node)),
+        position: (node) => {
+          const m = this.restNodeMatrix(node);
+          return [m[12]!, m[13]!, m[14]!];
+        },
+        onHead: (node) => {
+          const head = [this.humanoid?.getBoneNode('neck'), this.humanoid?.getBoneNode('head')];
+          for (let n = node; n >= 0; n = this.#restParents[n]!) if (head.includes(n)) return true;
+          return false;
+        },
+      },
     );
     const lookAt = model.vrm?.lookAt;
     this.lookAt =
@@ -730,6 +872,157 @@ export class VRM {
       schedule: (task) => engine.addFrameTask(task),
     });
     this.#expressionHandles = new Map(this.expressions.names.map((name, i) => [name, i + 1]));
+    this.ik = this.humanoid ? new VRMIK(new CoreView(memory, () => world.ik(this.handle))) : null;
+    this.#nodeWorlds = new CoreView(memory, () => world.nodeWorlds(this.handle));
+    this.idle = new VRMIdle({
+      layer: () => this.motion.layer({ name: 'idle', mode: 'add' }),
+      hasBone: (bone) => this.humanoid?.getBoneNode(bone) !== undefined,
+      hasExpression: (name) => this.#expressionHandles.has(name),
+      bonePosition: (bone) => this.getBoneWorldPosition(bone),
+      cameraPosition: () => engine.camera.position,
+      schedule: (task) => engine.addFrameTask(task),
+    });
+  }
+
+  #node(node: number | string): number {
+    const index = typeof node === 'number' ? node : this.nodeNames.indexOf(node);
+    if (!(index >= 0 && index < this.nodeNames.length)) throw new Error(`VRM.js: no node ${typeof node === 'number' ? node : `named "${node}"`}`);
+    return index;
+  }
+
+  /**
+   * Where a node is in the world, as the last frame drawn posed it
+   * (animations, IK, look-at and all): a column-major 4x4 matrix. `node` is
+   * an index or a name. Before the first frame the values are not there yet.
+   */
+  getNodeWorldMatrix(node: number | string, out: number[] = new Array<number>(16)): number[] {
+    const o = this.#node(node) * 16;
+    const worlds = this.#nodeWorlds.get();
+    for (let i = 0; i < 16; i++) out[i] = worlds[o + i]!;
+    return out;
+  }
+
+  /** The world position of a node (see `getNodeWorldMatrix`). */
+  getNodeWorldPosition(node: number | string, out: [number, number, number] = [0, 0, 0]): [number, number, number] {
+    const o = this.#node(node) * 16 + 12;
+    const worlds = this.#nodeWorlds.get();
+    out[0] = worlds[o]!;
+    out[1] = worlds[o + 1]!;
+    out[2] = worlds[o + 2]!;
+    return out;
+  }
+
+  /**
+   * The world position of a humanoid bone's joint as the last frame posed
+   * it, or null when the model has no such bone: 'head' is where the head
+   * turns (the base of the skull), 'leftHand' the wrist. With
+   * `engine.project` it gives the place on screen for a speech bubble or a
+   * name tag.
+   */
+  getBoneWorldPosition(bone: HumanBoneName, out: [number, number, number] = [0, 0, 0]): [number, number, number] | null {
+    const node = this.humanoid?.getBoneNode(bone);
+    return node === undefined ? null : this.getNodeWorldPosition(node, out);
+  }
+
+  /** The world matrix of a humanoid bone's node (see `getNodeWorldMatrix`), or null when the model has no such bone. */
+  getBoneWorldMatrix(bone: HumanBoneName, out?: number[]): number[] | null {
+    const node = this.humanoid?.getBoneNode(bone);
+    return node === undefined ? null : this.getNodeWorldMatrix(node, out);
+  }
+
+  /**
+   * How high the hips are above the model's origin at rest, in the model's
+   * own units, or null without a humanoid. Animations move the hips in
+   * proportion to it: `vrm.restHipsHeight / clip.restHipsY` is the scale
+   * from an animation's units to this avatar's (see `clip.rootMotion`).
+   */
+  get restHipsHeight(): number | null {
+    const hips = this.humanoid?.getBoneNode('hips');
+    return hips === undefined ? null : this.restNodeMatrix(hips)[13]!;
+  }
+
+  /**
+   * A box in world space around everything the model draws, in the pose of
+   * the last frame, or null when it draws nothing. It is made of a sphere
+   * around each joint, so it is slightly generous. For framing the camera:
+   * `engine.frameBounds(vrm.bounds)`.
+   */
+  get bounds(): Bounds | null {
+    const b = this.engine.world.bounds(this.handle);
+    return b ? { min: [b[0], b[1], b[2]], max: [b[3], b[4], b[5]] } : null;
+  }
+
+  /**
+   * Which part of the avatar is at a point of the canvas (CSS pixels from
+   * its top left corner, a pointer event's `offsetX` and `offsetY`): the
+   * humanoid bone nearest to the point on screen, if one is within reach.
+   * For click and hover regions (pat the head, hold a hand). `region` puts
+   * the bone into one of a few named parts.
+   *
+   * Each bone is taken as the line from its joint to the next one, as thick
+   * as `radius` (metres; default: a tenth of the avatar's height for the
+   * head and trunk, half that for limbs). This is a test against the
+   * skeleton, not the mesh: use `engine.alphaAt` to know whether a pixel is
+   * drawn at all.
+   */
+  hitTest(x: number, y: number, options: { radius?: number; bones?: readonly HumanBoneName[] } = {}): VRMHit | null {
+    const humanoid = this.humanoid;
+    if (!humanoid) return null;
+    const { engine } = this;
+    const position = (bone: HumanBoneName): [number, number, number] | null => this.getBoneWorldPosition(bone);
+    const head = position('head');
+    const hips = position('hips');
+    const foot = position('leftFoot') ?? position('rightFoot');
+    // Roughly the avatar's height, for sizes that fit it.
+    const height = head && foot ? Math.hypot(head[0] - foot[0], head[1] - foot[1], head[2] - foot[2]) * 1.15 : 1.6;
+    let best: VRMHit | null = null;
+    let bestScore = Infinity;
+    for (const bone of options.bones ?? HIT_BONES) {
+      const from = position(bone);
+      if (!from) continue;
+      // The bone runs to its first child that the model has; ends (head, hands, feet) run on a little.
+      let to: [number, number, number] | null = null;
+      for (const child of HIT_CHILDREN[bone] ?? []) if ((to = position(child))) break;
+      if (!to) {
+        const parent = HUMAN_BONE_PARENTS[bone];
+        const before = parent ? position(parent) : null;
+        const reach = bone === 'head' ? 0.11 * height : 0.05 * height;
+        if (bone === 'head' && hips) {
+          const up = [from[0] - hips[0], from[1] - hips[1], from[2] - hips[2]];
+          const length = Math.hypot(up[0]!, up[1]!, up[2]!) || 1;
+          to = [from[0] + (up[0]! / length) * reach, from[1] + (up[1]! / length) * reach, from[2] + (up[2]! / length) * reach];
+        } else if (before) {
+          const along = [from[0] - before[0], from[1] - before[1], from[2] - before[2]];
+          const length = Math.hypot(along[0]!, along[1]!, along[2]!) || 1;
+          to = [from[0] + (along[0]! / length) * reach, from[1] + (along[1]! / length) * reach, from[2] + (along[2]! / length) * reach];
+        } else to = from;
+      }
+      const a = engine.project(from);
+      const b = engine.project(to);
+      if (a.depth <= 0 || b.depth <= 0) continue;
+      // The nearest point of the segment to the pointer, on screen.
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const lengthSquared = dx * dx + dy * dy;
+      const t = lengthSquared > 0 ? Math.min(1, Math.max(0, ((x - a.x) * dx + (y - a.y) * dy) / lengthSquared)) : 0;
+      const depth = a.depth + (b.depth - a.depth) * t;
+      const distance = Math.hypot(x - (a.x + dx * t), y - (a.y + dy * t));
+      // How many pixels a metre is at that depth, to turn the radius into pixels.
+      const scale = engine.canvas.clientHeight / (2 * depth * Math.tan((engine.camera.fov * Math.PI) / 360));
+      const region = HIT_REGIONS[bone] ?? 'body';
+      const thick = region === 'head' || region === 'body' ? 0.1 : 0.05;
+      const reach = (options.radius ?? thick * height) * scale;
+      if (distance > reach) continue;
+      // Of the bones hit, the one the pointer is deepest inside wins; at a
+      // joint two meet, and there the head, hand or foot is the one meant.
+      const end = region === 'head' || region.endsWith('Hand') || region.endsWith('Foot');
+      const score = distance / reach - (end ? 0.25 : 0) + depth * 1e-3;
+      if (score < bestScore) {
+        bestScore = score;
+        best = { bone, region, distance, point: [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t] };
+      }
+    }
+    return best;
   }
 
   /**
@@ -939,6 +1232,7 @@ export class VRM {
     this.#attachedTo?.detach(this);
     for (const accessory of this.#attachments) accessory.#attachedTo = null;
     this.#attachments.clear();
+    this.idle.dispose();
     this.motion.dispose();
     const { world } = this.engine;
     const r = this.#resources;
@@ -1096,6 +1390,8 @@ function textureSlots(m: ModelMaterial, unlit: boolean): Array<[TextureSlot, Tex
       [TextureSlot.MetallicRoughness, m.metallicRoughnessTexture, false],
       [TextureSlot.Occlusion, m.occlusionTexture, false],
       [TextureSlot.Lightmap, m.lightmapTexture, true],
+      [TextureSlot.Clearcoat, m.clearcoatTexture, false],
+      [TextureSlot.Specular, m.specularTexture, m.specularTexture?.color === true],
     );
   }
   return slots;
@@ -1217,6 +1513,8 @@ async function upload(world: World, backend: GpuBackend, model: ModelData, unlit
       ior: m.ior,
       ...(m.specular ? { specular: m.specular } : {}),
       ...(m.clearcoat ? { clearcoat: m.clearcoat } : {}),
+      textureChannels:
+        (m.clearcoatTexture?.clearcoat ? 1 : 0) | (m.clearcoatTexture?.roughness ? 2 : 0) | (m.specularTexture?.color ? 4 : 0) | (m.specularTexture?.strength ? 8 : 0),
       textures: {},
     };
     for (const [slot, ref, srgb] of textureSlots(m, unlit)) {

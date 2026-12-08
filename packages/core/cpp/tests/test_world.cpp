@@ -676,6 +676,77 @@ float distance3(const float* a, const float* b) {
   return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
 }
 
+// Cloth links: two chains hanging side by side, pulled apart.
+void testSpringLinks() {
+  const auto spread = [](bool linked, float stiffness, bool longer) {
+    vrmjs::World world;
+    // Node 0 the root; 1-2-3 a chain hanging down at x = -0.05; 4-5-6 one at x = +0.05.
+    const int32_t parents[7] = {-1, 0, 1, 2, 0, 4, 5};
+    const float trs[70] = {
+        0,      0,    0, 0, 0, 0, 1, 1, 1, 1,  //
+        -0.05f, 1,    0, 0, 0, 0, 1, 1, 1, 1,  //
+        0,      -0.2f, 0, 0, 0, 0, 1, 1, 1, 1,  //
+        0,      -0.2f, 0, 0, 0, 0, 1, 1, 1, 1,  //
+        0.05f,  1,    0, 0, 0, 0, 1, 1, 1, 1,  //
+        0,      -0.2f, 0, 0, 0, 0, 1, 1, 1, 1,  //
+        0,      -0.2f, 0, 0, 0, 0, 1, 1, 1, 1,  //
+    };
+    const uint32_t avatar = world.createAvatar(7, parents, trs);
+    uint32_t handles[2];
+    for (int chain = 0; chain < 2; ++chain) {
+      const uint32_t nodes[3] = {uint32_t(1 + chain * 3), uint32_t(2 + chain * 3), uint32_t(3 + chain * 3)};
+      float params[24] = {};
+      for (int j = 0; j < 3; ++j) {
+        // No stiffness, a pull sideways (the two chains away from each other), heavy drag.
+        params[j * 8 + 2] = 1.0f, params[j * 8 + 3] = 0.6f;
+        params[j * 8 + 4] = chain == 0 ? -1.0f : 1.0f;
+      }
+      vrm_spring_desc desc{};
+      desc.jointCount = 3;
+      desc.jointNodes = nodes;
+      desc.jointParams = params;
+      desc.center = -1;
+      handles[chain] = world.addSpring(avatar, desc);
+      CHECK(handles[chain] == uint32_t(chain + 1));
+    }
+    if (linked) {
+      CHECK(!world.linkSprings(avatar, 1, 1, 1));   // with itself
+      CHECK(!world.linkSprings(avatar, 1, 3, 1));   // no such spring
+      CHECK(!world.linkSprings(avatar, 1, 2, -1));  // no stiffness
+      CHECK(!world.linkSprings(avatar, 1, 2, NAN));
+      CHECK(world.linkSprings(avatar, 1, 2, stiffness));
+    }
+    for (int i = 0; i < (longer ? 600 : 240); ++i) world.frame(1.0f / 60.0f, 64, 64);
+    const vrmjs::math::Mat4& a = world.nodeWorld(avatar, 3);
+    const vrmjs::math::Mat4& b = world.nodeWorld(avatar, 6);
+    CHECK(std::isfinite(a.m[12]) && std::isfinite(b.m[12]));
+    // Bones keep their length whatever the links do.
+    const vrmjs::math::Mat4& mid = world.nodeWorld(avatar, 2);
+    CHECK(std::fabs(distance3(&a.m[12], &mid.m[12]) - 0.2f) < 1e-3f);
+    return b.m[12] - a.m[12];
+  };
+  const float free = spread(false, 1, false);
+  const float tied = spread(true, 1, false);
+  const float loose = spread(true, 0.2f, false);
+  // Free, the chains swing out to the sides: their ends are about their own length apart each way.
+  CHECK(free > 0.7f);
+  // Tied, they stay about as far apart as they hang (0.1).
+  CHECK(tied < 0.2f);
+  CHECK(tied > 0.09f);
+  // A soft link gives more, a stiff one less; both hold.
+  CHECK(loose > tied && loose < free * 0.6f);
+  // And it is stable over time.
+  CHECK(std::fabs(spread(true, 1, true) - tied) < 0.02f);
+
+  // Untied again, they swing free.
+  {
+    SpringRig rig(1, 0, 0.4f);
+    CHECK(!rig.world.linkSprings(rig.avatar, 1, 2, 1));
+    rig.world.clearSpringLinks(rig.avatar);
+    rig.world.clearSpringLinks(999);  // no such avatar: nothing happens
+  }
+}
+
 void testSpringLod() {
   // Pinned levels. Gravity with full drag (no inertia), so each step moves
   // the tail and skipped frames do not.
@@ -1199,6 +1270,86 @@ void testMotionOverlay() {
   CHECK(world.nodeMotion(avatar, 0) == nullptr);
   world.frame(0, 100, 100);
   CHECK(near(world.nodeWorld(avatar, 2).m[5], 1));
+}
+
+void testIk() {
+  // A left arm held straight out along +X from a shoulder at (0, 1, 0), and a left leg straight down.
+  vrmjs::World world;
+  const int32_t parents[7] = {-1, 0, 1, 2, 0, 4, 5};
+  const float trs[70] = {
+      0, 1, 0, 0, 0, 0, 1, 1, 1, 1,       // hips
+      0, 0, 0, 0, 0, 0, 1, 1, 1, 1,       // upper arm
+      0.3f, 0, 0, 0, 0, 0, 1, 1, 1, 1,    // lower arm
+      0.3f, 0, 0, 0, 0, 0, 1, 1, 1, 1,    // hand
+      0.1f, 0, 0, 0, 0, 0, 1, 1, 1, 1,    // upper leg
+      0, -0.45f, 0, 0, 0, 0, 1, 1, 1, 1,  // lower leg
+      0, -0.45f, 0, 0, 0, 0, 1, 1, 1, 1,  // foot, 0.1 above the floor
+  };
+  const uint32_t avatar = world.createAvatar(7, parents, trs);
+  int32_t bones[VRM_HUMAN_BONE_COUNT];
+  for (int32_t& b : bones) b = -1;
+  bones[0] = 0, bones[18] = 1, bones[19] = 2, bones[20] = 3, bones[9] = 4, bones[10] = 5, bones[11] = 6;
+  CHECK(world.ik(avatar) == nullptr);  // no humanoid yet
+  CHECK(world.setHumanoid(avatar, bones));
+  float* ik = world.ik(avatar);
+  CHECK(ik != nullptr && ik[3] == 0 && ik[11] == 1);
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 3).m[12], 0.6f) && near(world.nodeWorld(avatar, 3).m[13], 1));
+  CHECK(near(world.nodeWorlds(avatar)[3 * 16 + 12], 0.6f) && world.nodeWorlds(999) == nullptr);
+
+  // The hand to a point within reach: it gets there, the elbow bends, the bone lengths hold.
+  float* hand = ik;
+  hand[0] = 0.3f, hand[1] = 1.2f, hand[2] = 0.2f, hand[3] = 1;
+  world.frame(0, 100, 100);
+  const float* at = world.nodeWorld(avatar, 3).m + 12;
+  CHECK(near(at[0], 0.3f, 1e-3f) && near(at[1], 1.2f, 1e-3f) && near(at[2], 0.2f, 1e-3f));
+  const float* elbow = world.nodeWorld(avatar, 2).m + 12;
+  CHECK(near(std::hypot(elbow[0], elbow[1] - 1, elbow[2]), 0.3f, 1e-3f));
+  CHECK(near(std::hypot(at[0] - elbow[0], at[1] - elbow[1], at[2] - elbow[2]), 0.3f, 1e-3f));
+  // The hand faces as it did (it had no rotation), and the pose itself is untouched.
+  CHECK(near(world.nodeWorld(avatar, 3).m[0], 1, 1e-3f) && near(world.nodeWorld(avatar, 3).m[5], 1, 1e-3f));
+  CHECK(near(world.nodeTrs(avatar)[10 + 6], 1) && near(world.nodeTrs(avatar)[20 + 6], 1));
+  // A pole below: the elbow drops under the line from the shoulder to the hand; above: it rises over it.
+  hand[0] = 0.4f, hand[1] = 1, hand[2] = 0;
+  hand[4] = 0.2f, hand[5] = -5, hand[6] = 0, hand[7] = 1;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 3).m[12], 0.4f, 1e-3f) && world.nodeWorld(avatar, 2).m[13] < 0.9f);
+  CHECK(near(world.nodeWorld(avatar, 2).m[14], 0, 1e-3f));
+  hand[5] = 5;
+  world.frame(0, 100, 100);
+  CHECK(world.nodeWorld(avatar, 2).m[13] > 1.1f && near(world.nodeWorld(avatar, 3).m[13], 1, 1e-3f));
+  // Half weight: half way there. Out of reach: the arm points at it, all but straight.
+  hand[7] = 0, hand[0] = 0.4f, hand[1] = 1.4f, hand[2] = 0, hand[3] = 0.5f;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 3).m[13], 1.2f, 2e-3f) && near(world.nodeWorld(avatar, 3).m[12], 0.5f, 2e-3f));
+  hand[0] = 0, hand[1] = 9, hand[3] = 1;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 3).m[12], 0, 1e-2f) && near(world.nodeWorld(avatar, 3).m[13], 1.6f, 1e-3f));
+  // A rotation for the hand alone.
+  const float h = std::sqrt(0.5f);
+  hand[3] = 0, hand[8] = 0, hand[9] = 0, hand[10] = h, hand[11] = h, hand[12] = 1;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 3).m[12], 0.6f) && near(world.nodeWorld(avatar, 3).m[1], 1, 1e-3f));
+  hand[12] = 0;
+
+  // A floor above the sole: the foot is lifted onto it and the knee comes forward.
+  float* foot = ik + 2 * VRM_IK_FLOATS;
+  foot[13] = 0.2f, foot[14] = 1;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 6).m[13], 0.3f, 1e-3f) && near(world.nodeWorld(avatar, 6).m[12], 0.1f, 1e-3f));
+  CHECK(world.nodeWorld(avatar, 5).m[14] > 0.05f);
+  // A floor under it changes nothing.
+  foot[13] = -1;
+  world.frame(0, 100, 100);
+  CHECK(near(world.nodeWorld(avatar, 6).m[13], 0.1f) && near(world.nodeWorld(avatar, 5).m[14], 0));
+  // Bad numbers are ignored.
+  hand[0] = NAN, hand[3] = 1;
+  world.frame(0, 100, 100);
+  CHECK(std::isfinite(world.nodeWorld(avatar, 3).m[12]));
+
+  // Bounds: nothing is drawn, so there are none.
+  float box[6];
+  CHECK(!world.bounds(avatar, box) && !world.bounds(999, box));
 }
 
 void testAnimation() {
@@ -2092,12 +2243,14 @@ int main() {
   testShadows();
   testSpringLod();
   testSpringPhysics();
+  testSpringLinks();
   testAttachment();
   testLights();
   testScenery();
   testSceneryCells();
   testFogAndToneMapping();
   testMotionOverlay();
+  testIk();
   if (failures == 0) std::printf("test_world: all checks passed\n");
   return failures == 0 ? 0 : 1;
 }

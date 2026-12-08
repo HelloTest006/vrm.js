@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "notes": [
     "The core writes one command stream per frame as 32-bit words in WASM memory.",
     "Word 0 of each command is: opcode (low 16 bits) | total word count including the header (high 16 bits).",
@@ -334,11 +334,13 @@
       "ShadowCaster": 8,
       "ShadowAlphaTest": 16,
       "Feedback": 32,
-      "VertexInput": 64
+      "VertexInput": 64,
+      "Plain": 128
     },
     "PassFlags": {
       "ClearColor": 1,
-      "ClearDepth": 2
+      "ClearDepth": 2,
+      "Plain": 4
     },
     "IndexFormat": {
       "Uint16": 1,
@@ -367,10 +369,13 @@
     "TextureFormat": {
       "Rgba8Unorm": 1,
       "Rgba8UnormSrgb": 2,
-      "Depth32Float": 3
+      "Depth32Float": 3,
+      "Rgba16Float": 4,
+      "Surface": 5
     },
     "TextureFlags": {
-      "GenerateMips": 1
+      "GenerateMips": 1,
+      "HasMips": 2
     },
     "FilterMode": {
       "Nearest": 0,

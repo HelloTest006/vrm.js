@@ -37,6 +37,11 @@ const fillLight = document.querySelector<HTMLInputElement>('#fill')!;
 const exposure = document.querySelector<HTMLInputElement>('#exposure')!;
 const environmentLevel = document.querySelector<HTMLInputElement>('#environment')!;
 const physics = document.querySelector<HTMLInputElement>('#physics')!;
+const cloth = document.querySelector<HTMLInputElement>('#cloth')!;
+const bloom = document.querySelector<HTMLInputElement>('#bloom')!;
+const vignette = document.querySelector<HTMLInputElement>('#vignette')!;
+const renderScale = document.querySelector<HTMLInputElement>('#renderScale')!;
+const frameButton = document.querySelector<HTMLButtonElement>('#frame')!;
 const hat = document.querySelector<HTMLInputElement>('#hat')!;
 const bonePicker = document.querySelector<HTMLSelectElement>('#bone')!;
 const clearAccessories = document.querySelector<HTMLButtonElement>('#clearAccessories')!;
@@ -78,7 +83,7 @@ function applyLights(engine: Engine): void {
   engine.ambient.intensity = (Number(ambientLevel.value) / 100) * Math.PI;
   engine.hemisphere = { skyColor: [0.6, 0.8, 1], groundColor: [0.45, 0.35, 0.25], intensity: (Number(skyLevel.value) / 100) * Math.PI };
   // Light from all around: a sky-to-ground gradient, or the panorama image dropped onto the page.
-  engine.environment = { skyColor: [0.75, 0.88, 1], horizonColor: [1, 0.95, 0.88], groundColor: [0.3, 0.26, 0.22], intensity: Number(environmentLevel.value) / 100 };
+  engine.environment = { skyColor: [0.75, 0.88, 1], horizonColor: [1, 0.95, 0.88], groundColor: [0.3, 0.26, 0.22], intensity: Number(environmentLevel.value) / 100, background: engine.environment.background ?? false };
   engine.exposure = Number(exposure.value) / 100;
   // Fitted to the avatar every frame; a soft two-texel filter.
   engine.shadow = { enabled: shadows.checked, mapSize: 2048, radius: 2 };
@@ -235,6 +240,13 @@ function removeAccessories(demoOnly: boolean): void {
   window.accessories = accessories.map((a) => a.model);
 }
 
+/** Skirts and coats as separate chains, or tied into a sheet. */
+function applyCloth(): void {
+  if (!loaded) return;
+  loaded.springs.clearLinks();
+  if (cloth.checked) loaded.springs.linkCloth();
+}
+
 /** Springs as three-vrm simulates them, or with VRM.js's extras. */
 function applyPhysics(): void {
   if (!loaded) return;
@@ -251,6 +263,7 @@ async function load(engine: Engine, source: VRMSource): Promise<VRM> {
   loaded = vrm;
   attachAccessories();
   applyPhysics();
+  applyCloth();
   action = null;
   vrm.view = viewPicker.value as VRM['view'];
   updateAction(engine);
@@ -274,6 +287,27 @@ try {
   applyLights(engine);
   for (const control of lightControls) control.addEventListener('input', () => applyLights(engine));
   physics.addEventListener('change', applyPhysics);
+  cloth.addEventListener('change', applyCloth);
+  const applyPost = (): void => {
+    engine.postProcessing = bloom.checked || vignette.checked ? { bloom: bloom.checked, vignette: vignette.checked } : null;
+  };
+  bloom.addEventListener('change', applyPost);
+  vignette.addEventListener('change', applyPost);
+  renderScale.addEventListener('input', () => (engine.renderScale = Number(renderScale.value) / 100));
+  frameButton.addEventListener('click', () => {
+    if (!loaded?.bounds) return;
+    // From where the camera is looking now; the orbit controls take it from there.
+    const { position, target } = engine.camera;
+    const camera = engine.frameBounds(loaded.bounds, { direction: [position[0] - target[0], position[1] - target[1], position[2] - target[2]] });
+    orbit.target = [...camera.target];
+    orbit.distance = Math.hypot(camera.position[0] - camera.target[0], camera.position[1] - camera.target[1], camera.position[2] - camera.target[2]);
+    applyOrbit(engine);
+  });
+  // Click regions: which part of the avatar a click lands on.
+  canvas.addEventListener('click', (e) => {
+    const hit = loaded?.hitTest(e.offsetX, e.offsetY);
+    if (hit) console.log(`clicked the ${hit.region} (${hit.bone})`);
+  });
   hat.addEventListener('change', () => {
     // On top of the head, tipped back a little.
     if (hat.checked) addAccessory(engine, partyHat(), { bone: 'head', position: [0, 0.2, -0.02], rotation: [-0.1, 0, 0, 0.995] }, true).catch(showError);
@@ -322,13 +356,17 @@ try {
         },
         () => addAccessory(engine, file, { bone: bonePicker.value as NonNullable<AttachOptions['bone']> }).catch(showError),
       );
-    } else if (file?.type.startsWith('image/')) {
-      // A panorama image becomes the environment map.
+    } else if (file && (file.type.startsWith('image/') || name.endsWith('.hdr'))) {
+      // A panorama image becomes the environment map; a .hdr one is also shown as the sky it is.
       engine
         .setEnvironmentMap(file)
         .then(() => {
           if (environmentLevel.value === '0') environmentLevel.value = '100';
           applyLights(engine);
+          if (name.endsWith('.hdr')) {
+            engine.environment = { ...engine.environment, background: true };
+            if (engine.toneMapping === 'none') engine.toneMapping = 'aces';
+          }
         })
         .catch(showError);
     } else if (file) {

@@ -173,9 +173,43 @@ uint32_t SpringSystem::addSpring(uint32_t jointCount, const uint32_t* jointNodes
     p.maxAngle = 0;
     params_.push_back(p);
   }
+  if (springStarts_.empty()) springStarts_.push_back(0);
+  springStarts_.push_back(static_cast<uint32_t>(joints_.size()));
   prepared_ = false;
   needsReset_ = true;
   return ++springCount_;
+}
+
+bool SpringSystem::linkSprings(uint32_t a, uint32_t b, float stiffness) {
+  if (a == 0 || b == 0 || a == b || a > springCount_ || b > springCount_) return false;
+  if (!std::isfinite(stiffness) || stiffness <= 0) return false;
+  const uint32_t startA = springStarts_[a - 1], countA = springStarts_[a] - startA;
+  const uint32_t startB = springStarts_[b - 1], countB = springStarts_[b] - startB;
+  jointLinks_.resize(joints_.size());
+  for (uint32_t i = 0; i < std::min(countA, countB); ++i) {
+    const uint32_t index = static_cast<uint32_t>(links_.size());
+    links_.push_back({startA + i, startB + i, -1.0f, std::min(stiffness, 1.0f)});
+    jointLinks_[startA + i].push_back(index);
+    jointLinks_[startB + i].push_back(index);
+  }
+  return true;
+}
+
+void SpringSystem::clearLinks() {
+  links_.clear();
+  jointLinks_.clear();
+}
+
+// Where a joint's tail is drawn: along the simulated tail's direction, at the
+// bone's own length. (The simulated tail itself is kept at the length
+// measured to where the child was a frame ago, as three-vrm has it, which
+// is off by a frame's travel while the avatar moves.)
+V3 SpringSystem::worldTail(const Joint& joint, const SpringNodes& nodes) const {
+  V3 tail = load(joint.currentTail);
+  if (joint.center >= 0) tail = transformPoint(nodes.world[joint.center], tail);
+  const Mat4& world = nodes.world[joint.node];
+  const V3 from = position(world);
+  return from + normalize(tail - from) * length(transformVector(world, load(joint.childLocal)));
 }
 
 void SpringSystem::prepare(const SpringNodes& nodes) {
@@ -294,6 +328,38 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const Sp
   const V3 push = windAt(wind, load(wind.force), worldPosition) + windAt(wind, load(wind.wind), worldPosition) * hold;
   next = next + worldAxis * (s.stiffness * t) + load(s.gravityDir) * (s.gravityPower * t) + push * t;
 
+  const auto tie = [&]() {
+  // Cloth links: the tail may not move further from the tails it is tied to
+    // than at rest. The joint takes the whole stretch back against where the
+    // other tail is now (the other does the same in its turn, against this
+    // one's new place), in a few rounds, since a joint in the middle of a
+    // sheet is tied to both sides and its bone has a length to keep.
+    const size_t index = static_cast<size_t>(&j - joints_.data());
+    if (index < jointLinks_.size() && !jointLinks_[index].empty()) {
+      // On the tail as it is drawn (see worldTail).
+      const float drawnLength = length(transformVector(world, load(j.childLocal)));
+      next = worldPosition + normalize(next - worldPosition) * drawnLength;
+      for (int round = 0; round < 3; ++round) {
+        bool moved = false;
+        for (uint32_t l : jointLinks_[index]) {
+          const Link& link = links_[l];
+          if (link.rest < 0) continue;
+          const Joint& other = joints_[link.a == index ? link.b : link.a];
+          if (!other.active) continue;
+          const V3 apart = next - worldTail(other, nodes);
+          const float distance = length(apart);
+          if (distance > link.rest * 1.001f && distance > 1e-6f) {
+            next = next - apart * ((distance - link.rest) / distance * link.stiffness);
+            moved = true;
+          }
+        }
+        if (!moved) break;
+        next = worldPosition + normalize(next - worldPosition) * drawnLength;
+      }
+    }
+  };
+  tie();
+
   // Keep the bone length.
   next = worldPosition + normalize(next - worldPosition) * boneLength;
 
@@ -359,6 +425,10 @@ void SpringSystem::stepJoint(Joint& j, const SpringParams& s, float dt, const Sp
     }
   }
 
+  // Again after the colliders: what they push out takes its neighbours along.
+  tie();
+  next = worldPosition + normalize(next - worldPosition) * boneLength;
+
   store(current, j.prevTail);
   store(j.center >= 0 ? transformPoint(math::inverseAffine(nodes.world[j.center]), next) : next, j.currentTail);
 
@@ -394,6 +464,11 @@ void SpringSystem::update(float dt, const SpringWind& wind, float maxStep, const
     }
     needsReset_ = false;
     previousStep_ = 0;
+  }
+  // Links not measured yet take the distance their tails are at now: the
+  // rest pose after a reset.
+  for (Link& link : links_) {
+    if (link.rest < 0) link.rest = length(worldTail(joints_[link.a], nodes) - worldTail(joints_[link.b], nodes));
   }
   if (dt > 0) {
     // Time-corrected springs never take a step longer than the reference

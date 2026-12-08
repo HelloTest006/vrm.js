@@ -1,4 +1,4 @@
-export type { GpuBackend } from './backend.ts';
+export type { FloatImage, GpuBackend } from './backend.ts';
 export { WebGPUBackend } from './webgpu.ts';
 export type { GpuTimings, WebGPUBackendOptions } from './webgpu.ts';
 export { WebGL2Backend } from './webgl2.ts';

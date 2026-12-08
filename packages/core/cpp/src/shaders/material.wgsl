@@ -38,8 +38,9 @@ struct Frame {
   envSky: vec4f,          // gradient: colour x intensity facing up
   envHorizon: vec4f,      // ... at the horizon
   envGround: vec4f,       // ... facing down
-  envParams: vec4f,       // intensity, the map's last mip level, rotation (turns), mode: 0 off, 1 gradient, 2 map
+  envParams: vec4f,       // intensity, the map's last mip level, rotation (turns), mode: 0 off, 1 gradient, 2 map, 3 prefiltered map with envSH
   background: vec4f,      // the environment as backdrop (sky.wgsl): brightness, blur, has map, aspect ratio
+  backdrop: vec4f,        // an image as backdrop (sky.wgsl): 1 when there is one, fit, its aspect ratio
   fog: vec4f,             // rgb: sRGB colour, w: density (exponential fog)
   fogParams: vec4f,       // near, far (linear fog), mode: 0 none, 1 linear, 2 exponential squared
   // Every light, the key light first (see lightAt).
@@ -47,6 +48,8 @@ struct Frame {
   lightColors: array<vec4f, 16>,      // rgb: colour x intensity, w: cutoff distance (0: none)
   lightParams: array<vec4f, 16>,      // decay exponent, cos(outer cone), cos(inner cone)
   lightDirections: array<vec4f, 16>,  // spot lights: unit vector from what they shine at towards them
+  // Diffuse light of a prefiltered environment map (envParams.w = 3): see environmentDiffuse.
+  envSH: array<vec4f, 9>,
 };
 
 struct Draw {
@@ -101,6 +104,13 @@ const SLOT_UV_MASK: u32 = 8u;
 const SLOT_METALLIC_ROUGHNESS: u32 = 1u;
 const SLOT_OCCLUSION: u32 = 2u;
 const SLOT_LIGHTMAP: u32 = 4u;
+const SLOT_CLEARCOAT: u32 = 5u;   // red: clearcoat, green: its roughness (FLAG_COAT_*)
+const SLOT_SPECULAR: u32 = 8u;    // rgb: specular colour, alpha: its strength (FLAG_SPECULAR_*)
+// Which channels of those two textures hold something.
+const FLAG_COAT: u32 = 0x200u;
+const FLAG_COAT_ROUGHNESS: u32 = 0x400u;
+const FLAG_SPECULAR_COLOR: u32 = 0x800u;
+const FLAG_SPECULAR_STRENGTH: u32 = 0x1000u;
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> draws: array<Draw>;
@@ -595,6 +605,19 @@ fn environmentRadiance(d: vec3f, roughness: f32) -> vec3f {
 // Cosine-weighted average radiance around `n`: what a Lambert surface of
 // albedo 1 reflects.
 fn environmentDiffuse(n: vec3f) -> vec3f {
+  if (frame.envParams.w > 2.5) {
+    // Spherical harmonics, in the map's own space (it may be turned).
+    let turn = frame.envParams.z * 2.0 * PI;
+    let c = cos(turn);
+    let s = sin(turn);
+    let x = n.x * c - n.z * s;
+    let y = n.y;
+    let z = n.x * s + n.z * c;
+    let light = frame.envSH[0].rgb + frame.envSH[1].rgb * y + frame.envSH[2].rgb * z + frame.envSH[3].rgb * x
+      + frame.envSH[4].rgb * (x * y) + frame.envSH[5].rgb * (y * z) + frame.envSH[6].rgb * (3.0 * z * z - 1.0)
+      + frame.envSH[7].rgb * (x * z) + frame.envSH[8].rgb * (x * x - y * y);
+    return max(light, vec3f(0.0)) * frame.envParams.x;
+  }
   return environmentRadiance(n, 1.0);
 }
 
@@ -646,24 +669,30 @@ fn ggx(alpha: f32, dotNL: f32, dotNV: f32, dotNH: f32) -> f32 {
 // `emissive` is added under the clearcoat.
 // `lightmap` is baked light (zero without one): it lights the diffuse layer
 // like light from all around, on top of the lights.
+// `coatTexel` and `specularTexel` are the texels of the clearcoat and
+// specular textures (flags say which of their channels count).
 fn shadeStandard(m: Material, base: vec3f, position: vec3f, n: vec3f, v: vec3f, geometryRoughness: f32, shadow: f32,
-                 mr: vec3f, occlusion: f32, coatNormal: vec3f, emissive: vec3f, lightmap: vec3f) -> vec3f {
+                 mr: vec3f, occlusion: f32, coatNormal: vec3f, emissive: vec3f, lightmap: vec3f,
+                 coatTexel: vec3f, specularTexel: vec4f) -> vec3f {
   let hasMr = hasTexture(m, SLOT_METALLIC_ROUGHNESS);
   let metallic = m.misc.z * select(1.0, mr.b, hasMr);
   let roughness = clamp(max(m.misc.w * select(1.0, mr.g, hasMr), 0.045) + geometryRoughness, 0.045, 1.0);
   let diffuse = base * (1.0 - metallic);
   let ior = m.coat.x;
-  let dielectricF0 = min(vec3f(pow((ior - 1.0) / (ior + 1.0), 2.0)) * m.specular.rgb, vec3f(1.0)) * m.specular.w;
+  let specularColor = m.specular.rgb * select(vec3f(1.0), specularTexel.rgb, (m.flags.w & FLAG_SPECULAR_COLOR) != 0u);
+  let specularStrength = m.specular.w * select(1.0, specularTexel.a, (m.flags.w & FLAG_SPECULAR_STRENGTH) != 0u);
+  let dielectricF0 = min(vec3f(pow((ior - 1.0) / (ior + 1.0), 2.0)) * specularColor, vec3f(1.0)) * specularStrength;
   let f0 = mix(dielectricF0, base, metallic);
-  let f90 = mix(m.specular.w, 1.0, metallic);
+  let f90 = mix(specularStrength, 1.0, metallic);
   let dotNV = clamp(dot(n, v), 0.0, 1.0);
   let alpha = roughness * roughness;
   let fab = dfgApprox(roughness, dotNV);
   // Energy lost to multiple scattering, given back tinted by F0 (Turquin).
   let compensation = 1.0 + f0 * (1.0 / max(fab.x + fab.y, 1e-3) - 1.0);
 
-  let coat = m.coat.y;
-  let coatRoughness = min(max(m.coat.z, 0.045) + geometryRoughness, 1.0);
+  let coat = m.coat.y * select(1.0, coatTexel.r, (m.flags.w & FLAG_COAT) != 0u);
+  let coatOwnRoughness = m.coat.z * select(1.0, coatTexel.g, (m.flags.w & FLAG_COAT_ROUGHNESS) != 0u);
+  let coatRoughness = min(max(coatOwnRoughness, 0.045) + geometryRoughness, 1.0);
   let coatAlpha = coatRoughness * coatRoughness;
   let dotNVcoat = clamp(dot(coatNormal, v), 0.0, 1.0);
   var coatSpecular = vec3f(0.0);
@@ -731,9 +760,10 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
   // UV animation (masked by the mask texture's blue channel).
   var uv = in.uv;
   var mask = 1.0;
-  let maskSample = textureSample(uvMaskTexture, uvMaskSampler, slotUv(m, SLOT_UV_MASK, uv), slotLayer(m, SLOT_UV_MASK)).b;
+  // (Standard materials keep their specular texture in this slot, and do not animate.)
+  let maskTexel = textureSample(uvMaskTexture, uvMaskSampler, slotUvOf(m, SLOT_UV_MASK, uv, in.uv1), slotLayer(m, SLOT_UV_MASK));
   if (hasTexture(m, SLOT_UV_MASK)) {
-    mask = maskSample;
+    mask = maskTexel.b;
   }
   let phase = m.uvAnimation.z * t * mask;
   let c = cos(phase);
@@ -783,7 +813,9 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
   let mx = normalize(vec3f(viewView.z, 0.0, -viewView.x));
   let my = cross(viewView, mx);
   let sphereUv = 0.5 + 0.5 * vec2f(dot(mx, viewNormal), -dot(my, viewNormal));
-  let matcapSample = textureSample(matcapTexture, matcapSampler, slotUv(m, SLOT_MATCAP, sphereUv), slotLayer(m, SLOT_MATCAP)).rgb;
+  // (Standard materials keep their clearcoat texture in this slot, read with the mesh's coordinates.)
+  let matcapUv = select(slotUv(m, SLOT_MATCAP, sphereUv), slotUvOf(m, SLOT_CLEARCOAT, uv, uv1), m.flags.y == SHADING_STANDARD);
+  let matcapSample = textureSample(matcapTexture, matcapSampler, matcapUv, slotLayer(m, SLOT_MATCAP)).rgb;
 
   var shadow = 1.0;
   if (frame.shadowInfo.y != 0.0 && in.receiveShadow != 0u) {
@@ -845,7 +877,8 @@ fn fs(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
   } else if (model == SHADING_STANDARD) {
     let lightmap = select(vec3f(0.0), rimSample * m.coat.w, hasTexture(m, SLOT_LIGHTMAP));
     color = shadeStandard(m, base.rgb, in.worldPosition, n, viewDir, geometryRoughness, shadow, shadeSample, shiftSample,
-                          surfaceNormal, emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample), lightmap);
+                          surfaceNormal, emissiveHook(surface, m.emissive.rgb * m.emissive.w * emissiveSample), lightmap,
+                          matcapSample, maskTexel);
   } else {
     color = base.rgb;
   }

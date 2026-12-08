@@ -1,5 +1,5 @@
 import { protocol } from '@vrmjs/core';
-import type { GpuBackend } from './backend.ts';
+import type { FloatImage, GpuBackend } from './backend.ts';
 import { STORAGE_ROW_TEXELS, translateWgsl, WgslError, type GlslProgram } from './wgsl/glsl.ts';
 
 // The WebGL2 backend. It executes the same command stream as the WebGPU
@@ -76,7 +76,7 @@ interface Texture {
   height: number;
   levels: number;
   depth: boolean;
-  framebuffer: WebGLFramebuffer | null;  // depth render targets
+  framebuffer: WebGLFramebuffer | null;  // render targets
 }
 
 interface Program {
@@ -144,7 +144,7 @@ export class WebGL2Backend implements GpuBackend {
   readonly #bindGroups = new Map<number, BindGroup>();
   readonly #textures = new Map<number, Texture>();
   readonly #samplers = new Map<number, WebGLSampler>();
-  readonly #images = new Map<number, ImageBitmap>();
+  readonly #images = new Map<number, ImageBitmap | FloatImage>();
   #nextImageSlot = 1;
   readonly #decoder = new TextDecoder();
   /** The vertex array for everything that has no cached one. */
@@ -208,7 +208,7 @@ export class WebGL2Backend implements GpuBackend {
     if (this.#canvas.height !== height) this.#canvas.height = height;
   }
 
-  registerImage(image: ImageBitmap): number {
+  registerImage(image: ImageBitmap | FloatImage): number {
     const slot = this.#nextImageSlot++;
     this.#images.set(slot, image);
     return slot;
@@ -220,7 +220,8 @@ export class WebGL2Backend implements GpuBackend {
     const f32 = new Float32Array(memory, byteOffset, wordCount);
 
     // Pass state.
-    let pass: 'none' | 'surface' | 'depth' | 'feedback' = 'none';
+    let pass: 'none' | 'surface' | 'scene' | 'color' | 'depth' | 'feedback' = 'none';
+    let sceneTarget: Texture | null = null;
     let pipeline: Pipeline | null = null;
     const groups: Array<BindGroup | undefined> = [];
     const vertexBuffers: Array<{ buffer: Buffer; offset: number } | undefined> = [];
@@ -536,8 +537,22 @@ export class WebGL2Backend implements GpuBackend {
           const flags = u32[p + 1]!;
           resetPass();
           let mask = 0;
-          if (u32[p]! === Target.Surface) {
-            pass = 'surface';
+          const target = u32[p]! !== Target.Surface ? this.#get(this.#textures, u32[p]!, 'render target') : null;
+          if (target && !target.depth && flags & PassFlags.Plain) {
+            // Colour only: a post-processing pass into a texture.
+            pass = 'color';
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.#colorTarget(target));
+            gl.viewport(0, 0, target.width, target.height);
+            if (flags & PassFlags.ClearColor) {
+              gl.colorMask(true, true, true, true);
+              gl.clearColor(f32[p + 2]!, f32[p + 3]!, f32[p + 4]!, f32[p + 5]!);
+              mask |= gl.COLOR_BUFFER_BIT;
+            }
+          } else if (!target || !target.depth) {
+            // The frame: onto the canvas when the pass ends, or (with
+            // post-processing) into the texture that stands in for it.
+            pass = target ? 'scene' : 'surface';
+            sceneTarget = target;
             const frame = this.#frameTarget();
             gl.bindFramebuffer(gl.FRAMEBUFFER, frame.framebuffer);
             gl.viewport(0, 0, frame.width, frame.height);
@@ -548,7 +563,6 @@ export class WebGL2Backend implements GpuBackend {
             }
           } else {
             pass = 'depth';
-            const target = this.#get(this.#textures, u32[p]!, 'render target');
             gl.bindFramebuffer(gl.FRAMEBUFFER, this.#depthTarget(target));
             gl.viewport(0, 0, target.width, target.height);
           }
@@ -562,6 +576,17 @@ export class WebGL2Backend implements GpuBackend {
         }
         case Op.EndPass:
           if (pass === 'surface') this.#present();
+          else if (pass === 'scene') {
+            // Resolves the (multisampled) frame into the texture, as it is.
+            const frame = this.#frame!;
+            gl.colorMask(true, true, true, true);
+            const into = this.#colorTarget(sceneTarget!);  // (making it binds it, for reading too)
+            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, frame.framebuffer);
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, into);
+            gl.blitFramebuffer(0, 0, frame.width, frame.height, 0, 0, frame.width, frame.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+            sceneTarget = null;
+          }
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
           pass = 'none';
           break;
@@ -666,6 +691,25 @@ export class WebGL2Backend implements GpuBackend {
     });
   }
 
+  readPixels(x: number, y: number, width: number, height: number): Promise<Uint8Array> {
+    const gl = this.gl;
+    const out = new Uint8Array(width * height * 4);
+    const canvas = this.#canvas;
+    const x0 = Math.max(0, x), y0 = Math.max(0, y);
+    const x1 = Math.min(canvas.width, x + width), y1 = Math.min(canvas.height, y + height);
+    if (x1 > x0 && y1 > y0) {
+      const w = x1 - x0, h = y1 - y0;
+      const data = new Uint8Array(w * h * 4);
+      // The canvas's own buffer: bottom row first.
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.readPixels(x0, canvas.height - y1, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      for (let row = 0; row < h; row++) {
+        out.set(data.subarray((h - 1 - row) * w * 4, (h - row) * w * 4), ((y0 - y + row) * width + (x0 - x)) * 4);
+      }
+    }
+    return Promise.resolve(out);
+  }
+
   finish(): Promise<void> {
     this.gl.finish();
     return Promise.resolve();
@@ -684,7 +728,7 @@ export class WebGL2Backend implements GpuBackend {
     }
     for (const s of this.#samplers.values()) gl.deleteSampler(s);
     for (const pr of this.#programs.values()) if (pr) this.#deleteProgram(pr);
-    for (const image of this.#images.values()) image.close();
+    for (const image of this.#images.values()) if (image instanceof ImageBitmap) image.close();
     if (this.#frame) {
       gl.deleteFramebuffer(this.#frame.framebuffer);
       gl.deleteRenderbuffer(this.#frame.color);
@@ -948,12 +992,30 @@ export class WebGL2Backend implements GpuBackend {
       this.#textures.set(id, { gl: texture, target: gl.TEXTURE_2D, width, height, levels: 1, depth: true, framebuffer: null });
       return;
     }
+    if (formatCode === TextureFormat.Surface) {
+      // A colour render target (post-processing).
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+      this.#textures.set(id, { gl: texture, target: gl.TEXTURE_2D, width, height, levels: 1, depth: false, framebuffer: null });
+      return;
+    }
+    if (formatCode === TextureFormat.Rgba16Float) {
+      // An environment map: the host's pixels, every mip level as it is.
+      const image = this.#images.get(slot);
+      if (!image || image instanceof ImageBitmap) throw new Error(`VRM.js: command stream references image slot ${slot}, which holds no float image`);
+      this.#images.delete(slot);
+      gl.texStorage2D(gl.TEXTURE_2D, image.levels.length, gl.RGBA16F, width, height);
+      image.levels.forEach((level, mip) => {
+        gl.texSubImage2D(gl.TEXTURE_2D, mip, 0, 0, Math.max(1, width >> mip), Math.max(1, height >> mip), gl.RGBA, gl.HALF_FLOAT, level);
+      });
+      this.#textures.set(id, { gl: texture, target: gl.TEXTURE_2D, width, height, levels: image.levels.length, depth: false, framebuffer: null });
+      return;
+    }
     const mips = (flags & TextureFlags.GenerateMips) !== 0 && Math.max(width, height) > 1;
     const levels = mips ? Math.floor(Math.log2(Math.max(width, height))) + 1 : 1;
     gl.texStorage2D(gl.TEXTURE_2D, levels, this.#format(formatCode), width, height);
     if (slot !== 0) {
       const image = this.#images.get(slot);
-      if (!image) throw new Error(`VRM.js: command stream references unknown image slot ${slot}`);
+      if (!(image instanceof ImageBitmap)) throw new Error(`VRM.js: command stream references unknown image slot ${slot}`);
       this.#images.delete(slot);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image);
       image.close();
@@ -962,6 +1024,17 @@ export class WebGL2Backend implements GpuBackend {
     }
     if (mips) gl.generateMipmap(gl.TEXTURE_2D);
     this.#textures.set(id, { gl: texture, target: gl.TEXTURE_2D, width, height, levels, depth: false, framebuffer: null });
+  }
+
+  #colorTarget(texture: Texture): WebGLFramebuffer {
+    const gl = this.gl;
+    if (texture.depth) throw new Error('VRM.js: render target is not a colour texture');
+    if (!texture.framebuffer) {
+      texture.framebuffer = gl.createFramebuffer()!;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, texture.framebuffer);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture.gl, 0);
+    }
+    return texture.framebuffer;
   }
 
   #depthTarget(texture: Texture): WebGLFramebuffer {

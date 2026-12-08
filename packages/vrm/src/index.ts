@@ -11,7 +11,13 @@ export {
   type Environment,
   type WindTurbulence,
   type Shadow,
+  type Bounds,
+  type FrameOptions,
+  type ScreenPoint,
+  type PostProcessing,
 } from './engine.ts';
+export { VRMIK, VRMIKLimb, type IKLimbName } from './ik.ts';
+export { VRMIdle, type BlinkOptions, type BreathingOptions, type SwayOptions, type HeadLookOptions } from './idle.ts';
 export {
   VRM,
   VRMHumanoid,
@@ -21,6 +27,8 @@ export {
   VRMLookAt,
   VRMConstraints,
   type VRMView,
+  type VRMHit,
+  type VRMRegion,
   type Shader,
   type SpringSettings,
   type SpringPhysics,

@@ -12,15 +12,22 @@ npm install @vrmjs/vrm
 
 That is everything: one package with no dependencies. It is plain
 JavaScript modules with type declarations, and carries its WebAssembly
-files with it, found by `new URL('…', import.meta.url)`; Vite follows that
-with no configuration, in development and in builds.
+files with it, found by `new URL('…', import.meta.url)`; Vite, webpack 5
+and Next.js (Turbopack or webpack) follow that with no configuration, in
+development and in builds. esbuild bundles the code but leaves those
+addresses as they are, so copy the three `.wasm` files from
+`node_modules/@vrmjs/vrm/dist/` beside its output (and build with
+`--format=esm --splitting`, so that the decoders stay separate files loaded
+on demand).
+
+For React there is a small wrapper, `@vrmjs/react`: see [React](react.md).
 
 Without a bundler, an import map points the browser at the package, from
 your own server or a CDN:
 
 ```html
 <script type="importmap">
-  { "imports": { "@vrmjs/vrm": "https://cdn.jsdelivr.net/npm/@vrmjs/vrm@0.3.0/dist/index.js" } }
+  { "imports": { "@vrmjs/vrm": "https://cdn.jsdelivr.net/npm/@vrmjs/vrm@0.4.0/dist/index.js" } }
 </script>
 <script type="module">
   import { Engine, VRM } from '@vrmjs/vrm';

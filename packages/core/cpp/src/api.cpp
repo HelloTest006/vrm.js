@@ -95,6 +95,16 @@ uint32_t vrm_world_set_environment(vrm_world* world, const vrm_environment_desc*
   return desc && world->impl.setEnvironment(*desc) ? 1 : 0;
 }
 
+void vrm_world_set_environment_sh(vrm_world* world, const float* sh27) { world->impl.setEnvironmentSH(sh27); }
+
+uint32_t vrm_world_set_post(vrm_world* world, const vrm_post_desc* desc) {
+  return desc && world->impl.setPost(*desc) ? 1 : 0;
+}
+
+uint32_t vrm_world_set_backdrop(vrm_world* world, uint32_t texture, uint32_t fit) {
+  return world->impl.setBackdrop(texture, fit) ? 1 : 0;
+}
+
 void vrm_world_set_exposure(vrm_world* world, float exposure) {
   if (std::isfinite(exposure) && exposure >= 0) world->impl.setExposure(exposure);
 }
@@ -201,6 +211,18 @@ float* vrm_avatar_node_motion(vrm_world* world, uint32_t avatar, uint32_t count)
   return world->impl.nodeMotion(avatar, count);
 }
 
+const float* vrm_avatar_node_worlds(vrm_world* world, uint32_t avatar) {
+  return world->impl.nodeWorlds(avatar);
+}
+
+uint32_t vrm_avatar_bounds(vrm_world* world, uint32_t avatar, float* out6) {
+  return out6 && world->impl.bounds(avatar, out6) ? 1 : 0;
+}
+
+float* vrm_avatar_ik(vrm_world* world, uint32_t avatar) {
+  return world->impl.ik(avatar);
+}
+
 const float* vrm_avatar_final_pose(vrm_world* world, uint32_t avatar) {
   return world->impl.finalPose(avatar);
 }
@@ -220,6 +242,12 @@ uint32_t vrm_avatar_add_spring(vrm_world* world, uint32_t avatar, const vrm_spri
 float* vrm_avatar_spring_params(vrm_world* world, uint32_t avatar) { return world->impl.springParams(avatar); }
 
 void vrm_avatar_reset_springs(vrm_world* world, uint32_t avatar) { world->impl.resetSprings(avatar); }
+
+uint32_t vrm_avatar_link_springs(vrm_world* world, uint32_t avatar, uint32_t springA, uint32_t springB, float stiffness) {
+  return world->impl.linkSprings(avatar, springA, springB, stiffness) ? 1 : 0;
+}
+
+void vrm_avatar_clear_spring_links(vrm_world* world, uint32_t avatar) { world->impl.clearSpringLinks(avatar); }
 
 void vrm_avatar_set_springs_enabled(vrm_world* world, uint32_t avatar, uint32_t enabled) {
   world->impl.setSpringsEnabled(avatar, enabled != 0);

@@ -169,6 +169,8 @@ enum {
   VRM_TEXTURE_LIGHTMAP = 4,            // baked light (rgb), usually on the second UV set
   VRM_TEXTURE_METALLIC_ROUGHNESS = 1,  // glTF: roughness green, metallic blue
   VRM_TEXTURE_OCCLUSION = 2,           // glTF: red
+  VRM_TEXTURE_CLEARCOAT = 5,           // KHR_materials_clearcoat: clearcoat red, its roughness green (see textureChannels)
+  VRM_TEXTURE_SPECULAR = 8,            // KHR_materials_specular: colour rgb (sRGB), strength alpha (see textureChannels)
 };
 
 // Floats of free per-material data that custom shaders read as `user`.
@@ -216,7 +218,8 @@ typedef struct vrm_material_desc {
   float roughness;
   float occlusionStrength;  // scales the occlusion texture's effect on ambient light
   // VRM_SHADING_STANDARD, beyond metallic-roughness (as three.js
-  // MeshPhysicalMaterial; factors only, their textures are not read).
+  // MeshPhysicalMaterial). Their textures: VRM_TEXTURE_CLEARCOAT and
+  // VRM_TEXTURE_SPECULAR, with `textureChannels`.
   float ior;                 // KHR_materials_ior; 0 means the default, 1.5
   uint32_t specularEnabled;  // KHR_materials_specular; when 0: factor 1, white
   float specular;            // specularFactor
@@ -227,7 +230,16 @@ typedef struct vrm_material_desc {
   // set (TEXCOORD_1) instead of the first.
   uint32_t texCoords;
   float lightmapIntensity;   // VRM_SHADING_STANDARD: scales VRM_TEXTURE_LIGHTMAP
+  // VRM_SHADING_STANDARD: which channels of the clearcoat and specular
+  // textures hold something (VRM_CHANNEL_*); a file may give either half of
+  // each in a texture and the other as a factor only.
+  uint32_t textureChannels;
 } vrm_material_desc;
+
+#define VRM_CHANNEL_CLEARCOAT 1            // VRM_TEXTURE_CLEARCOAT's red
+#define VRM_CHANNEL_CLEARCOAT_ROUGHNESS 2  // ... and green
+#define VRM_CHANNEL_SPECULAR_COLOR 4       // VRM_TEXTURE_SPECULAR's rgb
+#define VRM_CHANNEL_SPECULAR 8             // ... and alpha
 
 // Image-based lighting: light arriving from all around, which standard
 // materials reflect (blurred by their roughness) and every lit material
@@ -457,7 +469,9 @@ VRM_API void vrm_world_set_camera(vrm_world* world, const float* params9);
 VRM_API void vrm_world_set_clear_color(vrm_world* world, float r, float g, float b, float a);
 
 // A texture from a host image registered under `imageSlot`, or, when the slot
-// is 0, from `width * height` RGBA8 pixels at `data` (copied).
+// is 0, from `width * height` RGBA8 pixels at `data` (copied). Half float
+// textures (RGBA16F, for an environment map) come from the host only, with
+// their whole mip chain (the HasMips flag), and are not for materials.
 VRM_API uint32_t vrm_world_add_texture(vrm_world* world, uint32_t imageSlot, const void* data, uint32_t width,
                                        uint32_t height, uint32_t format, uint32_t flags);
 VRM_API uint32_t vrm_world_add_sampler(vrm_world* world, uint32_t magFilter, uint32_t minFilter,
@@ -504,6 +518,39 @@ VRM_API void vrm_world_set_fog(vrm_world* world, uint32_t mode, const float* col
 VRM_API void vrm_world_set_tone_mapping(vrm_world* world, uint32_t mode);
 // Returns 0 on invalid input.
 VRM_API uint32_t vrm_world_set_environment(vrm_world* world, const vrm_environment_desc* desc);
+// Post-processing: effects over the finished picture. While enabled, the
+// scene is drawn into a texture first, and passes over it produce what the
+// canvas shows. Everything at its neutral value costs one extra pass.
+typedef struct vrm_post_desc {
+  uint32_t enabled;
+  float bloomStrength;   // 0: no bloom (and none of its passes)
+  float bloomThreshold;  // how bright (0-1, as displayed) a pixel must be to glow
+  float bloomRadius;     // 0-1: how far the glow spreads
+  float vignette;        // 0-1: how much the corners darken
+  float vignetteRadius;  // 0-1: where the darkening starts (1: the corners)
+  float brightness;      // 1: unchanged
+  float contrast;        // 1: unchanged
+  float saturation;      // 1: unchanged, 0: grey
+  float tint[3];         // multiplied in; 1, 1, 1: unchanged
+  float grain;           // 0: none
+} vrm_post_desc;
+// Returns 0 on invalid input.
+VRM_API uint32_t vrm_world_set_post(vrm_world* world, const vrm_post_desc* desc);
+// Diffuse light for the environment's map, in place of its blurriest mip
+// level: nine RGB coefficients (27 floats), the light a matte white surface
+// facing n = (x, y, z) reflects being c0 + c1 y + c2 z + c3 x + c4 xy + c5 yz
+// + c6 (3z^2 - 1) + c7 xz + c8 (x^2 - y^2), in the map's own space. For maps
+// whose mip chain was blurred by roughness on the host (VRM_TEXTURE_HAS_MIPS).
+// NULL goes back to the mip level.
+VRM_API void vrm_world_set_environment_sh(vrm_world* world, const float* sh27);
+// A flat image drawn behind everything, in place of the environment's
+// backdrop (which keeps lighting the scene): shown as it is, untouched by
+// exposure and tone mapping. `texture`: an sRGB texture no material uses,
+// set before the next frame is rendered; 0 takes the image away.
+#define VRM_BACKDROP_COVER 0    // fills the view, cropping what overflows
+#define VRM_BACKDROP_CONTAIN 1  // all of the image; the clear colour around it
+#define VRM_BACKDROP_FILL 2     // stretched to the view
+VRM_API uint32_t vrm_world_set_backdrop(vrm_world* world, uint32_t texture, uint32_t fit);
 // Configures the light's shadow map. Returns 0 on invalid input.
 VRM_API uint32_t vrm_world_set_shadow(vrm_world* world, const vrm_shadow_desc* desc);
 // The light's view-projection of the last frame (16 floats, column-major,
@@ -601,6 +648,33 @@ VRM_API float* vrm_avatar_motion_overlay(vrm_world* world, uint32_t avatar);
 // is zeroed when the count changes; 0 frees it. Valid until called again.
 #define VRM_NODE_MOTION_FLOATS 10
 VRM_API float* vrm_avatar_node_motion(vrm_world* world, uint32_t avatar, uint32_t count);
+
+// Where the avatar's nodes are in the world as of the last frame: 16 floats
+// (a column-major matrix) per node. Read only; valid until the avatar or
+// the world's memory changes.
+VRM_API const float* vrm_avatar_node_worlds(vrm_world* world, uint32_t avatar);
+// A world-space box around the avatar's meshes in the pose of the last
+// frame: min xyz, max xyz. Made of a sphere per joint, so it is a little
+// generous. Returns 0 (and leaves `out6` alone) when the avatar draws nothing.
+VRM_API uint32_t vrm_avatar_bounds(vrm_world* world, uint32_t avatar, float* out6);
+
+// Inverse kinematics for the four limbs of a humanoid (left hand, right
+// hand, left foot, right foot, in that order): the end of the limb is
+// brought to a point by turning the two bones above it, on top of whatever
+// pose the frame arrived at. VRM_IK_FLOATS per limb:
+//   0-2   where the hand or foot should be, in world space
+//   3     weight, 0 (off) to 1
+//   4-6   a point the elbow or knee leans towards, in world space
+//   7     its weight
+//   8-11  the world rotation of the hand or foot (xyzw)
+//   12    its weight; at 0 the hand or foot keeps the direction it had
+//   13    feet: the height of a floor, in world space
+//   14    feet: its weight; a foot below the floor is lifted onto it
+// Applied each frame after the pose, the gaze and node motion, before
+// constraints and springs. Zeroed (off) at first; null without a humanoid.
+#define VRM_IK_LIMBS 4
+#define VRM_IK_FLOATS 16
+VRM_API float* vrm_avatar_ik(vrm_world* world, uint32_t avatar);
 // What the last frame applied, after animations and the motion overlay: the
 // pose (VRM_POSE_FLOATS, as vrm_avatar_pose) and the expression values (one
 // per expression, before binary snapping and overrides). Read only.
@@ -627,6 +701,13 @@ VRM_API void vrm_world_set_spring_wind(vrm_world* world, float x, float y, float
 // its size (0, the default, is a steady force), `frequency` times a second,
 // in cells of 1 / `scale` metres.
 VRM_API void vrm_world_set_spring_turbulence(vrm_world* world, float strength, float frequency, float scale);
+// Cloth: ties two of the avatar's springs (handles from vrm_avatar_add_spring)
+// together side by side, joint by joint down their length: the tied joints'
+// tails are kept from moving further apart than they are at rest, so the
+// chains of a skirt or a coat move as one sheet instead of spreading apart.
+// `stiffness` 0-1. Returns 0 on invalid input.
+VRM_API uint32_t vrm_avatar_link_springs(vrm_world* world, uint32_t avatar, uint32_t springA, uint32_t springB, float stiffness);
+VRM_API void vrm_avatar_clear_spring_links(vrm_world* world, uint32_t avatar);
 // VRM_SPRING_* bits for the avatar's springs.
 VRM_API void vrm_avatar_set_spring_flags(vrm_world* world, uint32_t avatar, uint32_t flags);
 // When > 0, frames longer than `maxStep` seconds are simulated in equal

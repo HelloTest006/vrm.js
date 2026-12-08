@@ -143,6 +143,11 @@ class World {
   void setToneMapping(uint32_t mode) { toneMapping_ = mode <= VRM_TONE_MAPPING_NEUTRAL ? mode : 0; }
   uint32_t lastCulledCells() const { return culledCells_; }
   bool setEnvironment(const vrm_environment_desc& desc);
+  bool setBackdrop(uint32_t texture, uint32_t fit);
+  bool linkSprings(uint32_t avatar, uint32_t a, uint32_t b, float stiffness);
+  void clearSpringLinks(uint32_t avatar);
+  void setEnvironmentSH(const float* sh27);
+  bool setPost(const vrm_post_desc& desc);
   bool attachAvatar(uint32_t handle, uint32_t parent, uint32_t node, const float* matrix16);
   void detachAvatar(uint32_t handle);
   void setSpringTurbulence(float strength, float frequency, float scale) {
@@ -175,6 +180,9 @@ class World {
   float* expressionWeights(uint32_t avatar);
   float* motionOverlay(uint32_t avatar);
   float* nodeMotion(uint32_t avatar, uint32_t count);
+  const float* nodeWorlds(uint32_t avatar);
+  bool bounds(uint32_t avatar, float* out6);
+  float* ik(uint32_t avatar);
   const float* finalPose(uint32_t avatar);
   const float* finalExpressions(uint32_t avatar);
 
@@ -299,6 +307,17 @@ class World {
   struct Shader {
     uint32_t gpuId = 0;
   };
+  struct Box {
+    float lo[3] = {INFINITY, INFINITY, INFINITY};
+    float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+    bool empty() const { return !(lo[0] <= hi[0]); }
+    void add(const float* p, float reach) {
+      for (int k = 0; k < 3; ++k) lo[k] = std::min(lo[k], p[k] - reach), hi[k] = std::max(hi[k], p[k] + reach);
+    }
+    void add(const Box& b) {
+      for (int k = 0; k < 3; ++k) lo[k] = std::min(lo[k], b.lo[k]), hi[k] = std::max(hi[k], b.hi[k]);
+    }
+  };
   struct Skin {
     std::vector<uint32_t> jointNodes;
     std::vector<math::Mat4> inverseBind;
@@ -306,6 +325,9 @@ class World {
     // Per joint: how far its vertices reach from it in bind space (-1 when
     // it moves none). Bounds the skinned mesh for fitting the shadow map.
     std::vector<float> jointRadius;
+    // The same, as a box around those vertices in the joint's bind space
+    // (empty when it moves none): tight bounds for framing a camera.
+    std::vector<Box> jointBox;
   };
   struct TargetRange {
     uint32_t entryStart;
@@ -332,6 +354,8 @@ class World {
     // (-1: moves none), or for unskinned meshes the reach from the origin.
     std::vector<float> jointRadius;
     float radius = 0;
+    std::vector<Box> jointBox;  // as jointRadius, a box per joint
+    Box box;  // unskinned meshes
     std::vector<ExtraVertex> extras;  // per vertex, or empty
     // Static, unskinned meshes: the index list is ordered into cells.
     std::vector<MeshCell> cells;
@@ -366,6 +390,7 @@ class World {
     float posed[VRM_POSE_FLOATS];  // scratch: the pose with animations applied
     float final[VRM_POSE_FLOATS];  // the pose the last frame applied (see vrm_avatar_final_pose)
     float restHipsY = 0;
+    float ankleHeight[2] = {0, 0};  // of the left and right foot above the avatar's origin, at rest
     bool enabled = true;
   };
   struct Action {
@@ -413,6 +438,9 @@ class World {
     std::vector<float> motion;            // the motion overlay (see vrm_avatar_motion_overlay); empty until asked for
     std::vector<float> nodeMotion;        // per-node overlay (see vrm_avatar_node_motion)
     std::vector<float> nodeMotionSaved;   // scratch: the rotations it stands in for, put back after the frame
+    std::vector<float> ik;                // limb goals (see vrm_avatar_ik); empty until asked for
+    float ikSaved[VRM_IK_LIMBS][3][4];    // scratch: the rotations IK replaced, put back after the frame
+    bool ikApplied[VRM_IK_LIMBS] = {};
     std::vector<float> expressionInput;   // scratch: weights after animations and look-at
     std::vector<float> expressionAccum;   // scratch: animation mixing
     std::vector<float> expressionAccumWeight;
@@ -533,6 +561,8 @@ class World {
   void overlayExpressions(Avatar& avatar);
   void applyNodeMotion(Avatar& avatar);
   void restoreNodeMotion(Avatar& avatar);
+  void applyIk(Avatar& avatar);
+  void restoreIk(Avatar& avatar);
   void updateTransforms(Avatar& avatar);
   void updateSprings(Avatar& avatar, float dt, uint32_t frames = 1);
   void runSprings(Avatar& avatar, float dt);
@@ -697,12 +727,14 @@ class World {
     float envGround[4];
     float envParams[4];   // intensity, the map's last mip level, rotation (turns), mode: 0 off, 1 gradient, 2 map
     float background[4];  // brightness, blur, has map, aspect ratio
+    float backdrop[4];    // 1 with a backdrop image, fit (VRM_BACKDROP_*), its aspect ratio
     float fog[4];         // sRGB colour, density
     float fogParams[4];   // near, far, mode (VRM_FOG_*), 0
     float lightPositions[VRM_MAX_LIGHTS][4];   // towards the light, 0 | position, 1 (point) or 2 (spot)
     float lightColors[VRM_MAX_LIGHTS][4];      // rgb; w: cutoff distance
     float lightParams[VRM_MAX_LIGHTS][4];      // decay, cos(outer cone), cos(inner cone)
     float lightDirections[VRM_MAX_LIGHTS][4];  // spot lights: unit vector from where they shine towards them
+    float envSH[9][4];    // diffuse light of a prefiltered environment map
   };
   alignas(16) FrameUniform frameUniformData_ = {};
   alignas(16) uint32_t params_[4] = {};
@@ -730,6 +762,26 @@ class World {
   vrm_environment_desc environment_ = {};
   uint32_t whiteTexture2D_ = 0;  // stands in for the environment map
   uint32_t envSampler_ = 0;
+  // Post-processing: the scene's own target, the bloom's levels (each half
+  // the one above) and the passes between them. Made when first enabled.
+  vrm_post_desc post_ = {};
+  uint32_t postShader_ = 0, postLayout_ = 0, postPipelines_[4] = {}, postUniform_ = 0, postSampler_ = 0;
+  uint32_t postScene_ = 0, postWidth_ = 0, postHeight_ = 0, postCompositeGroup_ = 0;
+  struct PostLevel {
+    uint32_t texture = 0, width = 0, height = 0;
+    uint32_t downGroup = 0;  // reads the level above (the scene for the first)
+    uint32_t upGroup = 0;    // reads the level below
+  };
+  std::vector<PostLevel> postLevels_;
+  alignas(16) float postUniformData_[16] = {};
+  void ensurePostTargets(uint32_t width, uint32_t height);
+  void releasePostTargets();
+  void renderPost();
+  float envSH_[9][3] = {};
+  bool hasEnvSH_ = false;
+  // An image as the backdrop: bound like the shadow group, the image in the
+  // environment map's place.
+  uint32_t backdropTexture_ = 0, backdropFit_ = 0, backdropBindGroup_ = 0, backdropSampler_ = 0;
   void bindShadowGroup();
   // Avatar slots in update order: attached avatars after what they hang on.
   std::vector<uint32_t> frameOrder_;

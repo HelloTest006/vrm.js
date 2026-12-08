@@ -24,7 +24,7 @@ using namespace protocol;
 
 namespace {
 
-constexpr uint32_t kFrameUniformBytes = 1456;
+constexpr uint32_t kFrameUniformBytes = 1616;
 constexpr float kNoUv1 = 1e30f;            // ExtraVertex: no second UV set
 constexpr uint32_t kExtraStubBytes = 64;   // the extras buffer while nothing uses it
 constexpr uint32_t kCellTriangles = 2048;  // most triangles in a mesh cell
@@ -322,6 +322,9 @@ void World::createSharedResources() {
   envSampler_ = newId();
   setup_.emit(Op::CreateSampler, envSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Linear,
               AddressMode::Repeat, AddressMode::ClampToEdge, CompareFunction::None);
+  backdropSampler_ = newId();
+  setup_.emit(Op::CreateSampler, backdropSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Nearest,
+              AddressMode::ClampToEdge, AddressMode::ClampToEdge, CompareFunction::None);
   ensureShadowMap();
 
   if (compute_) createComputePipelines();
@@ -603,7 +606,10 @@ void World::setClearColor(float r, float g, float b, float a) {
 uint32_t World::addTexture(uint32_t imageSlot, const void* data, uint32_t width, uint32_t height, uint32_t format,
                            uint32_t flags) {
   if (width == 0 || height == 0) return 0;
-  if (format != TextureFormat::Rgba8Unorm && format != TextureFormat::Rgba8UnormSrgb) return 0;
+  const bool floats = format == TextureFormat::Rgba16Float;
+  if (format != TextureFormat::Rgba8Unorm && format != TextureFormat::Rgba8UnormSrgb && !floats) return 0;
+  // Half floats: the host's own image, with its mip chain.
+  if (floats && (imageSlot == 0 || !(flags & TextureFlags::HasMips))) return 0;
   uint32_t dataPtr = 0;
   if (imageSlot == 0) {
     if (!data) return 0;
@@ -622,7 +628,8 @@ uint32_t World::addTexture(uint32_t imageSlot, const void* data, uint32_t width,
   texture.width = width, texture.height = height, texture.format = format;
   // As the backend: a full chain when asked for and larger than one texel.
   const uint32_t largest = std::max(width, height);
-  texture.mips = (flags & TextureFlags::GenerateMips) && largest > 1 ? 32 - __builtin_clz(largest) : 1;
+  texture.mips = (flags & (TextureFlags::GenerateMips | TextureFlags::HasMips)) && largest > 1 ? 32 - __builtin_clz(largest) : 1;
+  texture.standalone = floats;  // never packed into a material array
   uint32_t handle;
   if (!freeTextures_.empty()) {
     handle = freeTextures_.back();
@@ -632,15 +639,16 @@ uint32_t World::addTexture(uint32_t imageSlot, const void* data, uint32_t width,
     textures_.push_back(texture);
     handle = static_cast<uint32_t>(textures_.size());
   }
-  pendingTextures_.push_back(handle);
+  if (!floats) pendingTextures_.push_back(handle);
   return handle;
 }
 
 void World::removeTexture(uint32_t handle) {
   if (handle == 0 || handle > textures_.size() || !textures_[handle - 1].alive) return;
   Texture& t = textures_[handle - 1];
-  if (handle == environment_.texture) {
-    environment_.texture = 0;
+  if (handle == environment_.texture || handle == backdropTexture_) {
+    if (handle == environment_.texture) environment_.texture = 0;
+    if (handle == backdropTexture_) backdropTexture_ = 0;
     bindShadowGroup();
   }
   if (t.array == 0) {
@@ -873,6 +881,7 @@ uint32_t World::addMaterial(const vrm_material_desc& desc) {
     gpu.uv[i * 2 + 1][0] = uv[i][3], gpu.uv[i * 2 + 1][1] = uv[i][4], gpu.uv[i * 2 + 1][2] = uv[i][5];
   }
   if (desc.doubleSided) gpu.flags[3] |= kFlagDoubleSided;
+  if (desc.shading == VRM_SHADING_STANDARD) gpu.flags[3] |= (desc.textureChannels & 15u) << 9;
   gpu.flags[3] |= (desc.texCoords & ((1u << VRM_TEXTURE_SLOTS) - 1)) << kTexCoordShift;
 
   const bool blend = desc.alphaMode == VRM_ALPHA_BLEND;
@@ -1040,6 +1049,163 @@ bool World::setEnvironment(const vrm_environment_desc& desc) {
   return true;
 }
 
+bool World::setPost(const vrm_post_desc& desc) {
+  for (float v : {desc.bloomStrength, desc.bloomThreshold, desc.bloomRadius, desc.vignette, desc.vignetteRadius,
+                  desc.brightness, desc.contrast, desc.saturation, desc.tint[0], desc.tint[1], desc.tint[2], desc.grain}) {
+    if (!std::isfinite(v)) return false;
+  }
+  if (desc.bloomStrength < 0 || desc.brightness < 0 || desc.saturation < 0 || desc.grain < 0) return false;
+  post_ = desc;
+  post_.enabled = desc.enabled ? 1 : 0;
+  post_.bloomRadius = std::clamp(desc.bloomRadius, 0.0f, 1.0f);
+  post_.vignette = std::clamp(desc.vignette, 0.0f, 1.0f);
+  return true;
+}
+
+namespace {
+constexpr uint32_t kPostUniformBytes = 64;
+constexpr uint32_t kPostLevels = 6;
+enum PostPass : uint32_t { kPostBright = 0, kPostDown = 1, kPostUp = 2, kPostComposite = 3 };
+}  // namespace
+
+void World::releasePostTargets() {
+  if (!postScene_) return;
+  for (const PostLevel& level : postLevels_) {
+    if (level.downGroup) out().emit(Op::Destroy, ResourceKind::BindGroup, level.downGroup);
+    if (level.upGroup) out().emit(Op::Destroy, ResourceKind::BindGroup, level.upGroup);
+    out().emit(Op::Destroy, ResourceKind::Texture, level.texture);
+  }
+  postLevels_.clear();
+  out().emit(Op::Destroy, ResourceKind::BindGroup, postCompositeGroup_);
+  out().emit(Op::Destroy, ResourceKind::Texture, postScene_);
+  postScene_ = postCompositeGroup_ = 0;
+  postWidth_ = postHeight_ = 0;
+}
+
+// The targets post-processing draws into, at the size of the frame; none
+// while it is off.
+void World::ensurePostTargets(uint32_t width, uint32_t height) {
+  if (!post_.enabled || width == 0 || height == 0) {
+    releasePostTargets();
+    return;
+  }
+  const bool bloom = post_.bloomStrength > 0;
+  if (postScene_ && postWidth_ == width && postHeight_ == height && bloom == !postLevels_.empty()) return;
+  releasePostTargets();
+
+  if (!postShader_) {
+    postShader_ = newId();
+    out().emit(Op::CreateShader, postShader_, CommandStream::ptr(shaders::post_wgsl), sizeof shaders::post_wgsl - 1);
+    postLayout_ = newId();
+    out().emit(Op::CreateBindGroupLayout, postLayout_, 4,
+               0, ShaderStage::Fragment, BindingType::UniformBuffer,
+               1, ShaderStage::Fragment, BindingType::Texture2D,
+               2, ShaderStage::Fragment, BindingType::FilteringSampler,
+               3, ShaderStage::Fragment, BindingType::Texture2D);
+    const uint32_t pipelineLayout = newId();
+    out().emit(Op::CreatePipelineLayout, pipelineLayout, 1, postLayout_);
+    for (uint32_t pass = 0; pass < 4; ++pass) {
+      postPipelines_[pass] = newId();
+      // The pass doubling the bloom is laid over the level it draws into.
+      const uint32_t flags = PipelineFlags::Plain | (pass == kPostUp ? PipelineFlags::AlphaBlend : 0u);
+      out().emit(Op::CreatePipeline, postPipelines_[pass], postShader_, pipelineLayout, Topology::TriangleList,
+                 CullMode::None, flags, pass + 1, 0u, 0u, 0u);
+    }
+    postUniform_ = newId();
+    out().emit(Op::CreateBuffer, postUniform_, BufferUsage::Uniform, kPostUniformBytes, 0);
+    postSampler_ = newId();
+    out().emit(Op::CreateSampler, postSampler_, FilterMode::Linear, FilterMode::Linear, FilterMode::Nearest,
+               AddressMode::ClampToEdge, AddressMode::ClampToEdge, CompareFunction::None);
+  }
+
+  postWidth_ = width, postHeight_ = height;
+  postScene_ = newId();
+  out().emit(Op::CreateTexture, postScene_, 0, 0, width, height, TextureFormat::Surface, 0);
+  const auto group = [&](uint32_t source, uint32_t glow) {
+    const uint32_t id = newId();
+    out().emit(Op::CreateBindGroup, id, postLayout_, 4,
+               0, BindingKind::Buffer, postUniform_, 0, kPostUniformBytes,
+               1, BindingKind::Texture, source, 0, 0,
+               2, BindingKind::Sampler, postSampler_, 0, 0,
+               3, BindingKind::Texture, glow, 0, 0);
+    return id;
+  };
+  if (bloom) {
+    uint32_t w = width, h = height;
+    while (postLevels_.size() < kPostLevels) {
+      w = std::max(w / 2, 1u), h = std::max(h / 2, 1u);
+      if (!postLevels_.empty() && std::min(w, h) < 4) break;
+      PostLevel level;
+      level.texture = newId();
+      level.width = w, level.height = h;
+      out().emit(Op::CreateTexture, level.texture, 0, 0, w, h, TextureFormat::Surface, 0);
+      postLevels_.push_back(level);
+    }
+    for (size_t i = 0; i < postLevels_.size(); ++i) {
+      postLevels_[i].downGroup = group(i == 0 ? postScene_ : postLevels_[i - 1].texture, whiteTexture2D_);
+      if (i + 1 < postLevels_.size()) postLevels_[i].upGroup = group(postLevels_[i + 1].texture, whiteTexture2D_);
+    }
+  }
+  postCompositeGroup_ = group(postScene_, bloom ? postLevels_[0].texture : whiteTexture2D_);
+}
+
+// The passes after the scene: the bloom down and up its levels, then the
+// picture onto the canvas.
+void World::renderPost() {
+  float* u = postUniformData_;
+  const bool bloom = !postLevels_.empty();
+  u[0] = bloom ? post_.bloomStrength : 0.0f, u[1] = post_.bloomThreshold, u[2] = post_.bloomRadius, u[3] = 0;
+  u[4] = post_.vignette, u[5] = post_.vignetteRadius, u[6] = u[7] = 0;
+  u[8] = post_.brightness, u[9] = post_.contrast, u[10] = post_.saturation, u[11] = post_.grain;
+  u[12] = post_.tint[0], u[13] = post_.tint[1], u[14] = post_.tint[2];
+  u[15] = static_cast<float>(std::fmod(time_, 64.0));
+  cmds_.emit(Op::WriteBuffer, postUniform_, 0, CommandStream::ptr(postUniformData_), kPostUniformBytes);
+  const auto pass = [&](uint32_t target, uint32_t flags, uint32_t pipeline, uint32_t group) {
+    cmds_.emit(Op::BeginPass, target, flags, CommandStream::f32(0.0f), CommandStream::f32(0.0f), CommandStream::f32(0.0f),
+               CommandStream::f32(0.0f), CommandStream::f32(1.0f));
+    cmds_.emit(Op::SetPipeline, postPipelines_[pipeline]);
+    cmds_.emit(Op::SetBindGroup, 0, group);
+    cmds_.emit(Op::Draw, 3u, 1u, 0u, 0u);
+    cmds_.emit(Op::EndPass);
+    ++drawCalls_;
+  };
+  for (size_t i = 0; i < postLevels_.size(); ++i) {
+    pass(postLevels_[i].texture, PassFlags::Plain | PassFlags::ClearColor, i == 0 ? kPostBright : kPostDown, postLevels_[i].downGroup);
+  }
+  for (size_t i = postLevels_.size(); i-- > 1;) {
+    pass(postLevels_[i - 1].texture, PassFlags::Plain, kPostUp, postLevels_[i - 1].upGroup);
+  }
+  pass(Target::Surface, PassFlags::Plain | PassFlags::ClearColor, kPostComposite, postCompositeGroup_);
+}
+
+void World::setEnvironmentSH(const float* sh27) {
+  hasEnvSH_ = false;
+  if (!sh27) return;
+  for (int i = 0; i < 27; ++i) {
+    if (!std::isfinite(sh27[i])) return;
+  }
+  std::memcpy(envSH_, sh27, sizeof envSH_);
+  hasEnvSH_ = true;
+}
+
+bool World::setBackdrop(uint32_t texture, uint32_t fit) {
+  if (fit > VRM_BACKDROP_FILL) return false;
+  if (texture != backdropTexture_) {
+    if (texture) {
+      if (texture > textures_.size()) return false;
+      Texture& t = textures_[texture - 1];
+      if (!t.alive || t.gpuId == 0) return false;
+      const auto pending = std::find(pendingTextures_.begin(), pendingTextures_.end(), texture);
+      if (pending != pendingTextures_.end()) pendingTextures_.erase(pending);
+      t.standalone = true;
+    }
+    backdropTexture_ = texture;
+    bindShadowGroup();
+  }
+  backdropFit_ = fit;
+  return true;
+}
+
 void World::setFog(uint32_t mode, const float* color, float near, float far, float density) {
   for (float v : {color[0], color[1], color[2], near, far, density}) {
     if (!std::isfinite(v)) return;
@@ -1127,6 +1293,16 @@ void World::bindShadowGroup() {
              1, BindingKind::Sampler, shadowSampler_, 0, 0,
              2, BindingKind::Texture, map, 0, 0,
              3, BindingKind::Sampler, envSampler_, 0, 0);
+  if (backdropBindGroup_) out().emit(Op::Destroy, ResourceKind::BindGroup, backdropBindGroup_);
+  backdropBindGroup_ = 0;
+  if (backdropTexture_) {
+    backdropBindGroup_ = newId();
+    out().emit(Op::CreateBindGroup, backdropBindGroup_, shadowLayout_, 4,
+               0, BindingKind::Texture, shadowTexture_, 0, 0,
+               1, BindingKind::Sampler, shadowSampler_, 0, 0,
+               2, BindingKind::Texture, textures_[backdropTexture_ - 1].gpuId, 0, 0,
+               3, BindingKind::Sampler, backdropSampler_, 0, 0);
+  }
 }
 
 namespace {
@@ -1381,6 +1557,7 @@ uint32_t World::addSkin(uint32_t handle, uint32_t jointCount, const uint32_t* jo
   }
   skin.inverseBind.resize(jointCount, math::Mat4::identity());
   skin.jointRadius.assign(jointCount, -1.0f);
+  skin.jointBox.assign(jointCount, Box{});
   a->lodRadius = -1;
   if (inverseBind) std::memcpy(skin.inverseBind.data(), inverseBind, size_t(jointCount) * sizeof(math::Mat4));
   if (!allocate(paletteSlots_, {&paletteBuffer_, &jointWorldBuffer_, &inverseBindBuffer_}, jointCount, skin.palette)) return 0;
@@ -1530,6 +1707,8 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
     if (!indices) return fail();
 
     mesh.jointRadius.assign(skin ? jointLimit : 0, -1.0f);
+    mesh.jointBox.assign(skin ? jointLimit : 0, Box{});
+    mesh.box = Box{};
     for (uint32_t v = 0; v < n; ++v) {
       SourceVertex& out = source[v];
       std::memcpy(out.position, desc.positions + v * 3, sizeof out.position);
@@ -1583,8 +1762,11 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
           const math::Vec3 local = math::transformPoint(skin->inverseBind[joints[k]], math::load3(out.position));
           float& r = mesh.jointRadius[joints[k]];
           r = std::max(r, math::length(local) + reach);
+          const float p[3] = {local.x, local.y, local.z};
+          mesh.jointBox[joints[k]].add(p, reach);
         }
       } else {
+        mesh.box.add(out.position, reach);
         mesh.radius = std::max(mesh.radius, math::length(math::load3(out.position)) + reach);
       }
     }
@@ -1706,7 +1888,10 @@ uint32_t World::addPrimitive(uint32_t handle, const vrm_primitive_desc& desc) {
 
   a->lodRadius = -1;  // bounds change
   if (skin) {
-    for (uint32_t j = 0; j < jointLimit; ++j) skin->jointRadius[j] = std::max(skin->jointRadius[j], mesh.jointRadius[j]);
+    for (uint32_t j = 0; j < jointLimit; ++j) {
+      skin->jointRadius[j] = std::max(skin->jointRadius[j], mesh.jointRadius[j]);
+      if (j < mesh.jointBox.size()) skin->jointBox[j].add(mesh.jointBox[j]);
+    }
   }
 
   if (targetCount > 0) {
@@ -1818,6 +2003,8 @@ bool World::setHumanoid(uint32_t handle, const int32_t* boneNodes) {
   hipsPosition[2] = rest[hips].m[14];
   hipsPosition[3] = 0.0f;
   h->restHipsY = hipsPosition[1];
+  if (boneNodes[11] >= 0) h->ankleHeight[0] = rest[boneNodes[11]].m[13];
+  if (boneNodes[15] >= 0) h->ankleHeight[1] = rest[boneNodes[15]].m[13];
   std::memcpy(h->final, h->pose, sizeof h->final);
   a->humanoid = std::move(h);
   return true;
@@ -1936,6 +2123,47 @@ float* World::nodeMotion(uint32_t handle, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) a->nodeMotion[i * VRM_NODE_MOTION_FLOATS] = -1.0f;  // no node
   }
   return count ? a->nodeMotion.data() : nullptr;
+}
+
+const float* World::nodeWorlds(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  return a && !a->worldMatrices.empty() ? a->worldMatrices[0].m : nullptr;
+}
+
+bool World::bounds(uint32_t handle, float* out6) {
+  Avatar* a = avatar(handle);
+  if (!a) return false;
+  float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+  // The corners of each joint's box, where the pose puts them: a skinned
+  // vertex is a blend of points inside the boxes of the joints moving it.
+  const auto add = [&](const math::Mat4& world, const Box& box) {
+    if (box.empty()) return;
+    for (int corner = 0; corner < 8; ++corner) {
+      const math::Vec3 p = math::transformPoint(world, {corner & 1 ? box.hi[0] : box.lo[0], corner & 2 ? box.hi[1] : box.lo[1],
+                                                        corner & 4 ? box.hi[2] : box.lo[2]});
+      const float w[3] = {p.x, p.y, p.z};
+      for (int k = 0; k < 3; ++k) lo[k] = std::min(lo[k], w[k]), hi[k] = std::max(hi[k], w[k]);
+    }
+  };
+  for (const Skin& skin : a->skins) {
+    for (size_t j = 0; j < skin.jointNodes.size(); ++j) add(a->worldMatrices[skin.jointNodes[j]], skin.jointBox[j]);
+  }
+  for (const Primitive& prim : a->primitives) {
+    if (!prim.skin) add(a->worldMatrices[prim.node], meshOf(prim).box);
+  }
+  if (!(lo[0] <= hi[0]) || !std::isfinite(lo[0] + lo[1] + lo[2] + hi[0] + hi[1] + hi[2])) return false;
+  for (int k = 0; k < 3; ++k) out6[k] = lo[k], out6[3 + k] = hi[k];
+  return true;
+}
+
+float* World::ik(uint32_t handle) {
+  Avatar* a = avatar(handle);
+  if (!a || !a->humanoid) return nullptr;
+  if (a->ik.empty()) {
+    a->ik.assign(size_t(VRM_IK_LIMBS) * VRM_IK_FLOATS, 0.0f);
+    for (int limb = 0; limb < VRM_IK_LIMBS; ++limb) a->ik[limb * VRM_IK_FLOATS + 11] = 1.0f;  // identity rotation
+  }
+  return a->ik.data();
 }
 
 const float* World::finalPose(uint32_t handle) {
@@ -2097,6 +2325,16 @@ uint32_t World::addSpring(uint32_t handle, const vrm_spring_desc& desc) {
   std::memcpy(params.data(), desc.jointParams, params.size() * sizeof(SpringParams));
   return a->springs->addSpring(desc.jointCount, desc.jointNodes, params.data(), desc.colliderCount, desc.colliders,
                                desc.center, a->parents.data(), a->trs.data(), desc.tailLength);
+}
+
+bool World::linkSprings(uint32_t handle, uint32_t a, uint32_t b, float stiffness) {
+  Avatar* avatar_ = avatar(handle);
+  return avatar_ && avatar_->springs && avatar_->springs->linkSprings(a, b, stiffness);
+}
+
+void World::clearSpringLinks(uint32_t handle) {
+  Avatar* avatar_ = avatar(handle);
+  if (avatar_ && avatar_->springs) avatar_->springs->clearLinks();
 }
 
 float* World::springParams(uint32_t handle) {
@@ -2589,6 +2827,128 @@ VRMJS_STAGE void World::restoreNodeMotion(Avatar& a) {
   }
 }
 
+// Two-bone inverse kinematics (see vrm_avatar_ik). The limb is solved in
+// world space, in the plane it is already bent in: the upper bone and the
+// middle one turn about the limb's own bend axis until the end is as far
+// from the root as the target is, then the whole limb swings onto it.
+VRMJS_STAGE void World::applyIk(Avatar& a) {
+  using namespace math;
+  // Upper, middle and end bone of each limb (indices into the humanoid).
+  static const int kChains[VRM_IK_LIMBS][3] = {{18, 19, 20}, {22, 23, 24}, {9, 10, 11}, {13, 14, 15}};
+  const Humanoid& h = *a.humanoid;
+  // A node's world matrix from the transforms as they stand now (the frame's are not made yet).
+  auto worldOf = [&](int32_t node, Mat4& out) {
+    int32_t chain[96];
+    int count = 0;
+    for (int32_t n = node; n >= 0; n = a.parents[n]) {
+      if (count == 96) return false;
+      chain[count++] = n;
+    }
+    out = a.transform;
+    for (int i = count - 1; i >= 0; --i) {
+      const float* t = &a.trs[size_t(chain[i]) * 10];
+      out = mul(out, compose(t, t + 3, t + 7));
+    }
+    return true;
+  };
+  auto unit = [](float v) { return std::min(std::max(v, 0.0f), 1.0f); };
+  auto angle = [](float c) { return std::acos(std::min(std::max(c, -1.0f), 1.0f)); };
+  const float scaleY = std::sqrt(a.transform.m[4] * a.transform.m[4] + a.transform.m[5] * a.transform.m[5] +
+                                 a.transform.m[6] * a.transform.m[6]);
+  for (int limb = 0; limb < VRM_IK_LIMBS; ++limb) {
+    a.ikApplied[limb] = false;
+    const float* g = &a.ik[size_t(limb) * VRM_IK_FLOATS];
+    const bool foot = limb >= 2;
+    const float weight = unit(g[3]), turnWeight = unit(g[12]), floorWeight = foot ? unit(g[14]) : 0;
+    if (!(weight > 0) && !(turnWeight > 0) && !(floorWeight > 0)) continue;
+    const int32_t n0 = h.boneNodes[kChains[limb][0]], n1 = h.boneNodes[kChains[limb][1]];
+    const int32_t n2 = h.boneNodes[kChains[limb][2]];
+    if (n0 < 0 || n1 < 0 || n2 < 0) continue;
+    Mat4 w0, w1, w2, parent0 = a.transform, parent1, parent2;
+    if (!worldOf(n0, w0) || !worldOf(n1, w1) || !worldOf(n2, w2)) continue;
+    if (a.parents[n0] >= 0) worldOf(a.parents[n0], parent0);
+    worldOf(a.parents[n1], parent1);
+    worldOf(a.parents[n2], parent2);
+    const Vec3 pa = position(w0), pb = position(w1), pc = position(w2);
+    const Quat q0 = rotationOf(w0), q1 = rotationOf(w1), q2 = rotationOf(w2);
+    const float lab = length(pb - pa), lcb = length(pc - pb);
+
+    Vec3 target = pc;
+    if (weight > 0) target = pc + (load3(g) - pc) * weight;
+    if (floorWeight > 0) {
+      const float lowest = g[13] + h.ankleHeight[limb - 2] * scaleY;
+      if (target.y < lowest) target.y += (lowest - target.y) * floorWeight;
+    }
+    Quat swing = Quat::identity();  // turns the whole limb, about its root
+    Quat bend = Quat::identity();   // turns the middle bone, about the bend axis
+    const float reach = lab + lcb;
+    const bool moved = length(target - pc) > 1e-6f * reach;
+    if (moved && lab > 1e-6f && lcb > 1e-6f) {
+      const Vec3 ac = normalize(pc - pa), ab = normalize(pb - pa), bc = normalize(pc - pb);
+      // Never quite straight, never folded flat: both lose the bend axis.
+      const float lat = std::min(std::max(length(target - pa), std::fabs(lab - lcb) + 1e-4f * reach), reach * 0.9999f);
+      const Vec3 at = length(target - pa) > 1e-6f * reach ? normalize(target - pa) : ac;
+      Vec3 axis = cross(ac, ab);
+      if (length(axis) < 1e-4f) {
+        // A straight limb has no bend axis of its own: knees fold forwards, elbows backwards.
+        const Vec3 forward = normalize(Vec3{a.transform.m[8], a.transform.m[9], a.transform.m[10]});
+        axis = cross(ac, foot ? forward : forward * -1.0f);
+        if (length(axis) < 1e-4f) axis = cross(ac, Vec3{1, 0, 0});
+      }
+      axis = normalize(axis);
+      const float rootNow = angle(dot(ac, ab)), middleNow = angle(dot(ab * -1.0f, bc));
+      const float rootThen = angle((lcb * lcb - lab * lab - lat * lat) / (-2 * lab * lat));
+      const float middleThen = angle((lat * lat - lab * lab - lcb * lcb) / (-2 * lab * lcb));
+      const Quat open = axisAngle(axis.x, axis.y, axis.z, rootThen - rootNow);
+      bend = axisAngle(axis.x, axis.y, axis.z, middleThen - middleNow);
+      const Vec3 turn = cross(ac, at);
+      const Quat onto = length(turn) > 1e-6f ? fromUnitVectors(ac, at) : Quat::identity();
+      swing = mul(onto, open);
+      if (g[7] > 0) {
+        // Roll the limb about the line from its root to the target until the middle joint leans to the pole.
+        const Vec3 middle = rotate(swing, pb - pa), pole = load3(g + 4) - pa;
+        const Vec3 u = middle - at * dot(middle, at), v = pole - at * dot(pole, at);
+        if (length(u) > 1e-5f * reach && length(v) > 1e-5f * reach) {
+          const Vec3 un = normalize(u), vn = normalize(v);
+          const float roll = std::atan2(dot(cross(un, vn), at), dot(un, vn)) * unit(g[7]);
+          swing = mul(axisAngle(at.x, at.y, at.z, roll), swing);
+        }
+      }
+    }
+    // The end keeps the way it faced before, by as much as the limb was moved; or faces as told.
+    const Quat carried = mul(swing, mul(bend, q2));
+    Quat facing = moved ? slerp(carried, q2, std::max(weight, floorWeight)) : q2;
+    if (turnWeight > 0) facing = slerp(facing, normalize({g[8], g[9], g[10], g[11]}), turnWeight);
+    const Quat locals[3] = {
+        mul(conjugate(rotationOf(parent0)), mul(swing, q0)),
+        mul(conjugate(rotationOf(parent1)), mul(bend, q1)),
+        mul(conjugate(mul(swing, mul(bend, rotationOf(parent2)))), facing),
+    };
+    const int32_t nodes[3] = {n0, n1, n2};
+    bool finite = true;
+    for (const Quat& q : locals) finite = finite && std::isfinite(q.x + q.y + q.z + q.w);
+    if (!finite) continue;
+    for (int k = 0; k < 3; ++k) {
+      float* trs = &a.trs[size_t(nodes[k]) * 10];
+      std::memcpy(a.ikSaved[limb][k], trs + 3, 4 * sizeof(float));
+      const Quat q = normalize(locals[k]);
+      trs[3] = q.x, trs[4] = q.y, trs[5] = q.z, trs[6] = q.w;
+    }
+    a.ikApplied[limb] = true;
+  }
+}
+
+VRMJS_STAGE void World::restoreIk(Avatar& a) {
+  static const int kChains[VRM_IK_LIMBS][3] = {{18, 19, 20}, {22, 23, 24}, {9, 10, 11}, {13, 14, 15}};
+  for (int limb = VRM_IK_LIMBS - 1; limb >= 0; --limb) {
+    if (!a.ikApplied[limb]) continue;
+    for (int k = 0; k < 3; ++k) {
+      std::memcpy(&a.trs[size_t(a.humanoid->boneNodes[kChains[limb][k]]) * 10 + 3], a.ikSaved[limb][k], 4 * sizeof(float));
+    }
+    a.ikApplied[limb] = false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Per frame
 
@@ -3064,10 +3424,21 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     f.background[1] = std::clamp(e.backgroundBlur, 0.0f, 1.0f);
     f.background[2] = e.texture ? 1.0f : 0.0f;
     f.background[3] = height ? static_cast<float>(width) / static_cast<float>(height) : 1.0f;
+    f.backdrop[0] = backdropTexture_ ? 1.0f : 0.0f;
+    f.backdrop[1] = static_cast<float>(backdropFit_);
+    if (backdropTexture_) {
+      const Texture& t = textures_[backdropTexture_ - 1];
+      f.backdrop[2] = t.height ? static_cast<float>(t.width) / static_cast<float>(t.height) : 1.0f;
+    }
     f.envParams[0] = e.intensity;
     f.envParams[1] = e.texture ? static_cast<float>(textures_[e.texture - 1].mips - 1) : 0.0f;
     f.envParams[2] = e.rotation / 6.2831853f;
-    f.envParams[3] = e.intensity > 0 ? (e.texture ? 2.0f : 1.0f) : 0.0f;
+    const bool floats = e.texture && textures_[e.texture - 1].format == TextureFormat::Rgba16Float;
+    f.envParams[3] = e.intensity > 0 ? (e.texture ? (hasEnvSH_ ? 3.0f : 2.0f) : 1.0f) : 0.0f;
+    if (floats) f.background[2] = 2.0f;
+    for (int i = 0; i < 9; ++i) {
+      for (int c = 0; c < 3; ++c) f.envSH[i][c] = hasEnvSH_ ? envSH_[i][c] : 0.0f;
+    }
   }
   f.ground[3] = static_cast<float>(lightCount_);
   // Spring LOD: the view's planes (rows of viewProj, WebGPU 0..1 depth) and
@@ -3152,8 +3523,11 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     overlayExpressions(*a);
     const bool nodeMotion = !a->nodeMotion.empty();
     if (nodeMotion) applyNodeMotion(*a);
+    const bool ik = a->humanoid && !a->ik.empty();
+    if (ik) applyIk(*a);
     if (a->constraints && a->constraintsEnabled) a->constraints->update(rigNodes(*a));
     updateTransforms(*a);
+    if (ik) restoreIk(*a);
     if (nodeMotion) restoreNodeMotion(*a);
     if (a->springs && a->springsEnabled) runSprings(*a, dt);
     evaluateExpressions(*a);
@@ -3314,13 +3688,15 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
   if (shadowActive_) renderShadowMap();
 
   drawCalls_ = 0;
-  cmds_.emit(Op::BeginPass, Target::Surface, PassFlags::ClearColor | PassFlags::ClearDepth,
+  // With post-processing the scene goes into a texture, and from there to the canvas.
+  ensurePostTargets(width, height);
+  cmds_.emit(Op::BeginPass, postScene_ ? postScene_ : uint32_t(Target::Surface), PassFlags::ClearColor | PassFlags::ClearDepth,
              CommandStream::f32(clear_[0]), CommandStream::f32(clear_[1]), CommandStream::f32(clear_[2]),
              CommandStream::f32(clear_[3]), CommandStream::f32(1.0f));
-  if (environment_.background > 0) {
+  if (environment_.background > 0 || backdropTexture_) {
     cmds_.emit(Op::SetPipeline, skyPipeline_);
     cmds_.emit(Op::SetBindGroup, 0, frameBindGroup_);
-    cmds_.emit(Op::SetBindGroup, 1, shadowBindGroup_);
+    cmds_.emit(Op::SetBindGroup, 1, backdropTexture_ ? backdropBindGroup_ : shadowBindGroup_);
     cmds_.emit(Op::Draw, 3u, 1u, 0u, 0u);
     ++drawCalls_;
   }
@@ -3397,6 +3773,7 @@ void World::frame(float dt, uint32_t width, uint32_t height) {
     }
   }
   cmds_.emit(Op::EndPass);
+  if (postScene_) renderPost();
   inFrame_ = false;
 }
 
