@@ -19,6 +19,7 @@
     "smoke:stage": "node scripts/smoke-stage.mjs",
     "smoke:motion": "node scripts/smoke-motion.mjs",
     "smoke:animation": "node scripts/smoke-animation.mjs",
+    "smoke:runtime": "node scripts/smoke-runtime.mjs",
     "check:animation": "node scripts/check-animation-import.mjs",
     "test:bridge": "node scripts/test-bridge.mjs node packages/vmc-bridge/bridge.mjs",
     "build:bridge": "node scripts/build-bridge.mjs",

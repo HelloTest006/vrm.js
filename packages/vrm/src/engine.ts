@@ -1,5 +1,6 @@
 import { Core, MAX_LIGHTS, ToneMapping as CoreToneMapping, protocol, type LightDesc, type ShadowCamera, type SpringLodDesc, type WasmSource, type World } from '@vrmjs/core';
 import { WebGL2Backend, WebGPUBackend, type GpuBackend } from '@vrmjs/gpu';
+import { isHdr, parseHdr, prefilterEnvironment } from '@vrmjs/loader';
 import type { Shader } from './vrm.ts';
 
 export interface EngineOptions {
@@ -22,6 +23,66 @@ export interface EngineOptions {
   preserveDrawingBuffer?: boolean;
   /** Smooth edges (4x multisampling). On by default; `false` saves some GPU time and memory. */
   antialias?: boolean;
+}
+
+/**
+ * Effects over the finished picture: see `engine.postProcessing`. Each is
+ * off at its default; with all of them off nothing extra is drawn.
+ */
+export interface PostProcessing {
+  /**
+   * Bright parts of the picture glow: `true`, or how. `strength` (default
+   * 0.6) is how much glow is added, `threshold` (default 0.8) how bright,
+   * 0-1 as displayed, a pixel must be to glow, `radius` (0-1, default 0.6)
+   * how far it spreads. On a see-through canvas the glow reaches past the
+   * avatar's outline.
+   */
+  bloom?: boolean | { strength?: number; threshold?: number; radius?: number };
+  /**
+   * Darkens the picture towards its corners: `true`, or how. `amount` (0-1,
+   * default 0.4), and `radius` (0-1, default 0.5): how far from the centre
+   * it starts.
+   */
+  vignette?: boolean | { amount?: number; radius?: number };
+  /** Multiplies every colour. Default 1. */
+  brightness?: number;
+  /** Pushes colours away from (above 1) or towards (below 1) middle grey. Default 1. */
+  contrast?: number;
+  /** 0 is black and white, 1 (the default) unchanged, above 1 more vivid. */
+  saturation?: number;
+  /** A colour multiplied into the picture: [1, 0.95, 0.9] warms it. Default [1, 1, 1]. */
+  tint?: Vec3;
+  /** Film grain: how strong, 0 (the default) to about 0.2. */
+  grain?: number;
+}
+
+/** A box in world space, as `vrm.bounds` gives it. */
+export interface Bounds {
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+/** How `engine.frameBounds` places the camera. */
+export interface FrameOptions {
+  /** Seconds the camera takes to get there. Default 0: at once. */
+  seconds?: number;
+  /** Room left around the box, as a fraction of its size. Default 0.1. */
+  padding?: number;
+  /** Where the camera looks from, as a direction from the box towards the camera. Default [0, 0, 1]: from the front. */
+  direction?: [number, number, number];
+  /** Field of view in degrees. Default: the camera's own. */
+  fov?: number;
+}
+
+/** A point of the world on the canvas: see `engine.project`. */
+export interface ScreenPoint {
+  /** CSS pixels from the canvas's left and top edge. */
+  x: number;
+  y: number;
+  /** Distance from the camera along its view direction, in metres (negative: behind it). */
+  depth: number;
+  /** Whether the point is in front of the camera and within the canvas. */
+  visible: boolean;
 }
 
 export interface Camera {
@@ -294,6 +355,27 @@ export class Engine {
   fog: Fog | null = null;
   /** The key light's shadow (off by default). Read every frame; mutate it freely. */
   shadow: Shadow = { enabled: false };
+  /**
+   * The size of the drawing buffer relative to the canvas's size on screen
+   * (times `devicePixelRatio`, up to `maxPixelRatio`). 1 is native; 0.5
+   * draws a quarter of the pixels and lets the browser stretch them, which
+   * is the quickest way to win back frame rate on a slow GPU; above 1
+   * supersamples. Read every frame, so it can follow the frame rate.
+   */
+  renderScale = 1;
+  /**
+   * Effects over the finished picture: bloom, a vignette, colour
+   * adjustments and film grain. `null` (the default) is none.
+   *
+   *   engine.postProcessing = { bloom: true, vignette: { amount: 0.3 }, saturation: 1.1 };
+   *
+   * They work on the picture as it is displayed, after tone mapping, and
+   * keep a see-through canvas see-through. Assign a new object to change
+   * them (or change the object's fields: it is read every frame). The
+   * first effect costs one more pass over the canvas; bloom about a third
+   * of another.
+   */
+  postProcessing: PostProcessing | null = null;
   /** Called at the start of every frame with the step in seconds: the place to pose avatars. */
   onFrame: ((dt: number) => void) | null = null;
 
@@ -306,6 +388,9 @@ export class Engine {
   #viewKey = '';
   readonly #lightSources = new Set<() => readonly Light[]>();
   readonly #frameTasks = new Set<(dt: number) => void>();
+  #backdropLoad = 0;
+  #backdropTexture = 0;
+  readonly #readbacks: Array<{ x: number; y: number; width: number; height: number; resolve: (pixels: Uint8Array) => void; reject: (error: unknown) => void }> = [];
   #tooManyLights = false;
   #environmentTexture = 0;
   #environmentLoad = 0;
@@ -330,7 +415,7 @@ export class Engine {
   renderFrame(dt: number): void {
     this.onFrame?.(dt);
     for (const task of this.#frameTasks) task(dt);
-    const ratio = Math.min(globalThis.devicePixelRatio || 1, this.#maxPixelRatio);
+    const ratio = this.#pixelRatio();
     this.backend.resize(Math.round(this.canvas.clientWidth * ratio), Math.round(this.canvas.clientHeight * ratio));
 
     if (this.#flight) {
@@ -400,8 +485,170 @@ export class Engine {
       this.world.setShadow(this.shadow);
     }
 
+    this.#applyPost();
     this.world.frame(dt, this.canvas.width, this.canvas.height);
     this.backend.execute(this.core.memory.buffer, this.world.commandPtr, this.world.commandWords);
+    // Pixels asked for are read now, while the frame is still the canvas's.
+    for (const r of this.#readbacks.splice(0)) this.backend.readPixels(r.x, r.y, r.width, r.height).then(r.resolve, r.reject);
+  }
+
+  #postKey = '';
+  #applyPost(): void {
+    const p = this.postProcessing;
+    const bloom = p?.bloom === true ? {} : p?.bloom || null;
+    const vignette = p?.vignette === true ? {} : p?.vignette || null;
+    const desc = {
+      enabled: false,
+      bloomStrength: bloom ? (bloom.strength ?? 0.6) : 0,
+      bloomThreshold: bloom?.threshold ?? 0.8,
+      bloomRadius: bloom?.radius ?? 0.6,
+      vignette: vignette ? (vignette.amount ?? 0.4) : 0,
+      vignetteRadius: vignette?.radius ?? 0.5,
+      brightness: p?.brightness ?? 1,
+      contrast: p?.contrast ?? 1,
+      saturation: p?.saturation ?? 1,
+      tint: p?.tint ?? ([1, 1, 1] as Vec3),
+      grain: p?.grain ?? 0,
+    };
+    // With every effect at its neutral value the extra passes are skipped altogether.
+    desc.enabled =
+      desc.bloomStrength > 0 || desc.vignette > 0 || desc.brightness !== 1 || desc.contrast !== 1 || desc.saturation !== 1 || desc.grain > 0 || desc.tint.some((v) => v !== 1);
+    const key = JSON.stringify(desc);
+    if (key === this.#postKey) return;
+    this.world.setPost(desc);
+    this.#postKey = key;
+  }
+
+  #pixelRatio(): number {
+    const scale = Number.isFinite(this.renderScale) && this.renderScale > 0 ? this.renderScale : 1;
+    return Math.min(globalThis.devicePixelRatio || 1, this.#maxPixelRatio) * scale;
+  }
+
+  /**
+   * Reads pixels of the next frame drawn back from the canvas: `width` x
+   * `height` RGBA bytes from (`x`, `y`), top row first, in drawing-buffer
+   * pixels (see `canvas.width`). Colours are as the canvas holds them: sRGB,
+   * multiplied by alpha. If the engine is not running, a frame is drawn for
+   * it at once. For one pixel under the pointer, `alphaAt` is simpler.
+   */
+  readPixels(x: number, y: number, width = 1, height = 1): Promise<Uint8Array> {
+    if (this.#disposed) return Promise.reject(new Error('VRM.js: the engine has been disposed'));
+    const promise = new Promise<Uint8Array>((resolve, reject) => {
+      this.#readbacks.push({ x: Math.round(x), y: Math.round(y), width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)), resolve, reject });
+    });
+    if (!this.running) this.renderFrame(0);
+    return promise;
+  }
+
+  /**
+   * How opaque the canvas is at a point, 0 (nothing drawn there) to 1:
+   * `x`, `y` in CSS pixels from the canvas's top left corner (a pointer
+   * event's `offsetX`, `offsetY`). With a see-through `background`, this
+   * tells whether the pointer is over the avatar: a desktop pet or overlay
+   * lets clicks through where it is 0.
+   */
+  async alphaAt(x: number, y: number): Promise<number> {
+    const ratio = this.canvas.clientWidth > 0 ? this.canvas.width / this.canvas.clientWidth : 1;
+    const pixel = await this.readPixels(Math.floor(x * ratio), Math.floor(y * ratio));
+    return pixel[3]! / 255;
+  }
+
+  /** The camera's basis: right, up and forward unit vectors, and tan(fov / 2). */
+  #cameraBasis(): { right: Vec3; up: Vec3; forward: Vec3; tan: number; aspect: number } {
+    const c = this.camera;
+    const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const unit = (a: Vec3): Vec3 => {
+      const length = Math.hypot(a[0], a[1], a[2]) || 1;
+      return [a[0] / length, a[1] / length, a[2] / length];
+    };
+    const forward = unit(sub(c.target, c.position));
+    let right = cross(forward, [0, 1, 0]);
+    if (Math.hypot(...right) < 1e-6) right = [1, 0, 0]; // looking straight up or down
+    right = unit(right);
+    const up = cross(right, forward);
+    const aspect = this.canvas.clientHeight > 0 ? this.canvas.clientWidth / this.canvas.clientHeight : 1;
+    return { right, up, forward, tan: Math.tan((c.fov * Math.PI) / 360), aspect };
+  }
+
+  /**
+   * Where a point of the world is on the canvas, with the camera as it is
+   * now: for placing HTML over the avatar (a speech bubble at the head, a
+   * name tag) and for hit tests. See `vrm.getBoneWorldPosition`.
+   */
+  project(point: readonly [number, number, number]): ScreenPoint {
+    const { right, up, forward, tan, aspect } = this.#cameraBasis();
+    const e = this.camera.position;
+    const d: Vec3 = [point[0] - e[0], point[1] - e[1], point[2] - e[2]];
+    const dot = (a: Vec3, b: Vec3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const depth = dot(d, forward);
+    const safe = Math.abs(depth) < 1e-9 ? 1e-9 : depth;
+    const nx = dot(d, right) / (safe * tan * aspect);
+    const ny = dot(d, up) / (safe * tan);
+    return {
+      x: (nx * 0.5 + 0.5) * this.canvas.clientWidth,
+      y: (0.5 - ny * 0.5) * this.canvas.clientHeight,
+      depth,
+      visible: depth > this.camera.near && Math.abs(nx) <= 1 && Math.abs(ny) <= 1,
+    };
+  }
+
+  /**
+   * The ray through a point of the canvas (CSS pixels from its top left
+   * corner): where it starts (the camera) and its direction, a unit vector.
+   * `rayPoint` gives the point on it at a depth, the inverse of `project`.
+   */
+  ray(x: number, y: number): { origin: [number, number, number]; direction: [number, number, number] } {
+    const { right, up, forward, tan, aspect } = this.#cameraBasis();
+    const nx = ((x / (this.canvas.clientWidth || 1)) * 2 - 1) * tan * aspect;
+    const ny = (1 - (y / (this.canvas.clientHeight || 1)) * 2) * tan;
+    const d: Vec3 = [forward[0] + right[0] * nx + up[0] * ny, forward[1] + right[1] * nx + up[1] * ny, forward[2] + right[2] * nx + up[2] * ny];
+    const length = Math.hypot(d[0], d[1], d[2]);
+    return { origin: [...this.camera.position], direction: [d[0] / length, d[1] / length, d[2] / length] };
+  }
+
+  /** The point of the world under a point of the canvas, `depth` metres in front of the camera (as `project` measures it). */
+  unproject(x: number, y: number, depth: number): [number, number, number] {
+    const { forward } = this.#cameraBasis();
+    const { origin, direction } = this.ray(x, y);
+    const along = depth / (direction[0] * forward[0] + direction[1] * forward[1] + direction[2] * forward[2]);
+    return [origin[0] + direction[0] * along, origin[1] + direction[1] * along, origin[2] + direction[2] * along];
+  }
+
+  /**
+   * Points the camera at a box so that all of it is in view, whatever the
+   * canvas's shape: `engine.frameBounds(vrm.bounds)` frames an avatar of
+   * any size. Returns the camera it chose.
+   */
+  frameBounds(bounds: Bounds | null, options: FrameOptions = {}): Camera {
+    if (!bounds) return this.camera;
+    const { min, max } = bounds;
+    const center: Vec3 = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+    const radius = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) / 2;
+    const fov = options.fov ?? this.camera.fov;
+    const aspect = this.canvas.clientHeight > 0 ? this.canvas.clientWidth / this.canvas.clientHeight : 1;
+    const tan = Math.tan((fov * Math.PI) / 360);
+    let d = options.direction ?? [0, 0, 1];
+    const length = Math.hypot(d[0], d[1], d[2]);
+    d = length > 0 ? [d[0] / length, d[1] / length, d[2] / length] : [0, 0, 1];
+    // The box's half extents as the camera sees them: across, up, and towards it.
+    let right: Vec3 = [d[2], 0, -d[0]];
+    const rightLength = Math.hypot(right[0], right[2]);
+    right = rightLength > 1e-6 ? [right[0] / rightLength, 0, right[2] / rightLength] : [1, 0, 0];
+    const up: Vec3 = [d[1] * right[2] - d[2] * right[1], d[2] * right[0] - d[0] * right[2], d[0] * right[1] - d[1] * right[0]];
+    const half: Vec3 = [(max[0] - min[0]) / 2, (max[1] - min[1]) / 2, (max[2] - min[2]) / 2];
+    const extent = (axis: Vec3): number => Math.abs(axis[0]) * half[0] + Math.abs(axis[1]) * half[1] + Math.abs(axis[2]) * half[2];
+    const room = 1 + (options.padding ?? 0.1);
+    const distance = Math.max((extent(up) * room) / tan, (extent(right) * room) / (tan * aspect)) + extent(d);
+    const camera: Camera = {
+      position: [center[0] + d[0] * distance, center[1] + d[1] * distance, center[2] + d[2] * distance],
+      target: center,
+      fov,
+      near: Math.max(0.01, Math.min(this.camera.near, distance / 100)),
+      far: Math.max(this.camera.far, distance + radius * 4),
+    };
+    this.moveCamera(camera, options.seconds ?? 0);
+    return camera;
   }
 
   /**
@@ -459,13 +706,23 @@ export class Engine {
    * Uses an equirectangular (360 degree panorama, 2:1) image as the
    * environment instead of the gradient; `null` goes back to the gradient.
    * Turn it on with `engine.environment.intensity`. The image is an
-   * ordinary 8-bit one (PNG, JPEG, WebP...), so it reflects scenery and
-   * soft light well but cannot hold the brightness of a sun: keep
-   * `engine.light` for that.
+   * ordinary 8-bit one (PNG, JPEG, WebP...) or a Radiance `.hdr` file.
+   *
+   * An 8-bit image reflects scenery and soft light well but cannot hold
+   * the brightness of a sun: keep `engine.light` for that. A `.hdr` file
+   * holds the real brightness of everything in it, so it can light the
+   * scene by itself (image based lighting): it is blurred for every
+   * roughness as it loads, so that rough surfaces show the sun as a soft
+   * highlight, its diffuse light is worked out from all of it, and as a
+   * backdrop it goes through the exposure and tone mapping like the scene.
+   * `size` is the width it is kept at (a power of two, default 1024; the
+   * preparation takes a few hundred milliseconds at that size, four times
+   * as long at 2048).
    */
-  async setEnvironmentMap(source: string | URL | Blob | ImageBitmap | null): Promise<void> {
+  async setEnvironmentMap(source: string | URL | Blob | ImageBitmap | null, options: { size?: number } = {}): Promise<void> {
     const load = ++this.#environmentLoad;
     let texture = 0;
+    let sh: Float32Array | null = null;
     if (source !== null) {
       let image: Blob | ImageBitmap;
       if (source instanceof Blob || source instanceof ImageBitmap) {
@@ -475,20 +732,74 @@ export class Engine {
         if (!response.ok) throw new Error(`VRM.js: could not load the environment map (${response.status} ${response.statusText})`);
         image = await response.blob();
       }
-      // The backend takes ownership of (and closes) the bitmap it is given.
-      const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
-      if (this.#disposed || load !== this.#environmentLoad) {
-        bitmap.close();
-        return;
+      const bytes = image instanceof Blob ? new Uint8Array(await image.arrayBuffer()) : null;
+      if (bytes && isHdr(bytes)) {
+        const prepared = prefilterEnvironment(parseHdr(bytes), options.size ? { size: options.size } : {});
+        if (this.#disposed || load !== this.#environmentLoad) return;
+        const slot = this.backend.registerImage({ width: prepared.width, height: prepared.height, levels: prepared.levels });
+        texture = this.world.addImageTexture(slot, prepared.width, prepared.height, protocol.TextureFormat.Rgba16Float, protocol.TextureFlags.HasMips);
+        sh = prepared.sh;
+      } else {
+        // The backend takes ownership of (and closes) the bitmap it is given.
+        const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+        if (this.#disposed || load !== this.#environmentLoad) {
+          bitmap.close();
+          return;
+        }
+        const slot = this.backend.registerImage(bitmap);
+        texture = this.world.addImageTexture(slot, bitmap.width, bitmap.height, protocol.TextureFormat.Rgba8UnormSrgb, protocol.TextureFlags.GenerateMips);
       }
-      const slot = this.backend.registerImage(bitmap);
-      texture = this.world.addImageTexture(slot, bitmap.width, bitmap.height, protocol.TextureFormat.Rgba8UnormSrgb, protocol.TextureFlags.GenerateMips);
     } else if (this.#disposed) {
       return;
     }
     const previous = this.#environmentTexture;
     this.#environmentTexture = texture;
+    this.world.setEnvironmentSH(sh);
     this.#applyEnvironment();
+    if (previous) this.world.removeTexture(previous);
+  }
+
+  /**
+   * Shows an image behind everything, inside the canvas: a room, a
+   * landscape, a stream overlay's artwork. It is drawn as it is (lights,
+   * exposure and tone mapping leave it alone), under the scene's fog-free
+   * backdrop, and takes the place of the environment's `background`; the
+   * environment still lights the scene. `fit` works as CSS `object-fit`:
+   * 'cover' (the default) fills the canvas and crops what overflows,
+   * 'contain' shows all of the image with `engine.background` around it,
+   * 'fill' stretches it. `null` takes the image away.
+   *
+   * Unlike a CSS background behind a see-through canvas, the image is part
+   * of the picture: it is in screenshots and recordings, behind
+   * post-processing, and read by `readPixels`.
+   */
+  async setBackgroundImage(source: string | URL | Blob | ImageBitmap | null, options: { fit?: 'cover' | 'contain' | 'fill' } = {}): Promise<void> {
+    const load = ++this.#backdropLoad;
+    const fit = { cover: 0, contain: 1, fill: 2 }[options.fit ?? 'cover'];
+    if (fit === undefined) throw new Error(`VRM.js: unknown fit "${options.fit}"`);
+    let texture = 0;
+    if (source !== null) {
+      let image: Blob | ImageBitmap;
+      if (source instanceof Blob || source instanceof ImageBitmap) {
+        image = source;
+      } else {
+        const response = await fetch(source);
+        if (!response.ok) throw new Error(`VRM.js: could not load the background image (${response.status} ${response.statusText})`);
+        image = await response.blob();
+      }
+      const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+      if (this.#disposed || load !== this.#backdropLoad) {
+        bitmap.close();
+        return;
+      }
+      const slot = this.backend.registerImage(bitmap);
+      texture = this.world.addImageTexture(slot, bitmap.width, bitmap.height, protocol.TextureFormat.Rgba8UnormSrgb, 0);
+    } else if (this.#disposed) {
+      return;
+    }
+    const previous = this.#backdropTexture;
+    this.#backdropTexture = texture;
+    this.world.setBackdrop(texture, fit);
     if (previous) this.world.removeTexture(previous);
   }
 
@@ -551,6 +862,7 @@ export class Engine {
     if (this.#disposed) return;
     this.#disposed = true;
     this.stop();
+    for (const r of this.#readbacks.splice(0)) r.reject(new Error('VRM.js: the engine has been disposed'));
     this.world.destroy();
     this.backend.destroy();
   }

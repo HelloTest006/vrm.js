@@ -28,6 +28,7 @@
         <label><input type="checkbox" id="animate" checked /> idle motion</label>
         <label><input type="checkbox" id="wind" /> wind</label>
         <label title="Frame-rate independent springs, whole-bone collision and an angle limit"><input type="checkbox" id="physics" /> enhanced physics</label>
+        <label title="Ties the chains of skirts and coats that hang side by side, so they move as one sheet"><input type="checkbox" id="cloth" /> cloth links</label>
         <select id="expression" aria-label="Expression"><option value="">no expression</option></select>
         <label><input type="checkbox" id="look" checked /> look at camera</label>
         <label><input type="checkbox" id="play" /> play animation</label>
@@ -53,6 +54,10 @@
         <label title="Light from all around, reflected by glossy and metallic (PBR) materials. Drop a 360 degree panorama image onto the page to use it instead of the gradient.">environment <input type="range" id="environment" min="0" max="200" value="0" aria-label="Environment light" /></label>
         <label>exposure <input type="range" id="exposure" min="20" max="200" value="100" aria-label="Exposure" /></label>
         <label><input type="checkbox" id="shadows" checked /> shadows</label>
+        <label title="Bright parts of the picture glow"><input type="checkbox" id="bloom" /> bloom</label>
+        <label title="Darker towards the corners"><input type="checkbox" id="vignette" /> vignette</label>
+        <label title="Size of the drawing buffer: lower is faster and softer">render scale <input type="range" id="renderScale" min="25" max="100" value="100" aria-label="Render scale" /></label>
+        <button id="frame" title="Points the camera at the whole avatar">frame avatar</button>
       </div>
       <div class="row">
         <label><input type="checkbox" id="hat" /> party hat</label>

@@ -41,6 +41,12 @@ One engine owns one canvas, one renderer and one world of avatars.
 | `onFrame` | `(dt) => void`, called before each frame: the place to pose avatars. |
 | `start()` / `stop()` / `running` | The frame loop. |
 | `renderFrame(dt)` | Steps and draws one frame yourself, instead of `start()`. |
+| `renderScale` | Size of the drawing buffer relative to the canvas: 1 native, 0.5 a quarter of the pixels (the quickest way to win back frame rate), above 1 supersamples. Read every frame. |
+| `project(point)` / `ray(x, y)` / `unproject(x, y, depth)` | Between world space and canvas pixels: see [Where things are](#where-things-are). |
+| `frameBounds(bounds, options)` | Points the camera at a box so all of it is in view. |
+| `readPixels(x, y, w, h)` / `alphaAt(x, y)` | Reads the drawn picture back: see [Reading pixels](#reading-pixels). |
+| `setBackgroundImage(source, { fit })` | An image behind everything, inside the canvas: see [Background image](#background-image). |
+| `postProcessing` | Bloom, vignette, colour adjustments, grain: see [Post-processing](#post-processing). |
 | `prepare()` | Waits until everything loaded so far has its GPU resources and compiled shaders. `VRM.load` already does this. |
 | `dispose()` | Frees the engine and everything in it. |
 | `backend.kind` | `'webgpu'` or `'webgl2'`. |
@@ -112,6 +118,85 @@ look.enabled = false;
 
 `look.type` says whether the model moves eye bones (`'bone'`) or drives expressions (`'expression'`).
 
+## Where things are
+
+After a frame has been drawn, the avatar can tell where its parts ended up, with animations, IK, look-at and everything else applied:
+
+```ts
+vrm.getBoneWorldPosition('head');        // [x, y, z] of the head joint, or null if the model lacks the bone
+vrm.getBoneWorldMatrix('leftHand');      // column-major 4x4
+vrm.getNodeWorldPosition('Hair_Tip');    // any node, by name or index
+vrm.bounds;                              // { min, max } around everything it draws, in its pose; null if it draws nothing
+
+const at = engine.project(vrm.getBoneWorldPosition('head')!);
+bubble.style.transform = `translate(${at.x}px, ${at.y}px)`;   // CSS pixels from the canvas's top left
+at.visible;                              // in front of the camera and inside the canvas
+at.depth;                                // metres from the camera
+
+engine.frameBounds(vrm.bounds);                               // the whole avatar in view, whatever its size
+engine.frameBounds(vrm.bounds, { seconds: 0.6, padding: 0.2, direction: [0.3, 0.1, 1] });
+```
+
+`engine.project` is what places HTML over the avatar (a speech bubble, a name tag); `engine.ray(x, y)` gives the ray under a point of the canvas and `engine.unproject(x, y, depth)` the point on it at a depth, for the other direction (dragging something through the scene).
+
+**Click and hover regions.** `vrm.hitTest(x, y)` says which part of the body is at a point of the canvas (a pointer event's `offsetX`, `offsetY`):
+
+```ts
+canvas.addEventListener('pointerdown', (e) => {
+  const hit = vrm.hitTest(e.offsetX, e.offsetY);
+  if (hit?.region === 'head') vrm.expressions.set('happy', 1);   // 'head' | 'body' | 'leftArm' | 'rightHand' | 'leftLeg' | 'rightFoot' ...
+  hit?.bone;       // the humanoid bone nearest to the pointer, e.g. 'leftLowerArm'
+  hit?.point;      // the point on it, in world space
+});
+vrm.hitTest(x, y, { bones: ['head', 'leftHand', 'rightHand'], radius: 0.12 });   // only these, with your own thickness in metres
+```
+
+It tests against the skeleton (each bone as a line as thick as a limb), not the mesh, so it costs nothing and needs no extra pass; wide clothes and long hair are not part of it. To know whether a pixel is drawn at all, use `engine.alphaAt`.
+
+### Reading pixels
+
+```ts
+const alpha = await engine.alphaAt(e.offsetX, e.offsetY);     // 0: nothing drawn there, 1: opaque
+const pixels = await engine.readPixels(x, y, width, height);  // RGBA bytes, top row first, in drawing-buffer pixels
+```
+
+With a see-through canvas (`engine.background = [0, 0, 0, 0]`) `alphaAt` tells whether the pointer is over the avatar: a desktop pet or stream overlay lets clicks through where it is 0. The pixels are those of the next frame drawn (if the engine is not running, one is drawn for it), as the canvas holds them: sRGB, multiplied by alpha. A read takes a frame or two to come back on WebGPU; ask on `pointermove`, keep the last answer.
+
+## Inverse kinematics
+
+`vrm.ik` places hands and feet: the two bones above (upper and lower arm, or leg) are turned so the wrist or ankle reaches a point in world space, on top of whatever pose the animations arrive at.
+
+```ts
+const hand = vrm.ik!.rightHand;          // leftHand, rightHand, leftFoot, rightFoot
+hand.target = [0.3, 1.2, 0.4];           // where the wrist should be; null lets go
+hand.weight = 0.5;                       // 0-1: fade it in and out
+hand.pole = [0.6, 1.0, -0.3];            // a point the elbow leans towards (optional)
+hand.rotation = [0, 0, 0, 1];            // the hand's own rotation, a world quaternion (optional: it keeps facing as it did)
+
+vrm.ik!.floor = 0;                       // feet that an animation puts below this height are lifted onto it
+vrm.ik!.clear();
+```
+
+Targets out of reach leave the limb stretched towards them. The floor is what keeps a short-legged avatar from sinking into the ground in an animation made for long legs (and with a raised floor, lets it stand on a step): a foot above the floor is left alone. IK runs after animations, motion layers and look-at, before constraints and spring bones, so sleeves and hair follow.
+
+## Idle motion
+
+Small motion that keeps an avatar alive when nothing else moves it. Each part is off until turned on, and all of it is added on top of the pose and the animations (as a motion layer named `idle`):
+
+```ts
+vrm.idle.blink = true;                           // or { interval: [1.5, 6], duration: 0.15, double: 0.15 }
+vrm.idle.breathing = true;                       // or { rate: 14, amount: 1 }
+vrm.idle.sway = { amount: 0.6 };                 // a slow drift through the spine and head; the feet stay put
+vrm.idle.enable();                               // the three above at once; enable(false) turns everything off
+
+vrm.idle.lookTarget = 'camera';                  // the head and upper body turn to the viewer...
+vrm.idle.lookTarget = [1, 1.5, 2];               // ...or to a point in world space; null lets go
+vrm.idle.look = { amount: 0.7, spine: 0.25, maxYaw: 70, maxPitch: 35, smoothing: 0.25 };
+vrm.idle.weight = 0.5;                           // all of it, 0-1
+```
+
+`lookTarget` turns the body; the eyes are `vrm.lookAt`'s. Give both the same target and the eyes lead while the head follows, as people look.
+
 ## Spring bones and physics
 
 Hair, clothes and tails are simulated every frame with no code. By default they move exactly as in three-vrm.
@@ -146,6 +231,18 @@ engine.windTurbulence = { strength: 0.8, frequency: 0.6, scale: 1.5 };  // gusts
 Wind acts in proportion to each spring's own stiffness, shared over its chain, so every model leans about as far whatever its spring settings: a wind of length 1 leans the tips of hair roughly 45 degrees. (`engine.world.setSpringForce` is the raw alternative: a plain acceleration like gravity, which carries soft or long springs away.)
 
 `engine.springMaxStep` splits long frames into sub-steps (for stability at low frame rates); see [Performance options](#performance-options) for spring level of detail.
+
+**Cloth.** A skirt or coat in VRM is separate chains of bones, which spread apart when the legs move and let a knee through between them. Tying neighbouring chains together makes them move as one sheet:
+
+```ts
+vrm.springs.linkCloth();                         // finds the chains that hang side by side and ties them; returns the pairs
+vrm.springs.linkCloth({ names: /skirt|coat/i, stiffness: 0.6 });
+vrm.springs.link(3, 4);                          // or tie two springs yourself, by index into springs.names
+vrm.springs.getJointNodes(3);                    // the nodes of a spring's joints, root to tip
+vrm.springs.clearLinks();
+```
+
+Tied joints cannot move further apart than they are at rest, but can still come together, as cloth folds. `linkCloth` leaves whatever hangs from the head alone (strands tied together stop moving like hair) unless you pass `hair: true`. Off by default: without links the motion is three-vrm's.
 
 ## Animation
 
@@ -201,6 +298,36 @@ Everything but `.vrma` is made for some other skeleton, so it is retargeted onto
 - `animation.warnings` says what was left out or adjusted (joints that are not bones, a turned skeleton, a rest pose that is not a T-pose).
 
 The file needs a hips joint. Compressed FBX files are unpacked with the browser's `DecompressionStream`, which every current browser has.
+
+### Events
+
+```ts
+const action = vrm.play(wave, { loop: false, onFinish: () => vrm.play(idle, { fadeIn: 0.3 }) });
+await action.finished;                 // true: reached its end; false: stopped (or disposed) before that
+
+const walk = vrm.play(walkClip, { onLoop: (action) => steps++ });
+const off = walk.addEvent(0.35, () => footstep.play());   // every time playback passes 0.35 s
+off();                                                    // takes the event off again
+walk.onLoop = null; walk.onFinish = null;                 // both can be set at any time
+```
+
+`onLoop` is called each time a looping action starts over, `onFinish` when one that does not loop reaches its end and holds there (again if you rewind it and it gets there again). Events at a time fire when playback passes it, forwards or backwards, in order, however long the frame was; setting `action.time` yourself is a jump and passes nothing. Callbacks run at the start of the frame that takes the action there, before it is drawn. `finished` also settles (with `false`) when the action is stopped, faded out by `stop(seconds)` or `crossFadeTo`, or its animation is disposed, so an `await` on it never hangs.
+
+### Root motion, mirroring and saving
+
+```ts
+const still = walkClip.inPlace();      // a copy that stays on the spot: travel over the ground taken out, height kept
+const left = waveClip.mirrored();      // a copy with left and right swapped
+walkClip.rootMotion(action.time);      // [x, 0, z]: how far the hips have travelled since the clip's start
+walkClip.rootTravel();                 // the same at the end of the clip: one loop's travel
+const file = clip.toVRMA();            // ArrayBuffer: the clip as a .vrma file
+VRMAnimation.create(engine, data);     // from animation data (clip.data, the loader's, or your own)
+```
+
+- **`inPlace()`** and **`mirrored()`** return new animations in the same engine (dispose them like any other); the original is unchanged. Mirroring swaps left and right bones, reverses the hips' sideways motion and the gaze, and swaps expressions named for a side (`blinkLeft`, `lookRight`).
+- **`rootMotion(time, scale = 1)`** is what `inPlace()` takes out, so you can move the avatar yourself: play the in-place copy, count loops with `onLoop`, and set the avatar's position to `start + loops x rootTravel + rootMotion(action.time)`. It is in the units of the animation's own skeleton, like the hips track; an avatar plays hips motion scaled by its hips height at rest over `clip.restHipsY`, so pass that ratio, `vrm.restHipsHeight / clip.restHipsY` (times the avatar's own scale), as `scale` to get metres. The travel is along the animation's axes; turn it by the avatar's rotation if the avatar is turned.
+- **`toVRMA()`** writes a VRMC_vrm_animation 1.0 file: `new Blob([clip.toVRMA()])` is a download. Since clips loaded from .bvh, .fbx and .glb are already retargeted, this converts them to .vrma, which VRM.js, three-vrm and other VRM software play as they are. The file's skeleton is a plain T-pose figure of the animation's size, not the source file's.
+- **`clip.data`** is the animation as tracks (`VrmAnimationData`); `@vrmjs/loader` has the same edits as functions on it (`inPlaceAnimation`, `mirrorAnimation`, `rootMotionAt`, `writeVrma`) for use without an engine, in Node for instance.
 
 ## Motion layers
 
@@ -365,7 +492,7 @@ Materials that are not MToon or unlit — most accessories and props, and the no
 - `KHR_materials_specular`: strength and tint of that reflection;
 - `KHR_materials_emissive_strength`, `KHR_texture_transform`.
 
-Nothing needs switching on: the loader reads these from the file. Only the factors of clearcoat and specular are used; their textures are not read (a load warning says so).
+Nothing needs switching on: the loader reads these from the file. Clearcoat and specular textures are read too (coat and its roughness in one texture, specular colour with its strength in the alpha, as files nearly always have them); when a file gives the two halves as different images, the first is read and a load warning says so. A clearcoat's own normal map is not supported: the coat follows the surface.
 
 ### Environment
 
@@ -391,7 +518,43 @@ engine.environment.intensity = 1;
 await engine.setEnvironmentMap(null);            // back to the gradient
 ```
 
-The map is an ordinary 8-bit image, so it holds scenery and soft light but not the brightness of a sun: keep `engine.light` for that. Rough reflections are blurred using the image's mip chain, which is an approximation.
+An ordinary 8-bit image holds scenery and soft light but not the brightness of a sun: keep `engine.light` for that. Its rough reflections are blurred using the image's mip chain, which is an approximation.
+
+**HDR.** A Radiance `.hdr` file holds the real brightness of everything in it, so it can light the scene by itself:
+
+```ts
+await engine.setEnvironmentMap('/sunset.hdr');   // or { size: 2048 } as a second argument; default 1024
+engine.environment = { ...engine.environment, intensity: 1, background: true };
+engine.toneMapping = 'aces';
+engine.light = { ...engine.light, intensity: 0 };   // the sky and its sun do the lighting
+```
+
+As it loads, the map is blurred once for every roughness (a GGX lobe per mip level), so rough metal shows the sun as a soft highlight instead of a blocky average, and its diffuse light is worked out from the whole image (spherical harmonics). As a backdrop it goes through the exposure and tone mapping like the scene does. The preparation runs on the CPU and takes a few hundred milliseconds at the default size. The sun in the image casts no shadow: for one, keep a directional light pointing the same way.
+
+### Background image
+
+```ts
+await engine.setBackgroundImage('/room.jpg');                    // URL, Blob, File or ImageBitmap
+await engine.setBackgroundImage(file, { fit: 'contain' });       // 'cover' (default) | 'contain' | 'fill', as CSS object-fit
+await engine.setBackgroundImage(null);
+```
+
+A flat image drawn behind everything, as it is (lights, exposure and tone mapping leave it alone). Unlike a CSS background behind a see-through canvas, it is part of the picture: it is in screenshots and recordings, under post-processing, and read by `readPixels`. It takes the place of the environment's `background`; the environment still lights the scene.
+
+### Post-processing
+
+```ts
+engine.postProcessing = {
+  bloom: true,                         // or { strength: 0.6, threshold: 0.8, radius: 0.6 }
+  vignette: { amount: 0.3 },           // or true; { amount, radius }
+  brightness: 1, contrast: 1.05, saturation: 1.1,
+  tint: [1, 0.97, 0.94],               // multiplied in: a little warmer
+  grain: 0.04,
+};
+engine.postProcessing = null;          // off (the default)
+```
+
+Effects over the finished picture. With any of them on, the scene is drawn into a texture and one more pass puts it on the canvas; bloom adds a chain of small passes (about a third of a full one). They work on the picture as displayed, after tone mapping, and keep a see-through canvas see-through: there bloom shows as a glow past the avatar's outline. With everything at its neutral value nothing extra is drawn, and the picture is bit for bit the one without.
 
 ## Scenes and scenery
 

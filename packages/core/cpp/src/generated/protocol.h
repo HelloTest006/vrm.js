@@ -4,7 +4,7 @@
 
 namespace vrmjs::protocol {
 
-inline constexpr uint32_t kVersion = 7;
+inline constexpr uint32_t kVersion = 8;
 
 namespace Op {
 enum : uint32_t {
@@ -87,6 +87,7 @@ enum : uint32_t {
   ShadowAlphaTest = 16,
   Feedback = 32,
   VertexInput = 64,
+  Plain = 128,
 };
 }
 
@@ -94,6 +95,7 @@ namespace PassFlags {
 enum : uint32_t {
   ClearColor = 1,
   ClearDepth = 2,
+  Plain = 4,
 };
 }
 
@@ -138,12 +140,15 @@ enum : uint32_t {
   Rgba8Unorm = 1,
   Rgba8UnormSrgb = 2,
   Depth32Float = 3,
+  Rgba16Float = 4,
+  Surface = 5,
 };
 }
 
 namespace TextureFlags {
 enum : uint32_t {
   GenerateMips = 1,
+  HasMips = 2,
 };
 }
 

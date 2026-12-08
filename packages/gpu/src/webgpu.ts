@@ -1,5 +1,5 @@
 import { protocol } from '@vrmjs/core';
-import type { GpuBackend } from './backend.ts';
+import type { FloatImage, GpuBackend } from './backend.ts';
 import { MipGenerator, mipLevelCount } from './mipmaps.ts';
 
 const {
@@ -157,7 +157,7 @@ export class WebGPUBackend implements GpuBackend {
   readonly #bindGroups = new Map<number, GPUBindGroup>();
   readonly #textures = new Map<number, { texture: GPUTexture; view: GPUTextureView }>();
   readonly #samplers = new Map<number, GPUSampler>();
-  readonly #images = new Map<number, ImageBitmap>();
+  readonly #images = new Map<number, ImageBitmap | FloatImage>();
   #nextImageSlot = 1;
   readonly #decoder = new TextDecoder();
   // GPU pass timing (opt-in).
@@ -189,7 +189,8 @@ export class WebGPUBackend implements GpuBackend {
     this.adapterInfo = adapterInfo;
     this.#format = navigator.gpu.getPreferredCanvasFormat();
     this.#mips = new MipGenerator(device);
-    context.configure({ device, format: this.#format, alphaMode: 'premultiplied' });
+    // COPY_SRC: the canvas can be read back (readPixels).
+    context.configure({ device, format: this.#format, alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
     device.addEventListener('uncapturederror', (event) => {
       console.error('VRM.js WebGPU error:', event.error.message);
     });
@@ -222,7 +223,7 @@ export class WebGPUBackend implements GpuBackend {
     if (this.#canvas.height !== height) this.#canvas.height = height;
   }
 
-  registerImage(image: ImageBitmap): number {
+  registerImage(image: ImageBitmap | FloatImage): number {
     const slot = this.#nextImageSlot++;
     this.#images.set(slot, image);
     return slot;
@@ -342,6 +343,7 @@ export class WebGPUBackend implements GpuBackend {
           }
           while (buffers.length > 0 && [...buffers[buffers.length - 1]!.attributes].length === 0) buffers.pop();
           const shadow = (flags & PipelineFlags.ShadowCaster) !== 0;
+          const plain = (flags & PipelineFlags.Plain) !== 0;
           let fragment: GPUFragmentState | undefined;
           if (!shadow) {
             fragment = {
@@ -362,12 +364,14 @@ export class WebGPUBackend implements GpuBackend {
               cullMode: lookup(CULL_MODES, u32[p + 4]!, 'cull mode'),
               frontFace: 'ccw',
             },
-            multisample: { count: shadow ? 1 : this.#samples },
-            depthStencil: {
-              format: shadow ? SHADOW_FORMAT : DEPTH_FORMAT,
-              depthWriteEnabled: (flags & PipelineFlags.DepthWrite) !== 0,
-              depthCompare: flags & PipelineFlags.DepthTest ? 'less' : 'always',
-            },
+            multisample: { count: shadow || plain ? 1 : this.#samples },
+            depthStencil: plain
+              ? undefined
+              : {
+                  format: shadow ? SHADOW_FORMAT : DEPTH_FORMAT,
+                  depthWriteEnabled: (flags & PipelineFlags.DepthWrite) !== 0,
+                  depthCompare: flags & PipelineFlags.DepthTest ? 'less' : 'always',
+                },
           });
           this.#pipelines.set(u32[p]!, pipeline);
           break;
@@ -428,13 +432,28 @@ export class WebGPUBackend implements GpuBackend {
         case Op.BeginPass: {
           const flags = u32[p + 1]!;
           if (pass || compute) throw new Error('VRM.js: nested pass in command stream');
-          if (u32[p]! !== Target.Surface) {
+          const target = u32[p]! !== Target.Surface ? this.#get(this.#textures, u32[p]!, 'render target') : null;
+          if (flags & PassFlags.Plain) {
+            // Colour only, one sample: a post-processing pass into a texture or onto the canvas.
+            pass = encode().beginRenderPass({
+              colorAttachments: [
+                {
+                  view: target ? target.view : this.#context.getCurrentTexture().createView(),
+                  clearValue: { r: f32[p + 2]!, g: f32[p + 3]!, b: f32[p + 4]!, a: f32[p + 5]! },
+                  loadOp: flags & PassFlags.ClearColor ? 'clear' : 'load',
+                  storeOp: 'store',
+                },
+              ],
+            });
+            break;
+          }
+          if (target && target.texture.format === SHADOW_FORMAT) {
             // Depth-only pass into a depth texture (a shadow map).
             pass = encode().beginRenderPass({
               colorAttachments: [],
               timestampWrites: timestamps(1),
               depthStencilAttachment: {
-                view: this.#get(this.#textures, u32[p]!, 'render target').view,
+                view: target.view,
                 depthClearValue: f32[p + 6]!,
                 depthLoadOp: flags & PassFlags.ClearDepth ? 'clear' : 'load',
                 depthStoreOp: 'store',
@@ -442,8 +461,9 @@ export class WebGPUBackend implements GpuBackend {
             });
             break;
           }
-          // With antialiasing the pass draws into a multisampled texture that resolves into the canvas.
-          const surface = this.#context.getCurrentTexture().createView();
+          // With antialiasing the pass draws into a multisampled texture that resolves into the canvas
+          // (or, with post-processing, into the texture that stands in for it).
+          const surface = target ? target.view : this.#context.getCurrentTexture().createView();
           const multisampled = this.#samples > 1 ? this.#multisampledView() : null;
           pass = encode().beginRenderPass({
             timestampWrites: timestamps(2),
@@ -597,6 +617,40 @@ export class WebGPUBackend implements GpuBackend {
     return Promise.resolve();
   }
 
+  async readPixels(x: number, y: number, width: number, height: number): Promise<Uint8Array> {
+    const out = new Uint8Array(width * height * 4);
+    const canvas = this.#canvas;
+    // The part of the rectangle that is on the canvas; the rest stays zero.
+    const x0 = Math.max(0, x), y0 = Math.max(0, y);
+    const x1 = Math.min(canvas.width, x + width), y1 = Math.min(canvas.height, y + height);
+    if (x1 <= x0 || y1 <= y0) return out;
+    const w = x1 - x0, h = y1 - y0;
+    const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
+    const buffer = this.device.createBuffer({ size: bytesPerRow * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const encoder = this.device.createCommandEncoder();
+    encoder.copyTextureToBuffer({ texture: this.#context.getCurrentTexture(), origin: [x0, y0] }, { buffer, bytesPerRow }, [w, h]);
+    this.device.queue.submit([encoder.finish()]);
+    try {
+      await buffer.mapAsync(GPUMapMode.READ);
+      const data = new Uint8Array(buffer.getMappedRange());
+      const bgra = this.#format === 'bgra8unorm';
+      for (let row = 0; row < h; row++) {
+        const from = row * bytesPerRow;
+        const to = ((y0 - y + row) * width + (x0 - x)) * 4;
+        for (let i = 0; i < w * 4; i += 4) {
+          out[to + i] = data[from + i + (bgra ? 2 : 0)]!;
+          out[to + i + 1] = data[from + i + 1]!;
+          out[to + i + 2] = data[from + i + (bgra ? 0 : 2)]!;
+          out[to + i + 3] = data[from + i + 3]!;
+        }
+      }
+      buffer.unmap();
+    } finally {
+      buffer.destroy();
+    }
+    return out;
+  }
+
   finish(): Promise<void> {
     return this.device.queue.onSubmittedWorkDone();
   }
@@ -604,7 +658,7 @@ export class WebGPUBackend implements GpuBackend {
   destroy(): void {
     for (const buffer of this.#buffers.values()) buffer.destroy();
     for (const { texture } of this.#textures.values()) texture.destroy();
-    for (const image of this.#images.values()) image.close();
+    for (const image of this.#images.values()) if (image instanceof ImageBitmap) image.close();
     this.#buffers.clear();
     this.#textures.clear();
     this.#images.clear();
@@ -643,6 +697,35 @@ export class WebGPUBackend implements GpuBackend {
       this.#textures.set(id, { texture, view: texture.createView() });
       return;
     }
+    if (formatCode === TextureFormat.Surface) {
+      // A colour render target in the canvas's own format (post-processing).
+      const texture = this.device.createTexture({
+        size: [width, height],
+        format: this.#format,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      this.#textures.set(id, { texture, view: texture.createView() });
+      return;
+    }
+    if (formatCode === TextureFormat.Rgba16Float) {
+      // An environment map: the host's pixels, every mip level as it is.
+      const image = this.#images.get(slot);
+      if (!image || image instanceof ImageBitmap) throw new Error(`VRM.js: command stream references image slot ${slot}, which holds no float image`);
+      this.#images.delete(slot);
+      const texture = this.device.createTexture({
+        size: [width, height],
+        format: 'rgba16float',
+        mipLevelCount: image.levels.length,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      image.levels.forEach((level, mipLevel) => {
+        const w = Math.max(1, width >> mipLevel);
+        const h = Math.max(1, height >> mipLevel);
+        this.device.queue.writeTexture({ texture, mipLevel }, level, { bytesPerRow: w * 8 }, [w, h]);
+      });
+      this.#textures.set(id, { texture, view: texture.createView() });
+      return;
+    }
     const format = lookup(TEXTURE_FORMATS, formatCode, 'texture format');
     const mips = (flags & TextureFlags.GenerateMips) !== 0 && Math.max(width, height) > 1;
     const texture = this.device.createTexture({
@@ -659,7 +742,7 @@ export class WebGPUBackend implements GpuBackend {
 
     if (slot !== 0) {
       const image = this.#images.get(slot);
-      if (!image) throw new Error(`VRM.js: command stream references unknown image slot ${slot}`);
+      if (!(image instanceof ImageBitmap)) throw new Error(`VRM.js: command stream references unknown image slot ${slot}`);
       this.#images.delete(slot);
       this.device.queue.copyExternalImageToTexture({ source: image }, { texture, premultipliedAlpha: false }, [
         width,

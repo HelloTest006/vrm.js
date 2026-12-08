@@ -84,6 +84,16 @@ export interface ModelMaterial {
   specular: { factor: number; color: Rgb } | null;
   /** Standard shading only: KHR_materials_clearcoat factors, or null. */
   clearcoat: { factor: number; roughness: number } | null;
+  /**
+   * The clearcoat's texture: its amount in red (`clearcoat`) and/or its
+   * roughness in green (`roughness`), multiplied with the factors.
+   */
+  clearcoatTexture: (TextureRef & { clearcoat: boolean; roughness: boolean }) | null;
+  /**
+   * The specular reflection's texture: its colour in rgb (`color`, sRGB)
+   * and/or its strength in alpha (`strength`), multiplied with the factors.
+   */
+  specularTexture: (TextureRef & { color: boolean; strength: boolean }) | null;
   mtoon: MToonInfo | null;
 }
 
@@ -162,11 +172,28 @@ export function readMaterial(source: GltfMaterial, textureCount: number, warning
   const standard = shading === 'standard';
   const specularExt = standard ? ext.KHR_materials_specular : undefined;
   const clearcoatExt = standard ? ext.KHR_materials_clearcoat : undefined;
-  if (specularExt?.specularTexture || specularExt?.specularColorTexture) {
-    warnings.push(`material "${name}": KHR_materials_specular textures are not supported; using the factors only`);
-  }
-  if (clearcoatExt?.clearcoatTexture || clearcoatExt?.clearcoatRoughnessTexture || clearcoatExt?.clearcoatNormalTexture) {
-    warnings.push(`material "${name}": KHR_materials_clearcoat textures are not supported; using the factors only`);
+  // Each extension has two textures that files nearly always give as one
+  // (colour with strength in its alpha; clearcoat and its roughness in red
+  // and green). One texture each is read: when a file does give two
+  // different ones, the first, and the second's factor only.
+  const pair = <A extends string, B extends string>(first: GltfTextureInfo | undefined, second: GltfTextureInfo | undefined, a: A, b: B, what: string) => {
+    const one = texture(first, `${what} ${a} texture`);
+    const two = texture(second, `${what} ${b} texture`);
+    if (one && two && (one.texture !== two.texture || one.texCoord !== two.texCoord || one.uvTransform.some((v, i) => v !== two.uvTransform[i]))) {
+      warnings.push(`material "${name}": ${what} has separate ${a} and ${b} textures; the ${b} texture is not read (its factor is)`);
+      return { ...one, [a]: true, [b]: false } as TextureRef & Record<A | B, boolean>;
+    }
+    const ref = one ?? two;
+    return ref ? ({ ...ref, [a]: !!one, [b]: !!two } as TextureRef & Record<A | B, boolean>) : null;
+  };
+  const specularTexture = specularExt
+    ? pair(specularExt.specularColorTexture as GltfTextureInfo | undefined, specularExt.specularTexture as GltfTextureInfo | undefined, 'color', 'strength', 'KHR_materials_specular')
+    : null;
+  const clearcoatTexture = clearcoatExt
+    ? pair(clearcoatExt.clearcoatTexture as GltfTextureInfo | undefined, clearcoatExt.clearcoatRoughnessTexture as GltfTextureInfo | undefined, 'clearcoat', 'roughness', 'KHR_materials_clearcoat')
+    : null;
+  if (clearcoatExt?.clearcoatNormalTexture) {
+    warnings.push(`material "${name}": the clearcoat's own normal texture is not supported; the coat follows the surface`);
   }
   const ior = standard ? num(ext.KHR_materials_ior?.ior, 1.5) : 1.5;
   const clearcoatFactor = Math.min(Math.max(num(clearcoatExt?.clearcoatFactor, 0), 0), 1);
@@ -199,6 +226,8 @@ export function readMaterial(source: GltfMaterial, textureCount: number, warning
       clearcoatExt && clearcoatFactor > 0
         ? { factor: clearcoatFactor, roughness: Math.min(Math.max(num(clearcoatExt.clearcoatRoughnessFactor, 0), 0), 1) }
         : null,
+    clearcoatTexture: clearcoatExt && clearcoatFactor > 0 ? clearcoatTexture : null,
+    specularTexture,
     mtoon,
   };
 }

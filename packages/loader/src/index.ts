@@ -42,6 +42,7 @@ export { retarget, guessHumanBones, resolveHumanBones, type Rig, type RigNode, t
 export { parseBvh } from './bvh.ts';
 export { parseFbx } from './fbx.ts';
 export { parseGltfRig } from './gltfrig.ts';
+export { inPlaceAnimation, mirrorAnimation, rootMotionAt, sampleHipsPosition, writeVrma } from './animedit.ts';
 export {
   loadAnimations,
   HUMAN_BONE_PARENTS,
@@ -66,4 +67,5 @@ export {
   type MaterialColorType,
 } from './vrm.ts';
 export { readVrm0, mirrorVrm0, convertVrm0Materials, type Vrm0Meta } from './vrm0.ts';
+export { isHdr, parseHdr, prefilterEnvironment, type HdrImage, type PrefilteredEnvironment } from './hdr.ts';
 export type * from './gltf.ts';
