@@ -20,7 +20,7 @@ your own server or a CDN:
 
 ```html
 <script type="importmap">
-  { "imports": { "@vrmjs/vrm": "https://cdn.jsdelivr.net/npm/@vrmjs/vrm@0.2.1/dist/index.js" } }
+  { "imports": { "@vrmjs/vrm": "https://cdn.jsdelivr.net/npm/@vrmjs/vrm@0.3.0/dist/index.js" } }
 </script>
 <script type="module">
   import { Engine, VRM } from '@vrmjs/vrm';
